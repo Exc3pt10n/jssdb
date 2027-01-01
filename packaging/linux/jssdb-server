@@ -308,14 +308,23 @@ weggelegt() { # VERSION PROJECT
 
 # What a command left that was killed: it goes back to the state before the step that was not finished.
 aufraeumen() {
-  local p weg
   rm -f "$programme/aktuell.neu" "$programme/vorher.neu"
   [[ -x $programme/aktuell/bin/jssdb ]] || fehler "In $programme/aktuell fehlt das Programm. Entferne JSSDB mit 'jssdb-server entfernen' und installiere es neu, die Projekte bleiben"
   if [[ -L $programme/vorher && $(version_von vorher) == "$(version_von aktuell)" ]]; then rm -f "$programme/vorher"; fi
+  getauschte
+}
+
+# Projects that a killed way back has moved: put back those that are missing, and name the others.
+getauschte() {
+  local p weg
   for p in $(projekte); do
-    [[ ! -e $daten/$p ]] || continue
     weg=$(weggelegt "$(version_von aktuell)" "$p" | tail -n 1)
-    if [[ -n $weg ]]; then als_konto mv -T "$weg" "$p"; fi
+    [[ -n $weg ]] || continue
+    if [[ ! -e $daten/$p ]]; then
+      als_konto mv -T "$weg" "$p"
+    else
+      sag "$p: Ein Weg zurück wurde unterbrochen. Hier sind die Daten von vor dem Update, der neuere Stand liegt in $daten/$weg"
+    fi
   done
 }
 
@@ -405,6 +414,8 @@ entfernen() {
   local p
   [[ -L $programme/aktuell ]] || fehler "JSSDB ist nicht installiert"
   for p in $(projekte) $(laufende); do systemctl disable -q --now "jssdb@$p" 2> /dev/null || true; done
+  # The record of moved projects goes with the program.
+  getauschte
   rm -f "$unit"
   for p in /usr/local/bin/jssdb /usr/local/sbin/jssdb-server; do
     if [[ $(readlink "$p") == "$programme"/* ]]; then rm -f "$p"; fi

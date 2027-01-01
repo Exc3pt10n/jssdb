@@ -228,7 +228,18 @@ ok 'it starts' $server projekt drei
 ok 'it has the same users' no grep -qi passwort /tmp/last
 ok 'the project goes away again' bash -c "systemctl disable --now jssdb@drei && rm /etc/jssdb/drei.conf"
 
+# A way back that was killed between its two renames, and then the removal.
+systemctl stop jssdb@verkauf
+mv $project $project.neuer-stand-y
+printf 'verkauf\tverkauf.neuer-stand-y\n' > /opt/jssdb/aktuell/weggelegt
+# And one that was killed after them.
+cp -a /var/lib/jssdb/zwei /var/lib/jssdb/zwei.neuer-stand-y
+printf 'zwei\tzwei.neuer-stand-y\n' >> /opt/jssdb/aktuell/weggelegt
+ok 'the same version again names the newer state' bash -c "/tmp/new/jssdb-server installieren | grep zwei.neuer-stand-y"
+ok 'and puts the other project back' test -d $project/datenbank
+mv $project $project.neuer-stand-y
 ok 'removing' $server entfernen
+ok 'it has put the project back' test -d $project/datenbank
 ok 'the program is gone' bash -c "! ls /opt/jssdb /usr/local/bin/jssdb $server /etc/systemd/system/jssdb@.service 2> /dev/null | grep . && ! systemctl is-active jssdb@verkauf"
 ok 'nothing of it runs' bash -c "! readlink /proc/[0-9]*/exe | grep /opt/jssdb"
 ok 'projects, backups and settings are there' ls -d $project/datenbank /var/backups/jssdb/vor-update /etc/jssdb/verkauf.conf
