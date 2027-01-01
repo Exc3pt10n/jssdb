@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect the license notices of everything that ends up in jssdb.exe: lizenzen.py TARGET > FILE
+"""Collect the license notices of everything that ends up in the program: lizenzen.py TARGET > FILE
 
 Fails if a crate brings no license text and none is named here, so that nothing is left out silently."""
 import json
@@ -55,11 +55,13 @@ def main():
         sys.exit("no license text for:\n  " + "\n  ".join(missing))
 
     sysroot = Path(subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip())
-    toolchain = [("Rust-Standardbibliothek", sysroot / "share/doc/rust/COPYRIGHT-library.html"),
+    toolchain = [("Rust-Standardbibliothek", sysroot / "share/doc/rust/COPYRIGHT-library.html")]
+    if "windows" in target:
+        toolchain += [
                  ("Laufzeit von mingw-w64 und winpthreads", Path("/usr/share/doc/mingw-w64-x86-64-dev/copyright")),
                  ("Laufzeit von GCC (libgcc), mit der GCC Runtime Library Exception", Path("/usr/share/doc/gcc-mingw-w64-base/copyright"))]
     out = ["Software anderer in JSSDB", "",
-           "jssdb.exe enthält die folgenden Bibliotheken. Jede behält ihre eigene Lizenz.", ""]
+           f"{'jssdb.exe' if 'windows' in target else 'jssdb'} enthält die folgenden Bibliotheken. Jede behält ihre eigene Lizenz.", ""]
     out += [f"- {packages[k]['name']} {packages[k]['version']}: {packages[k]['license'] or 'siehe Text'}" for k in sorted(used)]
     out += [f"- {name}" for name, _ in toolchain]
     for text, names in texts.items():
