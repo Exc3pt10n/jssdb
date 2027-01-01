@@ -948,6 +948,17 @@ impl Store {
         move |stop| files.iter().filter_map(|f| f.upgrade()?.verify(stop).err()).collect()
     }
 
+    /// The first table after `name` in their order, with what reads its whole file again and compares the checksums,
+    /// also if that was done before. To check all of them, begin with an empty name. Like `verifier`, it can run
+    /// beside everything else. What is in the log is not looked at.
+    #[allow(clippy::type_complexity)]
+    pub fn verifier_after(&self, name: &str) -> Option<(String, impl FnOnce(&dyn Fn() -> bool) -> Result<()> + Send + 'static)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let (name, entry) = self.manifest.tables.range::<str, _>((Excluded(name), Unbounded)).next()?;
+        let file = TableFile::open(&*self.dir, name, entry).map_err(|e| within(&format!("{} (table '{name}')", table_file(entry.id)), e));
+        Some((name.clone(), move |stop: &dyn Fn() -> bool| file?.verify(stop)))
+    }
+
     /// Do what `verifier` offers on a thread that ends with the process, and tell `found` what is damaged. It pauses
     /// between the pieces, so that queries get most of what the disk can do.
     pub fn verify_in_background(&mut self, found: impl Fn(&Error) + Send + 'static) {

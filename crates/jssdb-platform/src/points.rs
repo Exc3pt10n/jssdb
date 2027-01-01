@@ -56,6 +56,10 @@ const ROUNDS: i64 = 128;
 pub const ROUND: i64 = 10 * 60 * 1_000_000;
 
 type Sum = [u8; 32];
+/// Size and content of files that are stored already, by what tells their content.
+type Known = HashMap<String, (u64, Content)>;
+/// Gets the files of the database as they are now. It is told which of them are stored already.
+type Look<'a> = dyn FnMut(&dyn Fn(&str) -> bool) -> Result<Snapshot, String> + 'a;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Piece {
@@ -241,8 +245,8 @@ impl Pieces {
             Content::Pieces(all) => return Ok(all.clone()),
             Content::List(list) => self.get(list)?,
         };
-        let one = |b: &[u8]| Piece { sum: b[..32].try_into().expect("32 bytes"), size: u32::from_le_bytes(b[32..].try_into().expect("4 bytes")) };
-        Ok(list.chunks_exact(36).map(one).collect())
+        let one = |b: &[u8; 36]| Piece { sum: b[..32].try_into().expect("32 bytes"), size: u32::from_le_bytes(b[32..].try_into().expect("4 bytes")) };
+        Ok(list.as_chunks::<36>().0.iter().map(one).collect())
     }
 
     /// Store what `read` hands over, and say how much it was.
@@ -475,8 +479,7 @@ impl Target {
     }
 
     /// Save the project as it is now. `snapshot` gets the files of the database; it is told which are saved already.
-    #[allow(clippy::type_complexity)]
-    pub fn save(&mut self, snapshot: &mut dyn FnMut(&dyn Fn(&str) -> bool) -> Result<Snapshot, String>) -> Result<Saved, String> {
+    pub fn save(&mut self, snapshot: &mut Look) -> Result<Saved, String> {
         self.reach()?;
         let project = self.project.canonicalize().map_err(|e| failed(&self.project, &e))?;
         outside(&project, &self.into)?;
@@ -538,13 +541,9 @@ impl Target {
         Ok(())
     }
 
-    #[allow(clippy::type_complexity)]
-    fn make(
-        &mut self, project: &Path, series: &Path, pieces: &mut Pieces,
-        snapshot: &mut dyn FnMut(&dyn Fn(&str) -> bool) -> Result<Snapshot, String>,
-    ) -> Result<Option<PathBuf>, String> {
+    fn make(&mut self, project: &Path, series: &Path, pieces: &mut Pieces, snapshot: &mut Look) -> Result<Option<PathBuf>, String> {
         let old = self.last.as_ref().map(|(_, p)| &p.items[..]).unwrap_or_default();
-        let mut known: HashMap<String, (u64, Content)> = old.iter().filter(|i| !i.key.is_empty()).map(|i| (i.key.clone(), (i.size, i.content.clone()))).collect();
+        let mut known: Known = old.iter().filter(|i| !i.key.is_empty()).map(|i| (i.key.clone(), (i.size, i.content.clone()))).collect();
         let (time, mut items) = database(&mut known, pieces, snapshot).map_err(|e| failed(project, &&*e))?;
         // A model whose files are being exchanged must not be saved half old and half new.
         let (folders, more) = (0..5).find_map(|_| project_files(project, &known, pieces).transpose()).unwrap_or_else(|| Err(failed(
@@ -611,11 +610,7 @@ impl Target {
 }
 
 /// Save the database: the time of the state, and its files.
-#[allow(clippy::type_complexity)]
-fn database(
-    known: &mut HashMap<String, (u64, Content)>, pieces: &mut Pieces,
-    snapshot: &mut dyn FnMut(&dyn Fn(&str) -> bool) -> Result<Snapshot, String>,
-) -> Result<(i64, Vec<Item>), String> {
+fn database(known: &mut Known, pieces: &mut Pieces, snapshot: &mut Look) -> Result<(i64, Vec<Item>), String> {
     // A file may be gone before it was opened. What was saved until then is known the next time.
     'again: for _ in 0..20 {
         let time = now();
@@ -655,7 +650,7 @@ fn database(
 
 /// Save everything but the database: the folders and the files. `None` if somebody changed the model meanwhile.
 #[allow(clippy::type_complexity)]
-fn project_files(project: &Path, known: &HashMap<String, (u64, Content)>, pieces: &mut Pieces) -> Result<Option<(Vec<String>, Vec<Item>)>, String> {
+fn project_files(project: &Path, known: &Known, pieces: &mut Pieces) -> Result<Option<(Vec<String>, Vec<Item>)>, String> {
     let (mut folders, mut items, mut model) = (Vec::new(), Vec::new(), Vec::new());
     files(project, "", &left_out(project), &mut |path, file| {
         let Some(file) = file else {

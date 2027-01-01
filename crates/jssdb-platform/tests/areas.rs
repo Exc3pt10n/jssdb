@@ -172,7 +172,7 @@ fn one_area_is_shipped_alone() {
     let store = Store::open(root.join("datenbank")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let (options, project) = (Options { tls: None, backups: Some(f.0.join("vorher")), second_backup: None }, Project::read(&root).unwrap().0);
+    let (options, project) = (Options { tls: None, backups: Some(f.0.join("vorher")), ..Options::default() }, Project::read(&root).unwrap().0);
     std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, options));
     let ship = |area: &str, agreed: Option<&str>| Client::new(&url, None)?.ship(&here, ("chef", &password), "1", (&files(&here)?, Some(area)), agreed, &[]);
     let send = |area: &str| {

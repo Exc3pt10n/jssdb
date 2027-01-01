@@ -49,6 +49,8 @@ strip -o "$pack/$name/bin/jssdb" "$program"
 chmod 755 "$pack/$name/bin/jssdb"
 install -m 755 "$here/jssdb-server" "$pack/$name/"
 install -m 644 "$here/jssdb@.service" LICENSE "$pack/$name/"
+install -d "$pack/$name/ueberwachung"
+install -m 644 "$here"/ueberwachung/*.yml "$pack/$name/ueberwachung/"
 sed -e "s|@FASSUNG@|$version|g" -e "s|@COMMIT@|$commit|g" "$here/LIESMICH.txt" > "$pack/$name/LIESMICH.txt"
 python3 "$root/packaging/windows/lizenzen.py" $target > "$pack/$name/Lizenzen-Dritter.txt"
 chmod 644 "$pack/$name"/*.txt
