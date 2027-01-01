@@ -142,7 +142,7 @@ pub fn read(stream: impl Read, known: impl Fn(&Request) -> bool) -> io::Result<R
     for line in lines.filter(|l| !l.is_empty()) {
         let (n, v) = line.split_once(':').filter(|(n, v)| token(n) && !v.contains(|c: char| c.is_control() && c != '\t')).ok_or(bad("bad header"))?;
         let n = n.to_ascii_lowercase();
-        if ["host", "content-length", "cookie", "origin"].contains(&n.as_str()) && headers.iter().any(|(h, _)| *h == n) {
+        if ["host", "content-length", "cookie", "origin", "authorization"].contains(&n.as_str()) && headers.iter().any(|(h, _)| *h == n) {
             return Err(bad("a header twice"));
         }
         headers.push((n, v.trim().into()));
@@ -189,7 +189,7 @@ pub fn write(mut stream: impl Write, r: &Response, encrypted: Option<u16>) -> io
         let end = if v.is_empty() { "; Max-Age=0" } else { "" };
         format!("Set-Cookie: {n}={v}; Path=/; HttpOnly; SameSite=Strict{secure}{end}\r\n")
     });
-    let kind = if r.kind.starts_with("text/") || r.kind == "application/json" { format!("{}; charset=utf-8", r.kind) } else { r.kind.into() };
+    let kind = if r.kind.starts_with("text/") && !r.kind.contains("version=") || r.kind == "application/json" { format!("{}; charset=utf-8", r.kind) } else { r.kind.into() };
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
@@ -236,7 +236,7 @@ mod tests {
         let ok = |lines: &str| read(format!("POST /x HTTP/1.1\r\nHost: a\r\n{lines}\r\nabcde").as_bytes(), |_| false).is_ok();
         assert!(ok("Content-Length: 5\r\nX-A:b\tc\r\nX-A: d\r\n") && ok(""));
         for lines in [
-            "Content-Length: 5\r\nContent-Length: 5\r\n", "Host: b\r\n", "Cookie: a=b\r\ncookie: c=d\r\n", "Content-Length: +5\r\n", "Content-Length:\r\n", "Content-Length : 5\r\n",
+            "Content-Length: 5\r\nContent-Length: 5\r\n", "Host: b\r\n", "Cookie: a=b\r\ncookie: c=d\r\n", "Authorization: Bearer a\r\nAuthorization: Bearer b\r\n", "Content-Length: +5\r\n", "Content-Length:\r\n", "Content-Length : 5\r\n",
             "X-A: b\r\n c\r\n", "X-A\r\n", ": b\r\n", "X-A: b\nX-B: c\r\n", "X-A: b\0\r\n", "Transfer-Encoding: chunked\r\n",
         ] {
             assert!(!ok(lines), "{lines:?}");

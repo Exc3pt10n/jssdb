@@ -157,7 +157,7 @@ def sign_in(p):
 
 
 READ = ["/api/app", "/api/zustand?bericht=regionen", "/api/bericht?name=regionen", "/api/gesamt?name=regionen", "/api/werte?name=regionen&merkmal=region", "/api/export?name=regionen&format=csv",
-        "/api/planung?name=umsatzplan&version=plan", "/api/vorlage?name=umsatzplan&version=plan", "/api/protokoll", "/api/laeufe", "/api/aussortiert.xlsx?tabelle=umsatz_roh", "/api/lieferungen", "/api/gibtesnicht"]
+        "/api/planung?name=umsatzplan&version=plan", "/api/vorlage?name=umsatzplan&version=plan", "/api/protokoll", "/api/laeufe", "/api/aussortiert.xlsx?tabelle=umsatz_roh", "/api/lieferungen", "/metrics", "/api/gibtesnicht"]
 CHANGE = ["/api/planung", "/api/rueckgaengig", "/api/sperren", "/api/kommentar", "/api/freigabe", "/api/uebernehmen", "/api/funktion", "/api/einlesen", "/api/veroeffentlichen", "/api/verwerfen",
           "/api/ausfuehren", "/api/ausliefern", "/api/hochladen", "/api/lieferung", "/api/testdaten", "/api/passwort"]
 
@@ -170,7 +170,7 @@ def rights(p, s):
     for name, what, method, path, body in [
         ("nora", "change a planning that she may only see", "POST", "/api/planung", full), ("lea", "change what she approves", "POST", "/api/planung", full),
         ("bo", "see a planning", "GET", "/api/planung?name=umsatzplan&version=plan", ""), ("bo", "see a report", "GET", "/api/bericht?name=regionen", ""),
-        ("bo", "save a report", "GET", "/api/export?name=regionen&format=csv", ""), ("anna", "see the log", "GET", "/api/protokoll", ""), ("anna", "see load runs", "GET", "/api/laeufe", ""),
+        ("bo", "save a report", "GET", "/api/export?name=regionen&format=csv", ""), ("anna", "see the log", "GET", "/api/protokoll", ""), ("anna", "see the numbers of the platform", "GET", "/metrics", ""), ("nora", "see them", "GET", "/metrics", ""), ("anna", "see load runs", "GET", "/api/laeufe", ""),
         ("anna", "see rows that were set aside", "GET", "/api/aussortiert.xlsx?tabelle=umsatz_roh", ""), ("anna", "load", "POST", "/api/ausfuehren", ""), ("anna", "ship a model", "POST", "/api/ausliefern", ""),
         ("anna", "fetch test data", "POST", "/api/testdaten", ""), ("anna", "approve", "POST", "/api/freigabe", {**cell, "schritt": "freigegeben", "bemerkung": ""}), ("anna", "lock", "POST", "/api/sperren", {**cell, "sperren": "ja"}),
         ("bo", "send a file for another table", "POST", "/api/hochladen?tabelle=produkte_roh&name=produkte.csv&groesse=5", ""), ("bo", "send a file to any place", "POST", "/api/hochladen?ziel=rollen/x.yaml&groesse=5", ""),
@@ -199,6 +199,30 @@ def rights(p, s):
     for name in ["../../zugang/nutzer.yaml", "umsatz_/../../x.csv", "umsatz_\\..\\x.csv", "umsatz_x.csv\0.yaml", "umsatz_x.yaml", ".umsatz_x.csv", "umsatz_x.csv:y"]:
         status, _, answer = p.ask("POST", f"/api/hochladen?tabelle=umsatz_roh&name={quote(name, safe='')}&groesse=5", s["bo"])
         check("5.3.2 5.2.2", f"refused as the name of a file: {name!r}", status == 400, (status, answer))
+
+
+def watched(p, s):
+    for who, cookie in {"a stranger": "", "anna": s["anna"]}.items():
+        seen = [p.ask("GET", x, cookie) for x in ["/health", "/health/live"]]
+        check("13.4.5", f"{who} learns only whether the platform is healthy", all(a[0] in (200, 503) and set(json.loads(a[2])) == {"status"} for a in seen), seen)
+    check("13.4.5", "who may load sees what is wrong, and the numbers", "probleme" in json.loads(p.ask("GET", "/health", s["adam"])[2]) and p.ask("GET", "/metrics", s["adam"])[0] == 200)
+    made = re.findall(r"\b[0-9a-f]{64}\b", p.app("ueberwachung", p.project, "--neu"))
+    secret = made[0]
+    bearer = lambda text, path="/metrics": p.ask("GET", path, Authorization=text)[0]
+    check("13.2.1", "the secret opens the numbers", bearer(f"Bearer {secret}") == 200)
+    kept = (p.project / "zugang" / "ueberwachung.txt").read_text()
+    wrong = {"none": "Bearer", "empty": "Bearer ", "another": "Bearer " + "0" * 64, "part of it": f"Bearer {secret[:-1]}", "what is in the file": f"Bearer {kept.strip()}", "another scheme": f"Basic {secret}", "without scheme": secret}
+    opened = [w for w, text in wrong.items() if bearer(text) != 401]
+    check("13.2.1", f"and {len(wrong)} wrong ones do not", not opened and secret not in kept, opened)
+    twice = p.raw(f"GET /metrics HTTP/1.1\r\nHost: {p.host}\r\nAuthorization: Bearer x\r\nAuthorization: Bearer {secret}\r\n\r\n".encode())
+    check("4.2.1", "two of them are refused", b" 200 " not in twice[:20], twice[:80])
+    others = [x for x in READ + ["/api/protokoll"] if x != "/metrics" and bearer(f"Bearer {secret}", x) != 401]
+    check("8.2.1", "it opens nothing else", not others, others)
+    new = re.findall(r"\b[0-9a-f]{64}\b", p.app("ueberwachung", p.project, "--neu"))[0]
+    check("7.4.1", "a new one ends the old one", (bearer(f"Bearer {secret}"), bearer(f"Bearer {new}")) == (401, 200))
+    numbers = p.ask("GET", "/metrics", s["adam"])[2].decode()
+    check("14.2.6", "the numbers name no person and no value", not re.search(r"\b(anna|ben|nora|adam|Nord|Apfel)\b", numbers), numbers)
+    return [secret, new]
 
 
 def injection(p, s):
@@ -231,7 +255,7 @@ def http(p, s):
     everywhere = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store", "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin"}
     missing = []
     for method, path, cookie in [("GET", "/", ""), ("GET", "/app.js", ""), ("GET", "/app.css", ""), ("GET", "/api/app", ""), ("GET", "/api/app", s["anna"]), ("GET", "/api/export?name=regionen&format=xlsx", s["anna"]),
-                                 ("GET", "/api/gibtesnicht", s["anna"]), ("GET", "/anmeldung/zurueck", ""), ("PUT", "/", ""), ("POST", "/api/anmelden", "")]:
+                                 ("GET", "/api/gibtesnicht", s["anna"]), ("GET", "/health", ""), ("GET", "/metrics", ""), ("GET", "/metrics", s["adam"]), ("GET", "/anmeldung/zurueck", ""), ("PUT", "/", ""), ("POST", "/api/anmelden", "")]:
         status, headers, _ = p.ask(method, path, cookie)
         have = dict(headers)
         policy = have.get("Content-Security-Policy", "")
@@ -356,10 +380,10 @@ def floods(p, s):
     check("16.5.3 16.5.4 1.4.1", f"alive after {count} random requests", legit()[0] == 200 and p.server.poll() is None)
 
 
-def secrets(p, s):
+def secrets(p, s, more):
     p.log.flush()
     texts = (p.folder / "log").read_text() + (p.project / "zugang" / "protokoll.jsonl").read_text()
-    tokens = [c.split("=")[1] for c in s["adam"].split("; ")] + list(p.passwords.values())
+    tokens = [c.split("=")[1] for c in s["adam"].split("; ")] + list(p.passwords.values()) + more
     check("16.2.5 14.2.4", "no password and no session in any log", not any(t in texts for t in tokens))
     check("16.5.4 16.5.3", "no crash in the log", "panicked" not in texts, texts[-400:])
     open_ = [str(f) for f in (p.project / "zugang").iterdir() if f.stat().st_mode & 0o077 and f.suffix in (".yaml", ".schluessel", ".jsonl")]
@@ -372,12 +396,13 @@ with tempfile.TemporaryDirectory(prefix="jssdb-attack-") as folder:
     try:
         sessions = {name: p.enter(name)[0] for name in ROLES}
         rights(p, sessions)
+        more = watched(p, sessions)
         injection(p, sessions)
         http(p, sessions)
         encryption(p)
         floods(p, sessions)
         sign_in(p)
-        secrets(p, {n: p.enter(n)[0] or sessions[n] for n in ["adam"]})
+        secrets(p, {n: p.enter(n)[0] or sessions[n] for n in ["adam"]}, more)
     finally:
         p.server.kill()
         p.server.wait()

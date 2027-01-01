@@ -82,6 +82,10 @@ impl Visitors {
         v
     }
 
+    pub fn count(&self) -> usize {
+        self.all().len()
+    }
+
     pub fn visit(&self, number: usize) -> Visit<'_> {
         Visit(self, number)
     }
