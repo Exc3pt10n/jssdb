@@ -169,10 +169,14 @@ fn if_storing_fails_nobody_sees_the_transaction() {
     let mut c = Client::new(&s);
     ok(&mut c, &[("BEGIN", "0 begun"), ("DELETE FROM t WHERE k = 1", "1 deleted")]);
     disk.on_sync(|| Err(io::Error::other("disk on fire")));
-    assert_error(&c.sql("COMMIT"), "storage I/O error: disk on fire; only a restart");
+    assert_error(&c.sql("COMMIT"), "storage I/O error: disk on fire; the change cannot be undone yet");
     assert_eq!(rows(&mut c, ALL), "1=100 2=100 3=100 4=100");
     ok(&mut c, &[("BEGIN", "0 begun"), ("DELETE FROM t WHERE k = 1", "1 deleted")]);
     assert_error(&c.sql("COMMIT"), "read-only nothing was changed");
+    // Once the disk works again, so do transactions.
+    disk.on_sync(|| Ok(()));
+    ok(&mut c, &[("BEGIN", "0 begun"), ("DELETE FROM t WHERE k = 2", "1 deleted"), ("COMMIT", "1 committed")]);
+    assert_eq!(rows(&mut c, ALL), "1=100 3=100 4=100");
 }
 
 /// An ETL run exchanges a table, fills one that stays and drops one, and nobody sees a part of that.

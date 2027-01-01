@@ -266,10 +266,20 @@ impl Manifest {
     /// durable. Files that only the old one names must stay until this returns,
     /// because a crash in between leaves the old copy.
     pub fn commit(&self, dir: &dyn Dir) -> Result<()> {
+        self.prepare(dir)?;
+        self.publish(dir)
+    }
+
+    /// The first half of `commit`. Until the second one nothing has changed.
+    pub fn prepare(&self, dir: &dyn Dir) -> Result<()> {
         let mut file = dir.create(MANIFEST_TMP)?;
         file.write_at(0, &self.encode())?;
         file.sync()?;
-        drop(file);
+        Ok(())
+    }
+
+    /// The second half. After an error the old or the new manifest counts, and the copy may be incomplete.
+    pub fn publish(&self, dir: &dyn Dir) -> Result<()> {
         dir.rename(MANIFEST_TMP, MANIFEST)?;
         dir.sync()?;
         self.write_copy(dir)

@@ -99,6 +99,16 @@ systemctl enable --now jssdb@verkauf
 
 Users, passwords, entries and tables are as they were at the time of the backup. Not in it are the certificate, the [passwords of databases](platform.md#databases-as-sources) that are sources, and the one for the directory of the company. Point the name of the server to the new machine, and make sure that the old one does not run any more.
 
+## When the disk is full
+
+Nothing that was saved is lost, and reports go on working. Entries and load runs are refused with `Die Festplatte ist voll. Schaffe Platz und versuche es noch einmal`. They work again as soon as there is room, without a restart.
+
+- **Make room** outside the project first: old logs, packages, backups that are also elsewhere. Never delete anything in the folder `datenbank`.
+- **Runs that failed** are in the list of load runs, also if that could not be stored, but then only until the next start. [Messages](platform.md) say it, too.
+- **Keep free** at least as much as the folder `datenbank` has. A run that computes tables anew, and taking over the log into the table files, write a second copy before the old one goes. Backups on the same disk need their room in addition.
+
+Tried with a disk of 53 MB (ext4) and one of 40 MB (tmpfs): planning until nothing fitted any more, loading, adding users, killing the platform in this state and starting it again.
+
 ## When a table is damaged
 
 Every block of a table has a checksum, so damage leads to an error and not to wrong numbers. No backup is made of a damaged database, and the older ones stay.

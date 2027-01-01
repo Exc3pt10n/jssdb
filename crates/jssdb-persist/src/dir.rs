@@ -162,6 +162,14 @@ impl Dir for RealDir {
         };
         let (new, to) = (self.path.join(format!("{to}.tmp")), self.path.join(to));
         remove(&new)?;
+        // What is not complete only takes room, which may be what was missing.
+        struct Unfinished<'a>(&'a Path);
+        impl Drop for Unfinished<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(self.0);
+            }
+        }
+        let _unfinished = Unfinished(&new);
         std::fs::create_dir(&new)?;
         for (name, is_fixed) in fixed.iter().map(|n| (n, true)).chain(others.iter().map(|n| (n, false))) {
             let (from, copy) = (self.path.join(name), new.join(name));

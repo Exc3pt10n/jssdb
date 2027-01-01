@@ -328,9 +328,12 @@ The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`
   order, plus possibly the one that was running, completely or not at all.
 - The same holds after a crash of the operating system or loss of power, if the
   system calls keep their word (next section).
-- If a call returns an I/O error, it is unknown whether it took effect. The handle then
-  refuses further writes. Reads show the state without that call. Reopening decides it.
-- The exception is a checkpoint, or creating or replacing tables, that fails before its commit. It changes nothing, and the handle goes on.
+- If a call returns an I/O error, such as a full disk, it did not take effect, and the handle goes on. What the files may have of it is
+  taken back at once: the log is cut off behind the last acknowledged entry, whose block is written again, or the manifest in force is written again
+  in place of the new one. Only then are the new files removed.
+- If taking back fails, too, `has_failed` says so. Reads show the state without that call. Every further write first tries again and fails
+  with `Failed` until it works. Whoever opens the database before that finds the call done or not done.
+- After a panic while memory changes, the handle refuses writes for good. Reopening helps.
 
 A `Store` itself knows no transactions over several calls. The [server](server.md#transactions) builds them on `commit_with`,
 with snapshot isolation. Constraints other than types and NOT NULL do not exist. One `Store` may have the
@@ -463,8 +466,9 @@ their rows can be [recovered](#recovering-rows) in the new directory.
 ### How this was tested
 
 A simulated file system fails at each step of random histories, for process crashes, power
-loss (any unsynced 512-byte sectors and name changes lost) and single errors including failed
-syncs, also during recovery. On the real file system a child process is killed while it
+loss (any unsynced 512-byte sectors and name changes lost), single errors including failed
+syncs, and up to 13 errors in a row, as on a full disk, also during recovery. After errors the same handle has to go on, or the next one has to
+find the state before the failed call. On the real file system a child process is killed while it
 writes. Every byte of a small database was changed and every file cut at every length. For table
 files, the other tables had to stay readable each time. The histories with failures at each step
 were repeated with one and two damaged tables; at the end the good files were put back and had to

@@ -11,7 +11,7 @@ use crate::spread::Basis;
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::{Change, Load, MAX_LOG, checksum, compute, is_log_long, load_own};
-use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_of, last_quick, last_whole, next_due, now, past, reason, show_time, user};
+use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_of, last_quick, last_whole, next_due, now, past, reason, show_time, user, whole};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
 use crate::notify::{Sender, Situation, Ways, missed, troubles};
@@ -90,6 +90,8 @@ struct App {
     /// What each user can take back, the latest last, by planning, version and user. Only since
     /// the start of the program.
     undo: HashMap<[String; 3], Vec<Done>>,
+    /// The last run, if it failed and not even that could be written down.
+    unwritten: Option<Past>,
 }
 
 /// How many entries somebody can take back.
@@ -112,6 +114,18 @@ impl App {
             list.push(Done { message: String::new(), entries: done.entries });
         }
         done.message
+    }
+
+    fn failed(&mut self, run: &Run, message: &str) {
+        let line = run.failed(message, &mut self.store);
+        // A whole run matters more than one that only asks for new rows.
+        if run.reason != QUICK || self.unwritten.as_ref().is_none_or(|l| l.reason == QUICK) {
+            self.unwritten = line;
+        }
+    }
+
+    fn worked(&mut self, run: &Run) {
+        self.unwritten.take_if(|l| run.reason != QUICK || l.reason == QUICK);
     }
 
     /// Forget what a run has changed.
@@ -184,7 +198,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let start = now();
     let mut store = store;
     store.verify_in_background(|e| eprintln!("Die Datenbank ist beschädigt: {e}. Siehe 'jssdb check'"));
-    let app = Mutex::new(App { print: print(&project, start), project, store, actuals: HashMap::new(), runs: 0, undo: HashMap::new() });
+    let app = Mutex::new(App { print: print(&project, start), project, store, actuals: HashMap::new(), runs: 0, undo: HashMap::new(), unwritten: None });
     let invalid = |e: String| std::io::Error::other(e);
     let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
     protocol::model(&root, &protocol::model_files(&root), &user(), "Start").map_err(invalid)?;
@@ -510,12 +524,12 @@ impl Web {
             let done = Ways::of(&root).read().and_then(|all| {
                 let current = self.current().as_ref().filter(|c| is_whole(&c.reason)).map(|c| c.begin);
                 let found = if all.is_empty() { Vec::new() } else {
-                    let (p, db) = {
+                    let (p, db, unwritten) = {
                         let app = self.app();
                         load_own(app.store.database())?;
-                        (app.project.clone(), app.store.database().clone())
+                        (app.project.clone(), app.store.database().clone(), app.unwritten.clone())
                     };
-                    troubles(&p, &db, &Situation { now: now(), start: self.start, running: current, missed }, &TimeZone::system())
+                    troubles(&p, &db, &Situation { now: now(), start: self.start, running: current, missed, unwritten }, &TimeZone::system())
                 };
                 let done = sender.tell(&root, &all, &found, now());
                 *self.told() = all.iter().map(|(n, w)| (n.clone(), w.show(), sender.failed.get(n).cloned().unwrap_or_default())).collect();
@@ -604,6 +618,7 @@ impl Web {
                 let nothing = changes.iter().all(Change::is_nothing);
                 let mut app = self.app_with_room();
                 if run.finish(changes, &mut app.store)?.is_some() {
+                    app.worked(&run);
                     if !nothing {
                         app.renew();
                     }
@@ -614,7 +629,7 @@ impl Web {
         if !matches!(done, Ok(true)) {
             jssdb_hardware::give_back_memory();
         }
-        done.map(drop).inspect_err(|e: &String| run.failed(e, &mut self.app().store))
+        done.map(drop).inspect_err(|e: &String| self.app().failed(&run, e))
     }
 
     /// The caller holds `running`.
@@ -628,6 +643,7 @@ impl Web {
                 let mut warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
                 let mut app = self.app_with_room();
                 if run.finish(changes, &mut app.store)?.is_some() {
+                    app.worked(run);
                     app.renew();
                     app.print = print(&project, self.start);
                     app.project = project;
@@ -641,7 +657,7 @@ impl Web {
             }
         })();
         jssdb_hardware::give_back_memory();
-        done.inspect_err(|e: &String| run.failed(e, &mut self.app().store))
+        done.inspect_err(|e: &String| self.app().failed(run, e))
     }
 
     /// Check a sent model and say what it would change. With the fingerprint from that answer it
@@ -967,6 +983,9 @@ impl Web {
         let mut found: Vec<Past> = past(&db).filter(|l| only.is_none() || own.contains_key(&l.begin)).take(most + 1).collect();
         let more = found.len() > most && most < MAX_RUNS;
         found.truncate(most);
+        if only.is_none() && let Some(l) = self.app().unwritten.clone() {
+            found.insert(0, l);
+        }
         let line = |l: &Past| {
             let took = if l.reason == QUICK { format!("bis {}", show_time(l.end)) } else { show_millis((l.end - l.begin) / 1000) };
             let own = own.get(&l.begin).map_or(&[][..], Vec::as_slice);
@@ -1000,7 +1019,7 @@ impl Web {
             // While a table takes long, its time goes on.
             (c.begin, at.done.len(), at.table.map(|(t, w)| (t, (now() - w.begin) / 1_000_000)))
         });
-        checksum(format!("{} {current:?} {:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t)), self.told()).as_bytes())
+        checksum(format!("{} {current:?} {:?} {:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t)), self.told(), app.unwritten).as_bytes())
     }
 
     fn export(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>), Failure> {
@@ -1036,7 +1055,7 @@ impl Web {
                 let backup = self.backup_json();
                 let app = self.app();
                 let state = app_state(&app, person, &backup);
-                overview(&app.project, person, &backup, &state, app.store.database())
+                overview(&app, person, &backup, &state)
             }),
             // What an open page asks every few seconds. It computes nothing.
             ("GET", "/api/zustand") => {
@@ -1451,7 +1470,7 @@ fn planning_state(app: &App, name: &str, person: &Person) -> String {
 
 /// What stands beside every page: the last run, the last backup and what there is to see.
 fn app_state(app: &App, person: &Person, backup: &str) -> String {
-    checksum(format!("{} {backup}", state(app, person, |t| t == RUNS)).as_bytes())
+    checksum(format!("{} {backup} {:?}", state(app, person, |t| t == RUNS), app.unwritten).as_bytes())
 }
 
 /// The part of a planning that this person may change.
@@ -1471,9 +1490,10 @@ fn step_json(s: &Loaded) -> String {
 }
 
 /// What the page needs to show what this person may see.
-fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Database) -> String {
+fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
+    let (p, db) = (&app.project, app.store.database());
     let rights = Rights::of(p, &person.roles, &person.name, db);
-    let last = last_whole(db);
+    let last = app.unwritten.clone().filter(whole).or_else(|| last_whole(db));
     let zone = TimeZone::system();
     let next = p.schedule.as_ref().and_then(|s| next_due(s, last.as_ref().map_or_else(now, |l| l.begin), &zone));
     // The message can contain values.

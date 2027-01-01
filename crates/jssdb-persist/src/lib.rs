@@ -50,9 +50,11 @@ const LOCK: &str = "LOCK";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
-    /// The operating system reported a failure. If a write operation returns
-    /// this, whether it took effect is known only after reopening.
+    /// The operating system reported a failure. If a write operation returns this, nothing was changed, unless
+    /// `Store::has_failed` says that it could not be taken back. Then it may be there after reopening.
     Io(String),
+    /// The same as `Io`, because there is no room left on the disk, or no more that this account may use.
+    Full(String),
     /// The files break a rule of the format.
     Corrupt(String),
     /// The files have a format version this build does not know.
@@ -61,7 +63,8 @@ pub enum Error {
     Locked,
     /// The request was invalid and changed nothing.
     Rejected(String),
-    /// An earlier write failed. Reading still works; reopen to write again.
+    /// An earlier write failed and could not be taken back yet, for example because the disk is full. Reading still
+    /// works. Later writes try again; otherwise reopen to write again.
     Failed,
 }
 
@@ -69,11 +72,12 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(m) => write!(f, "I/O error: {m}"),
+            Error::Full(m) => write!(f, "the disk is full: {m}"),
             Error::Corrupt(m) => write!(f, "damaged database: {m}"),
             Error::Version(v) => write!(f, "unsupported storage format version {v}"),
             Error::Locked => f.write_str("the database is open elsewhere"),
             Error::Rejected(m) => f.write_str(m),
-            Error::Failed => f.write_str("an earlier write failed; reopen the database"),
+            Error::Failed => f.write_str("an earlier write failed and cannot be taken back yet; make room if the disk is full, or reopen the database"),
         }
     }
 }
@@ -83,6 +87,7 @@ impl From<io::Error> for Error {
     fn from(e: io::Error) -> Error {
         match e.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => Error::Corrupt(e.to_string()),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Error::Full(e.to_string()),
             _ => Error::Io(e.to_string()),
         }
     }
@@ -201,10 +206,27 @@ pub struct Store {
     kept: Vec<Kept>,
     db: Database,
     recovery: Recovery,
-    failed: bool,
+    state: State,
     /// Files whose content was not checked when they were opened.
     unchecked: Vec<Weak<TableFile>>,
     folding: Option<Folding>,
+}
+
+/// Whether a store can write.
+enum State {
+    Working,
+    /// A write failed, and the files may contain it. This takes it back.
+    Undo(Undo),
+    /// A write broke off in between, so nobody knows what is in memory.
+    Broken,
+}
+
+/// What a failed write may have left in the files. Memory is as it was before.
+struct Undo {
+    /// The end of the log, or otherwise the manifest.
+    in_log: bool,
+    /// Files that only the failed manifest names.
+    files: Vec<String>,
 }
 
 /// Open a file that must exist, so its absence is damage.
@@ -236,6 +258,7 @@ fn within(file: &str, e: Error) -> Error {
     match e {
         Error::Corrupt(m) => Error::Corrupt(format!("{file}: {m}")),
         Error::Io(m) => Error::Io(format!("{file}: {m}")),
+        Error::Full(m) => Error::Full(format!("{file}: {m}")),
         e => e,
     }
 }
@@ -448,7 +471,7 @@ impl Store {
             manifest.commit(&*dir)?;
             let recovery = Recovery { sealed: true, ..Recovery::default() };
             let (db, (logged, damaged, kept)) = (empty(), Default::default());
-            return Ok(Store { dir, manifest, log, logged, damaged, kept, db, recovery, failed: false, unchecked: vec![], folding: None });
+            return Ok(Store { dir, manifest, log, logged, damaged, kept, db, recovery, state: State::Working, unchecked: vec![], folding: None });
         }
 
         let manifest = Manifest::read(&*dir).map_err(|e| within(MANIFEST, e))?;
@@ -492,7 +515,7 @@ impl Store {
         }
         tables.retain(|t| t.state != TableState::Intact);
         let recovery = scan.recovery();
-        Ok(Store { dir, manifest, log, logged, damaged: tables, kept, db, recovery, failed: false, unchecked, folding: None })
+        Ok(Store { dir, manifest, log, logged, damaged: tables, kept, db, recovery, state: State::Working, unchecked, folding: None })
     }
 
     /// All tables but the damaged ones, with every acknowledged operation applied. A clone is a
@@ -551,19 +574,48 @@ impl Store {
         self.log.len() - self.kept.iter().map(|k| k.bytes).sum::<u64>()
     }
 
-    /// Run a write. After an error the files may or may not contain it, so no
-    /// further write is allowed on this handle.
+    /// Run a write. After an error the files may or may not contain it, so it is taken back at once. If that fails,
+    /// too, every later write tries it again first.
     fn write<T>(&mut self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
-        self.failed = true;
-        let done = f(self)?;
-        self.failed = false;
-        Ok(done)
+        self.state = State::Broken;
+        let done = f(self);
+        match &done {
+            Ok(_) => self.state = State::Working,
+            Err(_) if matches!(self.state, State::Undo(_)) => self.undo(),
+            Err(_) => {}
+        }
+        done
+    }
+
+    /// Bring the files back to what is in memory after a failed write, if that is known.
+    fn undo(&mut self) {
+        let State::Undo(u) = std::mem::replace(&mut self.state, State::Broken) else { return };
+        let done = if u.in_log { self.log.undo() } else { self.manifest.commit(&*self.dir) };
+        self.state = match done {
+            Ok(()) => {
+                self.remove(&u.files);
+                State::Working
+            }
+            Err(_) => State::Undo(u),
+        };
+    }
+
+    /// Remove files that no manifest names. What cannot be removed now, opening removes.
+    fn remove(&self, files: &[String]) {
+        for f in files {
+            let _ = self.dir.remove(f);
+        }
+    }
+
+    /// Every write begins with this.
+    fn ready(&mut self) -> Result<()> {
+        if matches!(self.state, State::Undo(_)) {
+            self.undo();
+        }
+        if self.has_failed() { Err(Error::Failed) } else { Ok(()) }
     }
 
     fn table(&self, name: &str) -> Result<&Table> {
-        if self.failed {
-            return Err(Error::Failed);
-        }
         self.db.table(name).ok_or_else(|| {
             Error::Rejected(match self.manifest.tables.contains_key(name) {
                 true => format!("table '{name}' is damaged; it can only be recovered, replaced or dropped"),
@@ -573,13 +625,14 @@ impl Store {
     }
 
     /// Whether the name is taken, be it by a damaged table.
-    fn exists(&self, name: &str) -> Result<bool> {
-        if self.failed { Err(Error::Failed) } else { Ok(self.manifest.tables.contains_key(name)) }
+    fn exists(&self, name: &str) -> bool {
+        self.manifest.tables.contains_key(name)
     }
 
     /// Store a new table in its current physical representation.
     pub fn create_table(&mut self, name: &str, table: Table) -> Result<()> {
-        if self.exists(name)? {
+        self.ready()?;
+        if self.exists(name) {
             // Says so if the table is damaged.
             self.table(name)?;
             return Err(Error::Rejected(format!("table '{name}' exists")));
@@ -621,7 +674,7 @@ impl Store {
     }
 
     fn must_exist(&self, name: &str) -> Result<()> {
-        if self.exists(name)? { Ok(()) } else { Err(Error::Rejected(format!("no table '{name}'"))) }
+        if self.exists(name) { Ok(()) } else { Err(Error::Rejected(format!("no table '{name}'"))) }
     }
 
     /// Create or replace each named table, or delete it if it comes with `None`: all of them or none,
@@ -638,9 +691,7 @@ impl Store {
     /// If there is anything of both kinds, the log is copied. Then the same manifest that names the new
     /// tables also names a log that has the changes.
     pub fn commit_with(&mut self, changes: &[Change], switches: Vec<(String, Option<Table>)>) -> Result<()> {
-        if self.failed {
-            return Err(Error::Failed);
-        }
+        self.ready()?;
         let mut names = BTreeSet::<String>::new();
         for (name, table) in &switches {
             if !names.insert(name.clone()) {
@@ -743,15 +794,27 @@ impl Store {
         }
     }
 
-    /// Commit a manifest and delete the table files it no longer uses.
+    /// Commit a manifest and delete the table files it no longer uses. For use in `write`.
     fn install(&mut self, next: Manifest) -> Result<()> {
-        if next.is_packed() && !self.manifest.is_packed() && !self.manifest.tables.is_empty() {
-            // From here on the build that wrote the database refuses it. This is its way back.
-            let tables: Vec<_> = self.manifest.tables.values().map(|e| table_file(e.id)).collect();
-            let others = [MANIFEST.into(), MANIFEST_COPY.into(), log_file(self.manifest.log)];
-            self.dir.keep(KEPT_VERSION_1, &tables, &others).map_err(|e| within(KEPT_VERSION_1, e.into()))?;
+        if let Err((e, is_published)) = self.publish(&next) {
+            let named = |m: &Manifest| -> BTreeSet<String> {
+                m.tables.values().map(|e| table_file(e.id)).chain([log_file(m.log)]).collect()
+            };
+            let files = named(&next).difference(&named(&self.manifest)).cloned().collect();
+            // As in `write_files`.
+            self.manifest.next_id = next.next_id;
+            if is_published {
+                if let Some(f) = &mut self.folding {
+                    f.give_up();
+                }
+                self.state = State::Undo(Undo { in_log: false, files });
+            } else {
+                let _ = self.dir.remove(MANIFEST_TMP);
+                self.remove(&files);
+                self.state = State::Working;
+            }
+            return Err(e);
         }
-        next.commit(&*self.dir)?;
         let old = std::mem::replace(&mut self.manifest, next);
         let used: BTreeSet<u64> = self.manifest.tables.values().map(|e| e.id).collect();
         for e in old.tables.values().filter(|e| !used.contains(&e.id)) {
@@ -761,6 +824,18 @@ impl Store {
         self.kept.retain(|k| used.contains(&k.id));
         self.damaged.retain(|d| used.iter().any(|id| table_file(*id) == d.file));
         Ok(())
+    }
+
+    /// Make a manifest the one that counts. The error comes with whether it may do so already.
+    fn publish(&self, next: &Manifest) -> std::result::Result<(), (Error, bool)> {
+        if next.is_packed() && !self.manifest.is_packed() && !self.manifest.tables.is_empty() {
+            // From here on the build that wrote the database refuses it. This is its way back.
+            let tables: Vec<_> = self.manifest.tables.values().map(|e| table_file(e.id)).collect();
+            let others = [MANIFEST.into(), MANIFEST_COPY.into(), log_file(self.manifest.log)];
+            self.dir.keep(KEPT_VERSION_1, &tables, &others).map_err(|e| (within(KEPT_VERSION_1, e.into()), false))?;
+        }
+        next.prepare(&*self.dir).map_err(|e| (e, false))?;
+        next.publish(&*self.dir).map_err(|e| (e, true))
     }
 
     /// Add all rows of `rows`, or none. Returns once they are durable in the log.
@@ -830,15 +905,16 @@ impl Store {
     }
 
     fn change(&mut self, changes: &[RowChange]) -> Result<()> {
-        if self.failed {
-            return Err(Error::Failed);
-        }
+        self.ready()?;
         if changes.is_empty() {
             return Ok(());
         }
         self.write(|s| {
             let mut entry = s.entry(changes);
-            s.log.append(&mut entry)?;
+            if let Err(e) = s.log.append(&mut entry) {
+                s.state = State::Undo(Undo { in_log: true, files: vec![] });
+                return Err(e);
+            }
             s.note(entry);
             s.apply(changes);
             Ok(())
@@ -888,9 +964,10 @@ impl Store {
         tables.flat_map(Table::columns).map(|c| c.heap_bytes() as u64).sum()
     }
 
-    /// Whether an earlier write failed, so that all further ones are refused.
+    /// Whether an earlier write failed and could not be taken back, so that it may be in the files. Every further write
+    /// first tries again to take it back and fails with `Error::Failed` if that does not work.
     pub fn has_failed(&self) -> bool {
-        self.failed
+        !matches!(self.state, State::Working)
     }
 }
 

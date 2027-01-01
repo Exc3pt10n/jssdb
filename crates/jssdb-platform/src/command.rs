@@ -582,7 +582,7 @@ fn open(dir: &Path) -> Result<Store, String> {
     // Git ignores. Otherwise they would take entries out of the database, or damage it.
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
-        std::fs::write(&ignore, "*\n").map_err(|e| format!("{}: {e}", ignore.display()))?;
+        std::fs::write(&ignore, "*\n").inspect_err(|_| drop(std::fs::remove_file(&ignore))).map_err(|e| format!("{}: {e}", ignore.display()))?;
     }
     Ok(store)
 }
