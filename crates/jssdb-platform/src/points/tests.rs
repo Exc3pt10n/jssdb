@@ -422,10 +422,14 @@ fn secrets_of_this_computer_stay_here() {
     create_private_dir(&f.0.join("p/zugang")).unwrap();
     let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::tries::KEY, crate::transport::KEY];
     secrets.iter().for_each(|name| f.write(&format!("p/zugang/{name}"), "x"));
+    // As it is for a moment while a new one takes its place.
+    secrets.iter().for_each(|name| f.write(&format!("p/zugang/{}", Path::new(name).with_extension("neu").display()), "x"));
     f.write("p/zugang/nutzer.yaml", "x");
     save(&mut t, &mut s).unwrap();
     let (_, last) = t.last.as_ref().unwrap();
     assert_eq!(last.items.iter().filter(|i| i.path.starts_with("zugang/")).map(|i| &i.path[..]).collect::<Vec<_>>(), ["zugang/nutzer.yaml"]);
+    let full = crate::backup::back_up(&f.0.join("p"), s.database(), &f.0.join("taeglich")).unwrap();
+    assert_eq!(entries(&full.join("zugang")).unwrap().unwrap(), [full.join("zugang/nutzer.yaml")]);
 }
 
 #[test]
