@@ -1431,6 +1431,12 @@ pub fn master_sql(table: &str, of: &str, (since, valid): (Option<&str>, Option<&
 /// The texts to show next to the values of a `Merkmal`, by value as `Field::show` writes it.
 pub fn texts(p: &Project, of: &str, day: i64, db: &Database) -> Result<HashMap<String, String>, String> {
     let Some(t) = p.traits.get(of) else { return Ok(HashMap::new()) };
+    if let Some(d) = &t.derived {
+        // A year that begins in April has April as its month 1.
+        let first = if d.part == Part::MonthOfYear { d.begins as usize - 1 } else { 0 };
+        let names = d.part.names();
+        return Ok((1..).zip(names.iter().cycle().skip(first).take(names.len())).map(|(n, name): (i64, _)| (n.to_string(), name.to_string())).collect());
+    }
     let (Some((master, _)), Some((text, _))) = (&t.master, &t.text) else { return Ok(HashMap::new()) };
     let table = p.tables.get(master);
     let since = (table.and_then(|t| t.key.get(1)).map(|k| k.0.as_str()), table.and_then(|t| t.valid.as_ref()));

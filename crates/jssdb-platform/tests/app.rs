@@ -3466,10 +3466,10 @@ Gesamt: umsatz 31, umsatz plan 7
 ");
     assert_eq!(f.ok(&["bericht", "@p", "vergleich"]), "\
 kalendermonat  2026  2027
-1                      10
-4                      20
-6                       1
-12                5
+1 Januar               10
+4 April                20
+6 Juni                  1
+12 Dezember       5
 Gesamt: umsatz 36
 ");
 
@@ -4447,13 +4447,13 @@ fn parts_of_a_time_and_a_financial_year() {
     f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag, stunde, wochentag, monat, gj, gj_ende, gq, periode]\nkennzahlen: [wert]\n");
     f.ok(&["ausfuehren", "@p"]);
     assert_eq!(f.grid("b"), "\
-tag         stunde  wochentag  monat   gj      gj_ende  gq      periode  wert
-1969-12-31  23      3          196912  1969    1970     19693   9           1
-2027-01-01  0       5          202701  2026    2027     20264   10          2
-2027-03-31  23      3          202703  2026    2027     20264   12          4
-2027-04-01  7       4          202704  2027    2028     20271   1           8
-2027-04-04  7       7          202704  2027    2028     20271   1          16
-(leer)      (leer)  (leer)     (leer)  (leer)  (leer)   (leer)  (leer)     32
+tag         stunde  wochentag     monat   gj      gj_ende  gq      periode     wert
+1969-12-31  23      3 Mittwoch    196912  1969    1970     19693   9 Dezember     1
+2027-01-01  0       5 Freitag     202701  2026    2027     20264   10 Januar      2
+2027-03-31  23      3 Mittwoch    202703  2026    2027     20264   12 März        4
+2027-04-01  7       4 Donnerstag  202704  2027    2028     20271   1 April        8
+2027-04-04  7       7 Sonntag     202704  2027    2028     20271   1 April       16
+(leer)      (leer)  (leer)        (leer)  (leer)  (leer)   (leer)  (leer)        32
 ");
     f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [wochentag, stunde]\nkennzahl: wert\nversionen: [plan]\n");
     f.ok(&["pruefen", "@p"]);

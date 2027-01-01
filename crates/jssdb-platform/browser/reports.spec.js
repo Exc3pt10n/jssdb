@@ -102,7 +102,8 @@ test.describe("with many tiles", () => {
     const page = await platform.signIn("anna", "", { viewport: { width: 2200, height: 1200 } });
     await expect(page.locator(".kachel path[data-reihe]")).toHaveCount(12);
     const places = () => page.locator(".kachel").evaluateAll((all) => all.map((t) => { const b = t.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round); }));
-    const check = async (columns) => {
+    // Tiles move until all of them have their height, so this looks until it fits.
+    const check = (columns) => expect(async () => {
       const [total, ...tiles] = await places();
       expect(new Set(tiles.map((t) => t[0])).size).toBe(columns);
       expect(Math.max(...tiles.map((t) => t[2]))).toBe(total[2]);
@@ -111,15 +112,13 @@ test.describe("with many tiles", () => {
         const above = [total, ...tiles].filter((o) => o[3] <= t[1] && o[0] <= t[0] && o[2] >= t[2]);
         expect(t[1] - Math.max(...above.map((o) => o[3]))).toBeLessThanOrEqual(17);
       }
-      return tiles;
-    };
+    }).toPass({ timeout: 10000 });
     await check(4);
     await page.setViewportSize({ width: 1280, height: 800 });
-    await expect.poll(async () => new Set((await places()).slice(1).map((t) => t[0])).size).toBe(2);
     await check(2);
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect.poll(async () => new Set((await places()).slice(1).map((t) => t[0])).size).toBe(1);
-    const tops = (await check(1)).map((t) => t[1]);
+    await check(1);
+    const tops = (await places()).map((t) => t[1]);
     expect(tops).toEqual([...tops].sort((a, b) => a - b));
   });
 

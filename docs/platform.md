@@ -654,9 +654,9 @@ zeit: {aus: monat, teil: jahr}   # a financial year from April: {aus: monat, tei
 | `jahr` | 2027 |
 | `quartal` | 20271, the first quarter of 2027 |
 | `monat` | 202701 |
-| `kalenderquartal`, `kalendermonat` | 1 to 4, 1 to 12: with `spalten: jahr` they put years side by side |
+| `kalenderquartal`, `kalendermonat` | 1 to 4, 1 to 12: with `spalten: jahr` they put years side by side. Reports show `1 Januar` |
 | `tag`, `stunde` | 2027-01-31, 0 to 23; only from a `zeitpunkt` |
-| `wochentag` | 1 to 7, from Monday; from a `datum` or `zeitpunkt` |
+| `wochentag` | 1 to 7, from Monday; from a `datum` or `zeitpunkt`. Reports show `1 Montag` |
 
 `aus` is a `datum`, a `zeitpunkt` or a month like 202701 with `erlaubt: monate`. The last one gives only the parts of a year. `typ` can be left out.
 

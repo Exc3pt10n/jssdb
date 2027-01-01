@@ -14,6 +14,7 @@ Noch in Arbeit.
 **Besser**
 
 - Übersichten nutzen die ganze Breite des Bildschirms, ohne Lücken neben langen Kacheln. Sehr lange Balkendiagramme lassen sich in ihrer Kachel rollen.
+- Wochentage und Kalendermonate stehen mit Namen in Berichten, etwa „1 Montag“ statt „1“.
 - Lange Filterlisten stehen gekürzt über Berichten und Kacheln, ganz im Hinweis darüber.
 - Diagramme lassen die Zeile „Übrige“ weg, damit die anderen Balken lesbar bleiben. In der Tabelle steht sie weiter.
 - Ein winziger Minuswert verschiebt die Achse eines Diagramms nicht mehr.
