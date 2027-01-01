@@ -159,7 +159,7 @@ fn figures(p: &Project, uses: &Uses) -> Vec<Problem> {
 
 /// `Merkmale` with names that differ only in their ending, or are other words for the same.
 fn traits(p: &Project) -> Vec<(&String, &String, Problem)> {
-    let own = p.traits.iter().filter(|(_, t)| t.derived.is_none() && t.attribute.is_none() && comparable(t.ty));
+    let own = p.traits.iter().filter(|(_, t)| t.derived.is_none() && t.attribute.is_none() && t.names.is_none() && comparable(t.ty));
     let together = |a: &str, b: &str| p.tables.values().any(|t| {
         let has = |n: &str| t.key.iter().chain(&t.attributes).any(|k| k.0 == n);
         has(a) && has(b)

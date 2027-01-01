@@ -6,13 +6,14 @@ use crate::database::{ident, query};
 use crate::convert::{UNIT, decimals};
 use crate::formula;
 use crate::hierarchy::{self, Tree};
-use crate::model::{Chart, Convert, Course, How, Limit, Project, Report, Sort, Type};
+use crate::model::{Chart, Convert, Course, How, Limit, NOT_KNOWN, Project, Report, Sort, Type};
 use crate::planning::{Key, planned_by, planned_with_unit};
 use crate::structure::{Across, DEVIATION, Filled, Look, Rows, Spot, with_needs};
 use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Meaning, Value};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -547,6 +548,20 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     }
     let mut texts: Vec<_> = by.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     texts.resize_with(all, HashMap::new);
+    // Further inside, a row stands only for some of the names.
+    if r.course.is_none() && rows > 0 && lines.iter().any(|l| l.0[0] == Value::Int64(NOT_KNOWN))
+        && let Some(beside) = p.view_columns(&r.view.0).traits.iter().find(|t| p.traits.get(*t).and_then(|t| t.names.as_ref()).is_some_and(|n| n.0 == by[0]))
+        && !by.contains(&beside.as_str())
+    {
+        let read: Vec<_> = read.iter().copied().chain([beside.as_str()]).collect();
+        let (from, name) = (view_sql(p, &r.view.0, &read, day, reach), ident(beside));
+        let names = query(&format!("SELECT {name} FROM {from} AS sicht WHERE {} AND {} = {NOT_KNOWN} AND {name} IS NOT NULL GROUP BY {name} ORDER BY {name}", within(day)?, ident(by[0])), db)?;
+        let shown: Vec<String> = names.rows.iter().take(3).map(|n| show(&names.schema.fields[0], &n[0])).collect();
+        let more = names.rows.len() - shown.len();
+        if let Some(text) = texts[0].get_mut(&NOT_KNOWN.to_string()).filter(|t| *t == "unbekannt" && !shown.is_empty()) {
+            let _ = write!(text, ": {}{}", shown.join(", "), if more > 0 { format!(" und {more} weitere") } else { String::new() });
+        }
+    }
     let mut fields = fields.clone();
     let structure = structure.map(|(at, s, detail)| {
         let detail = detail.then(|| (fields.remove(at + 1), texts.remove(at + 1)));

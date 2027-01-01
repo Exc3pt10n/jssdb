@@ -97,8 +97,14 @@ pub struct Trait {
     pub derived: Option<Derived>,
     /// `attribut`: it is a column of the `Stammdaten` of another one, under its own name.
     pub attribute: Option<Attribute>,
+    /// `nennt`: it keeps the name that a file has for a value of this other one, which is `NOT_KNOWN`
+    /// if its `Stammdaten` lack the name.
+    pub names: Option<(String, usize)>,
     pub line: usize,
 }
+
+/// The key of everything whose name leads to no key, where keys are numbers.
+pub const NOT_KNOWN: i64 = -1;
 
 /// Such as the country of the supplier, beside that of the customer.
 #[derive(Clone, Debug, PartialEq)]
@@ -1755,7 +1761,7 @@ impl Project {
             a.label.clone_from(name);
         }
         p.traits = each(root, TRAITS, (&mut problems, &mut belongs), |r| {
-            r.only(&["merkmal", "typ", "bezeichnung", "beschreibung", "stammdaten", "text", "erlaubt", "zeit", "attribut"]);
+            r.only(&["merkmal", "typ", "bezeichnung", "beschreibung", "stammdaten", "text", "erlaubt", "zeit", "attribut", "nennt"]);
             let time = r.get("zeit").map(|n| n.line);
             let (derived, attribute) = (r.derived(), r.attribute());
             let implied = derived.as_ref().map_or(Type::INTEGER, |d| d.part.ty());
@@ -1778,7 +1784,7 @@ impl Project {
                 }
             }
             allowed = allowed.or_else(|| derived.as_ref().and_then(|d| d.part.allowed()));
-            Some(Trait { ty, label: label.unwrap_or_default(), about: r.about(), master, text, allowed, derived, attribute, line: r.line })
+            Some(Trait { ty, label: label.unwrap_or_default(), about: r.about(), master, text, allowed, derived, attribute, names: r.text("nennt"), line: r.line })
         })?;
         let own: Vec<_> = p.traits.iter().filter(|(_, t)| t.attribute.is_some()).filter_map(|(n, _)| {
             let of = p.traits.get(p.refers(n))?;

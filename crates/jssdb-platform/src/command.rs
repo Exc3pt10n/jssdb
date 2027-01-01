@@ -957,7 +957,7 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
 fn known_before(project: &Path, before: &Project) -> Result<Vec<String>, String> {
     let names = |p: &Project| -> BTreeMap<String, String> {
         let figures = p.tables.values().filter(|t| t.kind != crate::model::Kind::Raw).flat_map(|t| &t.fields).map(|f| (f.name.clone(), f.label.clone()));
-        let traits = p.traits.iter().filter(|(_, t)| t.derived.is_none()).map(|(n, t)| (n.clone(), t.label.clone()));
+        let traits = p.traits.iter().filter(|(_, t)| t.derived.is_none() && t.names.is_none()).map(|(n, t)| (n.clone(), t.label.clone()));
         figures.chain(traits).collect()
     };
     let old = names(before);
