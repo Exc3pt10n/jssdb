@@ -49,13 +49,19 @@ pub fn run(d: &Database, sql: &str) -> Result<QueryResult> {
     })
 }
 
-/// Find the rows of a DELETE or UPDATE on every backend and require agreement.
+/// Find the rows of a DELETE, UPDATE or MERGE on every backend and require agreement.
 pub fn prepare(d: &Database, sql: &str) -> Result<(String, Replacement)> {
     let Statement::Change(c) = compile_statement(sql, d).unwrap_or_else(|e| panic!("{sql}\n{e}")) else { panic!("{sql}") };
     let v = VectorOptions::default();
-    let on = |b| c.prepare(d.table(&c.table).unwrap(), |p, d| execute(p, d, b, Limits::default()).map(|r| r.rows));
+    let on = |b| c.prepare(d, |p, d| execute(p, d, b, Limits::default()).map(|r| r.rows));
     let show = |r: &Result<Replacement>| match r {
-        Ok(r) => format!("{:?} {:?}", r.removed, table_rows(&r.added)),
+        Ok(r) => {
+            // Inserted rows may come in any order.
+            let mut rows = table_rows(&r.added);
+            let changed = rows.len() - r.inserted;
+            rows[changed..].sort_by(|a, b| jssdb_execution::row_cmp(a, b));
+            format!("{:?} {rows:?}", r.removed)
+        }
         Err(e) => e.to_string(),
     };
     let first = on(Backend::Reference);

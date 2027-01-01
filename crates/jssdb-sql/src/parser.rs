@@ -12,6 +12,9 @@ use std::rc::Rc;
 /// More than any sensible statement needs, so that short names for long windows cannot keep the parser busy.
 const MAX_REREAD: usize = 1 << 20;
 
+/// Each makes the plans of a MERGE deeper.
+const MAX_WHENS: usize = 16;
+
 /// For everything that people try instead.
 pub const BETWEEN_TIMES: &str = "for the time between two points in time write EXTRACT(EPOCH FROM later - earlier), which gives seconds, \
                                  or DATE_DIFF('hour', earlier, later), which counts how many hours have begun in between";
@@ -59,7 +62,7 @@ const UNSUPPORTED: [&str; 28] = [
     "GLOB", "EXISTS", "VALUES", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
 ];
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Select {
     pub distinct: bool,
     pub items: Vec<Item>,
@@ -83,14 +86,14 @@ impl Select {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Item {
     /// `*` or `table.*`.
     Star { table: Option<String>, pos: usize },
     Expr { ast: Ast, alias: Option<String>, name: String },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Source {
     pub input: Input,
     /// Alias, or else the table name.
@@ -111,7 +114,7 @@ pub enum Join {
     Full,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Input {
     Table(String),
     /// In parentheses, or defined by WITH and then shared by all who use it.
@@ -128,7 +131,7 @@ pub enum Input {
 }
 
 /// `first UNION [ALL] step`, where `step` reads what is being defined.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Recursive {
     /// Different for each definition of a statement.
     pub number: usize,
@@ -139,14 +142,14 @@ pub struct Recursive {
     pub step: Select,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Order {
     pub ast: Ast,
     pub descending: bool,
     pub nulls_first: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Ast {
     pub kind: Kind,
     pub pos: usize,
@@ -180,7 +183,7 @@ pub struct Share {
     pub between: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Kind {
     Column { table: Option<String>, name: String },
     Literal(Value),
@@ -231,7 +234,7 @@ pub enum Kind {
 }
 
 /// `func(arg) OVER (PARTITION BY ... ORDER BY ... frame)`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Window {
     pub func: WindowCall,
     pub arg: Option<Ast>,
@@ -241,7 +244,7 @@ pub struct Window {
 }
 
 /// What stands behind OVER.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Over {
     pub partition: Vec<Ast>,
     pub order: Vec<Order>,
@@ -316,6 +319,16 @@ impl Ast {
     pub fn leaf(pos: usize, kind: Kind) -> Ast {
         Ast { kind, pos, has_aggregate: false, has_subquery: false, has_window: false, height: 1 }
     }
+    /// An expression that is not in the text like that.
+    pub fn of(pos: usize, kind: Kind) -> Ast {
+        let children = kind.children();
+        let any = |f: fn(&Ast) -> bool| children.iter().any(|c| f(c));
+        let (has_aggregate, has_subquery, has_window) = (any(|c| c.has_aggregate), any(|c| c.has_subquery), any(|c| c.has_window));
+        let has_subquery = has_subquery || matches!(kind, Kind::InSelect(..) | Kind::Exists(_) | Kind::Scalar(_));
+        let own = if let Kind::Case(_, whens, _) = &kind { whens.len() } else { 1 };
+        let height = own + children.iter().map(|c| c.height).max().unwrap_or(0);
+        Ast { kind, pos, has_aggregate, has_subquery, has_window, height }
+    }
     /// `CAST(self AS ty)`.
     pub fn cast(self, ty: Type) -> Ast {
         self.within(|a| Kind::Cast(a, ty))
@@ -343,9 +356,52 @@ pub struct Edit {
     pub table: String,
     pub alias: Option<String>,
     pub pos: usize,
-    /// Position and name of a column, and its new value.
-    pub set: Vec<(usize, String, Ast)>,
+    pub set: Set,
+    /// After USING or FROM.
+    pub from: Vec<Source>,
     pub filter: Option<Ast>,
+}
+
+/// Position and name of a column, and its new value.
+pub type Set = Vec<(usize, String, Ast)>;
+
+/// `MERGE INTO table USING source ON on WHEN ...`.
+#[derive(Debug)]
+pub struct Merge {
+    pub table: String,
+    pub alias: Option<String>,
+    pub pos: usize,
+    pub source: Source,
+    pub on: Ast,
+    pub whens: Vec<When>,
+}
+
+/// For the rows of a kind, the first of these whose condition is true.
+#[derive(Debug)]
+pub struct When {
+    pub pos: usize,
+    pub kind: Matched,
+    pub condition: Option<Ast>,
+    pub then: Then,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matched {
+    /// A row of the table together with one of the source.
+    Both,
+    /// A row of the source without one in the table.
+    Source,
+    /// A row of the table without one in the source.
+    Table,
+}
+
+#[derive(Debug)]
+pub enum Then {
+    Nothing,
+    Delete,
+    Update(Set),
+    /// Position and name of each column that gets a value, or all in their order, and the values.
+    Insert(Option<Vec<(usize, String)>>, Vec<Ast>),
 }
 
 #[derive(Debug)]
@@ -455,6 +511,7 @@ pub enum Format {
 pub enum Statement {
     Select(Select),
     Edit(Edit),
+    Merge(Merge),
     Insert(Insert),
     Define(Define),
     Copy(Copy),
@@ -500,6 +557,8 @@ struct Parser<'a> {
     windows: Vec<(String, usize)>,
     /// How many tokens were read again because of such names.
     reread: usize,
+    /// Whether this is a DELETE, UPDATE or MERGE, which can use SELECT without FROM.
+    changes: bool,
 }
 
 /// A SELECT that stands alone, such as that of a view, and how deeply it nests. Its recursive definitions get
@@ -522,6 +581,9 @@ pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -
         Statement::Edit(p.edit(false)?)
     } else if p.word("UPDATE") {
         Statement::Edit(p.edit(true)?)
+    } else if p.word("MERGE") {
+        p.need_word("INTO")?;
+        Statement::Merge(p.merge()?)
     } else if p.word("INSERT") {
         p.need_word("INTO")?;
         Statement::Insert(p.insert()?)
@@ -562,7 +624,7 @@ pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str, tokens: Vec<Token>, env: &'a Environment<'a>, params: Params<'a>) -> Parser<'a> {
-        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0, windows: vec![], reread: 0 }
+        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0, windows: vec![], reread: 0, changes: false }
     }
 }
 
@@ -712,22 +774,17 @@ impl Parser<'_> {
 
     /// What follows `DELETE FROM` or `UPDATE`.
     fn edit(&mut self, update: bool) -> Res<Edit> {
+        self.changes = true;
         let pos = self.pos();
         let table = self.table("a table name")?;
         // Neither is reserved, but none of them is meant as an alias here.
         let alias = if self.is_word("SET") || self.is_word("RETURNING") { None } else { self.alias()? };
-        let mut set = Vec::new();
-        if update {
-            self.need_word("SET")?;
-            loop {
-                let at = self.pos();
-                let name = self.ident("a column name")?;
-                self.need_sym("=")?;
-                set.push((at, name, self.expr()?));
-                if !self.sym(",") {
-                    break;
-                }
-            }
+        let set = if update { self.set()? } else { vec![] };
+        let mut from = Vec::new();
+        if self.word(if update { "FROM" } else { "USING" }) {
+            from.push(self.source()?);
+            // The table stands before them, as if behind a comma.
+            self.more_sources(&mut from, true)?;
         }
         if let Some(w) = ["FROM", "RETURNING", "ORDER", "LIMIT"].into_iter().find(|w| self.is_word(w)) {
             return unsupported(self.pos(), format!("{w} in {}", if update { "UPDATE" } else { "DELETE" }));
@@ -736,7 +793,100 @@ impl Parser<'_> {
         if self.is_word("RETURNING") {
             return unsupported(self.pos(), "RETURNING");
         }
-        Ok(Edit { table, alias, pos, set, filter })
+        Ok(Edit { table, alias, pos, set, from, filter })
+    }
+
+    /// `SET column = value, ...`
+    fn set(&mut self) -> Res<Set> {
+        self.need_word("SET")?;
+        let mut set = Vec::new();
+        loop {
+            let at = self.pos();
+            if self.is_sym("*") {
+                return unsupported(at, "SET *; name the columns");
+            }
+            let name = self.ident("a column name")?;
+            self.need_sym("=")?;
+            set.push((at, name, self.expr()?));
+            if !self.sym(",") {
+                return Ok(set);
+            }
+        }
+    }
+
+    /// What follows `MERGE INTO`.
+    fn merge(&mut self) -> Res<Merge> {
+        self.changes = true;
+        let pos = self.pos();
+        let table = self.table("a table name")?;
+        let alias = self.alias()?;
+        self.need_word("USING")?;
+        let source = self.source()?;
+        self.need_word("ON")?;
+        let on = self.expr()?;
+        let mut whens: Vec<When> = Vec::new();
+        while self.is_word("WHEN") || whens.is_empty() {
+            let pos = self.pos();
+            self.need_word("WHEN")?;
+            let not = self.word("NOT");
+            self.need_word("MATCHED")?;
+            let mut kind = if not { Matched::Source } else { Matched::Both };
+            if not && self.word("BY") {
+                if self.word("SOURCE") {
+                    kind = Matched::Table;
+                } else {
+                    self.need_word("TARGET")?;
+                }
+            }
+            let condition = if self.word("AND") { Some(self.expr()?) } else { None };
+            if whens.iter().any(|w| w.kind == kind && w.condition.is_none()) {
+                return semantic(pos, "this WHEN is never reached, because one before it has no condition");
+            }
+            if whens.len() == MAX_WHENS {
+                return too_large(pos, format!("more than {MAX_WHENS} times WHEN"));
+            }
+            self.need_word("THEN")?;
+            let at = self.pos();
+            let then = if self.word("DO") {
+                self.need_word("NOTHING")?;
+                Then::Nothing
+            } else if self.word("DELETE") {
+                Then::Delete
+            } else if self.word("UPDATE") {
+                Then::Update(self.set()?)
+            } else {
+                self.need_word("INSERT")?;
+                let columns = if self.is_sym("(") { Some(self.insert_columns()?) } else { None };
+                if !self.is_word("VALUES") {
+                    return unsupported(self.pos(), "INSERT in MERGE without VALUES (...)");
+                }
+                self.advance();
+                Then::Insert(columns, self.row()?.1)
+            };
+            if matches!(then, Then::Insert(..)) != (kind == Matched::Source) && !matches!(then, Then::Nothing) {
+                let m = "a row that is not in the table can only be inserted, and one that is there only be updated or deleted";
+                return semantic(at, m);
+            }
+            whens.push(When { pos, kind, condition, then });
+        }
+        if self.is_word("RETURNING") {
+            return unsupported(self.pos(), "RETURNING");
+        }
+        Ok(Merge { table, alias, pos, source, on, whens })
+    }
+
+    /// `(name, ...)` after the table of an INSERT.
+    fn insert_columns(&mut self) -> Res<Vec<(usize, String)>> {
+        self.need_sym("(")?;
+        let mut names = Vec::new();
+        loop {
+            names.push((self.pos(), self.ident("a column name")?));
+            if !self.sym(",") {
+                break;
+            }
+        }
+        self.need_sym(")")?;
+        Ok(names)
     }
 
     /// What follows `INSERT INTO`.
@@ -750,18 +900,7 @@ impl Parser<'_> {
             Some(t) => *t == Tok::Sym("("),
             None => false,
         };
-        let mut columns = None;
-        if !query && self.sym("(") {
-            let mut names = Vec::new();
-            loop {
-                names.push((self.pos(), self.ident("a column name")?));
-                if !self.sym(",") {
-                    break;
-                }
-            }
-            self.need_sym(")")?;
-            columns = Some(names);
-        }
+        let columns = if !query && self.is_sym("(") { Some(self.insert_columns()?) } else { None };
         if self.is_word("DEFAULT") {
             return unsupported(self.pos(), "DEFAULT VALUES");
         }
@@ -1313,7 +1452,7 @@ impl Parser<'_> {
         }
         let at = self.pos();
         let mut from = Vec::new();
-        if self.env.postgres && !self.is_word("FROM") {
+        if (self.env.postgres || self.changes) && !self.is_word("FROM") {
             if let Some(Item::Star { pos, .. }) = items.iter().find(|i| matches!(i, Item::Star { .. })) {
                 return syntax(*pos, "SELECT * needs FROM");
             }
@@ -1327,8 +1466,29 @@ impl Parser<'_> {
             self.need_word("FROM")?;
             from.push(self.source()?);
         }
-        let mut comma = false;
-        while from[0].input.is_named() {
+        if from[0].input.is_named() {
+            self.more_sources(&mut from, false)?;
+        }
+        let filter = if self.word("WHERE") { Some(self.expr()?) } else { None };
+        let mut group = Vec::new();
+        if self.word("GROUP") {
+            self.need_word("BY")?;
+            group.push(self.expr()?);
+            while self.sym(",") {
+                group.push(self.expr()?);
+            }
+        }
+        let having = if self.word("HAVING") { Some(self.expr()?) } else { None };
+        if self.word("WINDOW") {
+            self.define_windows()?;
+        }
+        let qualify = if self.word("QUALIFY") { Some(self.expr()?.into()) } else { None };
+        Ok(Select { distinct, items, from, filter, group, having, qualify, order: vec![], limit: None, offset: 0 })
+    }
+
+    /// Joins behind the first source. `comma`: whether there is one before.
+    fn more_sources(&mut self, from: &mut Vec<Source>, mut comma: bool) -> Res<()> {
+        loop {
             if self.sym(",") {
                 from.push(self.source()?);
                 comma = true;
@@ -1352,7 +1512,7 @@ impl Parser<'_> {
             } else if self.word("INNER") {
                 self.need_word("JOIN")?;
             } else if !self.word("JOIN") {
-                break;
+                return Ok(());
             }
             let mut s = self.source()?;
             self.need_word("ON")?;
@@ -1360,21 +1520,6 @@ impl Parser<'_> {
             s.join = outer.unwrap_or(Join::Inner);
             from.push(s);
         }
-        let filter = if self.word("WHERE") { Some(self.expr()?) } else { None };
-        let mut group = Vec::new();
-        if self.word("GROUP") {
-            self.need_word("BY")?;
-            group.push(self.expr()?);
-            while self.sym(",") {
-                group.push(self.expr()?);
-            }
-        }
-        let having = if self.word("HAVING") { Some(self.expr()?) } else { None };
-        if self.word("WINDOW") {
-            self.define_windows()?;
-        }
-        let qualify = if self.word("QUALIFY") { Some(self.expr()?.into()) } else { None };
-        Ok(Select { distinct, items, from, filter, group, having, qualify, order: vec![], limit: None, offset: 0 })
     }
 
     fn item(&mut self) -> Res<Item> {

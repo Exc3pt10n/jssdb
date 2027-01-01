@@ -28,7 +28,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "\
 jssdb - JSSDB command line
 
-  jssdb sql      QUERY TABLES [RUN]       run a SQL query, or with --data INSERT, DELETE, UPDATE,
+  jssdb sql      QUERY TABLES [RUN]       run a SQL query, or with --data INSERT, DELETE, UPDATE, MERGE,
                                           CREATE TABLE, DROP TABLE, COPY table FROM 'file'
   jssdb run      PLAN TABLES [RUN]        run a JQIR plan, text or binary
   jssdb validate PLAN TABLES              check a plan and show its output schema
@@ -580,12 +580,12 @@ fn change_rows(o: &Options, c: &Change, store: &mut Store) -> AnyResult<()> {
     let start = Instant::now();
     store.database().load_some(&c.table, &c.needs(), &o.cancel())?;
     let run = |p: &ValidatedPlan, db: &Database| -> AnyResult<_> { Ok(run(p, db)?.into_rows()?) };
-    let new = c.prepare_in(store.database().table(&c.table).ok_or("table vanished")?, store.database().loading_room(), run)?;
+    let new = c.prepare_in(store.database(), store.database().loading_room(), run)?;
     let found = start.elapsed();
     store.replace_rows(&c.table, &new.removed, &new.added)?;
     fold(store);
     show_times(o, start, found);
-    println!("{}: {} rows {}", c.table, new.rows(), if c.columns.is_empty() { "deleted" } else { "updated" });
+    println!("{}: {} rows {}", c.table, new.rows(), c.done());
     Ok(())
 }
 

@@ -493,7 +493,6 @@ fn prepare(
     cancel: &Cancel,
     mut run: impl FnMut(&ValidatedPlan, &Database) -> jssdb_types::Result<Content>,
 ) -> jssdb_types::Result<Effect> {
-    let gone = |table: &str| jssdb_types::Error::Validation(format!("no table '{table}'"));
     match statement {
         Statement::Insert(i) => {
             let added = i.prepare(db, run)?;
@@ -503,10 +502,9 @@ fn prepare(
         Statement::Change(c) => {
             db.load_some(&c.table, &c.needs(), cancel)?;
             let run = |p: &ValidatedPlan, db: &Database| run(p, db)?.into_rows();
-            let new = c.prepare_in(db.table(&c.table).ok_or_else(|| gone(&c.table))?, db.loading_room(), run)?;
-            let done = if c.columns.is_empty() { "deleted" } else { "updated" };
+            let new = c.prepare_in(db, db.loading_room(), run)?;
             let rows = new.rows();
-            Ok(Effect { change: Change { table: c.table.clone(), removed: new.removed, added: new.added }, rows, done })
+            Ok(Effect { change: Change { table: c.table.clone(), removed: new.removed, added: new.added }, rows, done: c.done() })
         }
         _ => Err(jssdb_types::Error::Validation("this statement changes no table".into())),
     }

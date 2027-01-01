@@ -293,6 +293,12 @@ fn subqueries<'a>(a: &'a Ast, out: &mut Vec<(&'a Ast, &'a Select)>) {
     a.kind.children().into_iter().for_each(|c| subqueries(c, out));
 }
 
+/// Only subqueries used as values. One that is read twice, such as in the definition of a window, is computed once.
+fn only_values(found: &mut Vec<(&Ast, &Select)>) {
+    let mut seen = HashSet::new();
+    found.retain(|(a, _)| matches!(a.kind, Kind::Scalar(_)) && seen.insert(a.pos));
+}
+
 /// The window functions in an expression, without those inside subqueries.
 fn windows<'a>(a: &'a Ast, out: &mut Vec<(usize, &'a Window)>) {
     if !a.has_window {
@@ -835,7 +841,7 @@ impl Compiler<'_> {
         let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
         let mut found = Vec::new();
         items.chain(&s.having).chain(s.qualify.as_deref()).chain(s.order.iter().map(|o| &o.ast)).for_each(|a| subqueries(a, &mut found));
-        found.retain(|(a, _)| matches!(a.kind, Kind::Scalar(_)));
+        only_values(&mut found);
         let mut late = Vec::new();
         if grouped {
             late = self.late(&found, scope)?;
@@ -1490,7 +1496,7 @@ impl Compiler<'_> {
     fn subquery_condition(&mut self, a: &Ast, mut rows: Rows, scope: &Scope, filters: &mut Vec<Bound>) -> Res<Rows> {
         let mut found = Vec::new();
         subqueries(a, &mut found);
-        found.retain(|(a, _)| matches!(a.kind, Kind::Scalar(_)));
+        only_values(&mut found);
         for (at, s) in &found {
             let (joined, value) = rows.with(self.scalar(at.pos, s, scope)?);
             rows = joined;

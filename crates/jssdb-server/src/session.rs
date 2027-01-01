@@ -209,7 +209,7 @@ impl<'a> Session<'a> {
         let view = self.view.as_mut().expect("made by snapshot");
         view.settle(|t| match statement {
             Statement::Insert(i) => i.reads(t),
-            Statement::Change(c) => c.table == t,
+            Statement::Change(c) => c.reads(t),
             _ => true,
         })?;
         let effect = tables::find(self.shared, writer, statement, &view.db, cancel)?;
