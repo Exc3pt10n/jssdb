@@ -1165,7 +1165,7 @@ What happens to a column follows from its type and from how the model uses it:
 |---|---|
 | Texts, whole numbers that are no figure | `ersetzen`: another value of the same kind, the same one wherever the model connects columns, and at every fetch. Numbers and codes keep their length, and two values never become one. Names and free texts become two invented words |
 | Figures | `verfaelschen`: times a secret factor for each figure, and up to 10 % more or less for each value |
-| Figures that any role hides with `verborgen`, and columns that go only into such | `leer` |
+| Figures that any role hides with `verborgen`, columns called like them, those added to or subtracted from them, and those that go only into hidden ones | `leer` |
 | Days that only describe something, and birthdays, recognized by their name | `jahr`: 1 January of the same year |
 | Yes and no that the model does not use | `leer` |
 | Other days, points in time, yes and no | `offen`: as they are |

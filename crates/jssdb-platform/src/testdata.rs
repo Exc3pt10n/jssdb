@@ -286,8 +286,12 @@ impl Usage {
         name == column || self.fed.get(&(table.into(), column.into())).is_some_and(|f| f.traits.get(name) == Some(&true))
     }
 
-    /// A hidden `Kennzahl` that a column would give away: it is the same, or goes only into hidden ones.
+    /// A hidden `Kennzahl` that a column would give away: it is called so, is the same, or goes only into hidden ones.
     fn hides(&self, table: &str, name: &str) -> Option<&str> {
+        // Also if the model leaves the column out.
+        if let Some((h, _)) = self.hidden.get_key_value(name) {
+            return Some(h);
+        }
         let group = self.groups.of(&column(table, name));
         if let Some(h) = self.hidden.keys().find(|h| self.groups.of(&figure(h)) == group) {
             return Some(h);
