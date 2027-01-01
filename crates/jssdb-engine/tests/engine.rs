@@ -273,6 +273,44 @@ fn watched(all: &Database, f: impl Fn() -> bool + Send + Sync + 'static) -> Data
     db
 }
 
+/// Pieces can be read, but not the zones, as if there was damage far behind.
+struct WithoutZones(Elsewhere, Arc<std::sync::atomic::AtomicUsize>);
+
+impl Source for WithoutZones {
+    fn read(&self, column: usize, more: usize) -> Result<Column, LoadError> {
+        self.0.read(column, more)
+    }
+    fn bytes(&self, column: usize) -> usize {
+        self.0.bytes(column)
+    }
+    fn piece(&self, column: usize, rows: std::ops::Range<usize>) -> Result<Column, LoadError> {
+        // Plain values, as from a file.
+        self.0.0.columns()[column].piece(rows)
+    }
+    fn dictionary(&self, column: usize) -> Result<Option<jssdb_storage::Dictionary>, LoadError> {
+        self.0.dictionary(column)
+    }
+    fn zones(&self, _column: usize) -> Result<Arc<jssdb_storage::Zones>, LoadError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(LoadError { damaged: true, message: "a bad disk".into() })
+    }
+}
+
+#[test]
+fn zones_that_cannot_be_read_are_asked_for_once() {
+    let all = db(300_000);
+    let (mut db, asked) = (all.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let t = all.table("t").unwrap();
+    db.insert("t", t.moved_to(&(Arc::new(WithoutZones(Elsewhere(t.clone()), asked.clone())) as Arc<dyn Source>)));
+    db.release(0);
+    db.set_room(0);
+    let sql = "SELECT count(*) AS n FROM t WHERE id < 1000";
+    for _ in 0..2 {
+        assert_eq!(engine_without_gpu().execute(&plan(sql, &db), &db).unwrap().0.rows, [[Value::Int64(1000)]]);
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
 const JOINED: &str = "SELECT sum(t.id) AS s FROM t JOIN u ON t.id = u.id WHERE t.k = 1";
 
 #[test]
