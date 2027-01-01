@@ -142,7 +142,7 @@ The check "Server package" (`.github/workflows/server-package.yml`) does all thi
 
 [jssdb_probe.py](../packaging/linux/probe/jssdb_probe.py) lets 200 made-up people read and plan for days while data are loaded and backups made, and computes each figure that they see once more. From a second machine it does the same while the server loses its power, and then looks for everything that was confirmed. It needs the package and Python, nothing else. How to use it, in German: [ANLEITUNG.md](../packaging/linux/probe/ANLEITUNG.md).
 
-**Tried** on 1 January 2027 in a container with AlmaLinux 8, on a file system of its own that was stopped without writing what was still in memory ([nachgestellter_ausfall.sh](../packaging/linux/probe/nachgestellter_ausfall.sh)): after 20 such cuts none of 9,726 confirmed entries was missing. The program noticed a killed service, an entry that was changed behind its back, a delivery with another row, and a database from before the cut. **Not done yet:** 72 hours and real power cuts on a real machine.
+**Tried** on 1 January 2027 in a container with AlmaLinux 8, on a file system of its own that was stopped without writing what was still in memory ([nachgestellter_ausfall.sh](../packaging/linux/probe/nachgestellter_ausfall.sh)): after 20 such cuts none of 9,726 confirmed entries was missing. In 20 minutes with 200 people, 20 deliveries and a backup every 2 minutes no figure was wrong and nothing failed. The program noticed a killed service, an entry that was changed behind its back, a delivery with another row, and a database from before the cut. **Not done yet:** 72 hours and real power cuts on a real machine.
 
 ## What was tried before there was a package
 

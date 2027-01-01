@@ -761,7 +761,7 @@ class Watch:
         self.first = self.service()
         self.samples, self.restarts, self.limits, self.snapshots = [], 0, {}, []
         self.old = set(all_backups(self.name))
-        self.tested, self.late, self.messages = [], 0, []
+        self.made, self.tested, self.late, self.messages = set(), [], 0, []
         self.last_pid = self.first[0]
         if not self.last_pid:
             fail("der Dienst jssdb@%s läuft nicht" % self.name)
@@ -855,6 +855,7 @@ class Watch:
                 self.look_at_backups()
                 if now >= next_sample:
                     self.sample()
+                    self.made |= set(all_backups(self.name)) - self.old
                     last = max([self.began] + [made_at(b) for b in all_backups(self.name)])
                     if now - last > self.every * 60 + 600:
                         self.late += 1
@@ -896,7 +897,7 @@ class Watch:
         out = [verdict, '', 'Begonnen %s, Stand %s, %.1f Stunden' % (time.strftime('%d.%m.%Y %H:%M', time.localtime(self.began)), time.strftime('%d.%m.%Y %H:%M'), hours),
                run(['/opt/jssdb/aktuell/bin/jssdb', 'version']).strip(),
                '%d Eingaben bestätigt, %d Lieferungen geladen, %d Sicherungen gemacht, %d davon wiederhergestellt und nachgerechnet' % (
-                   w.ledger.confirmed, w.ledger.loads, len([b for b in self.limits if os.path.isdir(b)]) if not self.tested else len(set(self.limits) | set(self.tested)), len(self.tested))]
+                   w.ledger.confirmed, w.ledger.loads, len(self.made), len(self.tested))]
         if grown:
             out.append('Speicher in der Mitte des Laufs %.0f MB, am Ende %.0f MB' % grown[:2])
         out += ['', 'Stunde   Speicher MB  höchstens  Threads  Dateien  Projekt MB  frei MB']
