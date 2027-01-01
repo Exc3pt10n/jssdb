@@ -820,7 +820,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 Ok(all) => say_missing(&all, out)?,
                 Err(e) => say(out, &format!("Achtung: Was noch einzurichten ist, ließ sich nicht feststellen: {e}"))?,
             }
-            say(out, &format!("Weiter mit: jssdb app starten {to}"))
+            let next = if in_package() && !to.contains('/') { "jssdb-server projekt" } else { "jssdb app starten" };
+            say(out, &format!("Weiter mit: {next} {to}"))
         }
         ["starten", project] => {
             if ship::whole(Path::new(project)).is_err() {
@@ -1086,7 +1087,12 @@ fn ask_company(c: &Company) -> Result<String, String> {
 
 fn say_missing(all: &[String], out: &mut dyn Write) -> Done {
     say(out, "Auf diesem Rechner ist noch einzurichten, denn es steht weder in Git noch in Sicherungen:")?;
-    all.iter().try_for_each(|m| say(out, &format!("  {m}")))
+    all.iter().try_for_each(|m| say(out, &format!("  {}", if in_package() { m.replace("\n    jssdb app ", "\n    jssdb-server app ") } else { m.clone() })))
+}
+
+/// Whether `jssdb-server app` of the package for Linux runs this, so that the commands to go on with are its own.
+fn in_package() -> bool {
+    std::env::var_os("JSSDB_SERVER").is_some()
 }
 
 fn tell_company(c: &Company, p: &Project, missing: &[String], out: &mut dyn Write) -> Done {
