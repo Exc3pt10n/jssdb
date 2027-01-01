@@ -13,6 +13,7 @@ Noch in Arbeit.
 **Neu**
 
 - Views in SQL: `CREATE VIEW` speichert eine Abfrage unter einem Namen, der sich lesen lässt wie eine Tabelle. Auch Programme, die über PostgreSQL verbunden sind, sehen sie.
+- Tabellen in SQL ändern: `ALTER TABLE` fügt Spalten hinzu, entfernt sie, benennt sie um oder gibt ihnen einen anderen Typ.
 
 ## 0.2.0
 
