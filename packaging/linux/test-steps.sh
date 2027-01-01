@@ -210,7 +210,7 @@ ok 'an update that does not start is taken back' bash -c "! /tmp/broken/jssdb-se
 ok 'everything runs on' active verkauf
 login > /dev/null
 ok 'with all entries' planned 222,00
-ok 'nothing of it is left' bash -c "! ls /opt/jssdb | grep 9.9.9"
+ok 'nothing of it is left' bash -c "! ls /opt/jssdb | grep -F 9.9.9"
 
 # An update needs a backup, and there is none of a damaged database.
 systemctl stop jssdb@zwei
