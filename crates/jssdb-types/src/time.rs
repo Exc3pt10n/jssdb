@@ -33,8 +33,44 @@ fn month_length(y: i64, m: i64) -> i64 {
     }
 }
 
+/// Days whose parts `near` can compute, more than 100,000 years to both sides.
+const NEAR: i64 = 1 << 26;
+/// Whole cycles of 400 years, so that none of these is negative.
+const CYCLES: u32 = 500;
+
 /// Year, month and day.
 pub fn civil(days: i64) -> (i64, i64, i64) {
+    if (-NEAR..NEAR).contains(&days) { near(days) } else { far(days) }
+}
+
+/// `pick` a number of each day from its year, month and day.
+pub fn civil_all(days: &[i64], pick: impl Fn(i64, i64, i64) -> i64) -> Vec<i64> {
+    let (lo, hi) = days.iter().fold((0, 0), |(lo, hi), d| (lo.min(*d), hi.max(*d)));
+    let one = |(y, m, d)| pick(y, m, d);
+    // Loops without a branch, which the compiler turns into SIMD code.
+    if lo >= -NEAR && hi < NEAR {
+        days.iter().map(|d| one(near(*d))).collect()
+    } else {
+        days.iter().map(|d| one(far(*d))).collect()
+    }
+}
+
+/// With numbers of 32 bits and few divisions, all by constants, after Neri and Schneider,
+/// "Euclidean affine functions and their application to calendar algorithms".
+#[inline(always)]
+fn near(days: i64) -> (i64, i64, i64) {
+    let n = 4 * (days as u32).wrapping_add(719_468 + 146_097 * CYCLES) + 3;
+    let century = n / 146_097;
+    // Years begin in March.
+    let p = 2_939_745 * u64::from((n % 146_097) | 3);
+    let (year, day) = ((p >> 32) as u32, p as u32 / 2_939_745 / 4);
+    let n = 2_141 * day + 197_913;
+    let (month, day, next) = (n >> 16, (n & 0xffff) / 2_141, u32::from(day >= 306));
+    let year = i64::from(100 * century + year + next) - 400 * i64::from(CYCLES);
+    (year, i64::from(month - 12 * next), i64::from(day + 1))
+}
+
+fn far(days: i64) -> (i64, i64, i64) {
     // Whole cycles of 400 years keep the sum in range for the largest numbers.
     let (days, before) = if days > 0 { (days - 5 * 146_097, 5) } else { (days, 0) };
     let z = days + 719_468;
@@ -134,6 +170,19 @@ mod tests {
         assert_eq!(format_date(i64::MIN), "-25252734927764585-06-07");
         assert_eq!(format_date(i64::MAX), "25252734927768524-07-27");
         format_timestamp(i64::MAX);
+    }
+
+    #[test]
+    fn near_days_are_as_all_others() {
+        let edges = [-NEAR, -NEAR + 1, NEAR - 1];
+        let days: Vec<i64> = (-1_000_000..3_500_000).chain((-NEAR..NEAR).step_by(997)).chain(edges).collect();
+        assert!(days.iter().all(|d| near(*d) == far(*d)));
+        let pick = |y: i64, m: i64, d: i64| y.wrapping_mul(10_000) + 100 * m + d;
+        let same = |days: &[i64]| civil_all(days, pick).iter().zip(days).all(|(got, d)| {
+            let (y, m, d) = far(*d);
+            *got == pick(y, m, d)
+        });
+        assert!(same(&days[..1000]) && same(&[0, i64::MIN, i64::MAX, NEAR, -NEAR - 1]) && same(&[]));
     }
 
     #[test]

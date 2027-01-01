@@ -448,7 +448,7 @@ impl<'a> Eval<'_, 'a> {
             Expr::DatePart(p, a) => {
                 let a = self.eval(a)?;
                 let data = match &a.data {
-                    Data::I64(d) => Data::I64(d.iter().map(|x| p.of(*x)).collect()),
+                    Data::I64(d) => Data::I64(p.of_all(d).into()),
                     Data::ConstI64(c) => Data::ConstI64(p.of(*c)),
                     _ => unreachable!("validated operand types"),
                 };

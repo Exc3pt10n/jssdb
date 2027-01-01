@@ -10,39 +10,11 @@ use std::io::{self, Read, Write};
 /// Table files carry one checksum per block of this size; the last is shorter.
 pub(crate) const BLOCK: usize = 1 << 20;
 
-const CRC_TABLES: [[u32; 256]; 8] = {
-    let mut t = [[0u32; 256]; 8];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            c = if c & 1 == 1 { c >> 1 ^ 0x82f6_3b78 } else { c >> 1 };
-            bit += 1;
-        }
-        t[0][i] = c;
-        i += 1;
-    }
-    let mut i = 0;
-    while i < 256 * 7 {
-        let c = t[i / 256][i % 256];
-        t[i / 256 + 1][i % 256] = c >> 8 ^ t[0][(c & 0xff) as usize];
-        i += 1;
-    }
-    t
-};
-
 /// CRC-32C. Detects accidental damage; it does not authenticate anything.
 #[doc(hidden)]
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    let t = &CRC_TABLES;
-    let (chunks, rest) = bytes.as_chunks::<8>();
-    let mut c = !0u32;
-    for b in chunks {
-        let x = u64::from_le_bytes(*b) ^ u64::from(c);
-        c = (0..8).fold(0, |acc, i| acc ^ t[7 - i][(x >> (8 * i) & 0xff) as usize]);
-    }
-    !rest.iter().fold(c, |c, b| c >> 8 ^ t[0][((c ^ u32::from(*b)) & 0xff) as usize])
+    // With the instructions that CPUs have for it.
+    crc32c::crc32c(bytes)
 }
 
 pub(crate) fn corrupt<T>(message: impl Into<String>) -> Result<T> {
