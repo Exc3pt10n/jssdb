@@ -3,6 +3,7 @@
 
 use crate::disk::Reason;
 use crate::runs::now;
+use crate::users::patiently;
 use jiff::{Timestamp, tz::TimeZone};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -77,7 +78,7 @@ pub fn fresh(to: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Resu
     if new.exists() {
         fs::remove_dir_all(&new).map_err(|e| failed(&new, &e))?;
     }
-    let done = create_private_dir(&new).map_err(|e| failed(&new, &e)).and_then(|()| write(&new)).and_then(|()| crate::users::patiently(|| fs::rename(&new, to)).map_err(|e| failed(to, &e)));
+    let done = create_private_dir(&new).map_err(|e| failed(&new, &e)).and_then(|()| write(&new)).and_then(|()| patiently(|| fs::rename(&new, to)).map_err(|e| failed(to, &e)));
     if done.is_err() {
         // Tried again every hour, incomplete copies would fill the disk.
         let _ = fs::remove_dir_all(&new);
@@ -118,7 +119,7 @@ fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<bool, Stri
     let mut copied = HashSet::new();
     for _ in 0..100 {
         let mut again = false;
-        let entries = match fs::read_dir(from) {
+        let entries = match patiently(|| fs::read_dir(from)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             all => all.map_err(|e| failed(from, &e))?,
         };
@@ -161,7 +162,7 @@ fn copy_entry(entry: &fs::DirEntry, target: &Path, left_out: &[PathBuf]) -> Resu
     // A link to nothing is an error.
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound && !path.is_symlink();
     // Follows links, whose content would be missing otherwise.
-    let kind = match fs::metadata(&path) {
+    let kind = match patiently(|| fs::metadata(&path)) {
         Err(e) if gone(&e) => return Ok(false),
         kind => kind.map_err(|e| failed(&path, &e))?,
     };
@@ -172,7 +173,7 @@ fn copy_entry(entry: &fs::DirEntry, target: &Path, left_out: &[PathBuf]) -> Resu
         create_private_dir(target).map_err(|e| failed(target, &e))?;
         return copy_files(&path, target, left_out);
     }
-    match crate::users::patiently(|| copy_file(&path, target)) {
+    match patiently(|| copy_file(&path, target)) {
         Err(e) if gone(&e) => return Ok(false),
         Err(e) => {
             use io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
@@ -298,7 +299,6 @@ pub fn made(backup: &Path) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::users::patiently;
 
     #[test]
     fn others_can_write_while_a_file_is_copied() {
