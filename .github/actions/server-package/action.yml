@@ -1,0 +1,87 @@
+name: Server package
+description: >-
+  Builds the package for a server with Linux the way it is handed out, and tries it in containers with systemd: install,
+  update from the first version and from the previous one, way back, removal. The package is in RUNNER_TEMP/new.
+  Needs a checkout with all commits and RUSTUP_TOOLCHAIN.
+
+inputs:
+  token:
+    description: To look for the previous version among the releases
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      shell: bash
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+    - name: Build the package
+      shell: bash
+      run: packaging/linux/build.sh "$RUNNER_TEMP/new"
+
+    # The first version that was handed out. It writes storage format 1, which makes the way back harder. There was no
+    # package then, so the program is packed with the script of today. The program never changes, the script does.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: old
+      with:
+        path: old-program
+        key: server-package-old-873244d9b124fa7b4e4d41523b2db45d61d965ed
+
+    - name: Build the program of the first version
+      if: steps.old.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        git clone -q --no-checkout . "$RUNNER_TEMP/source"
+        git -C "$RUNNER_TEMP/source" checkout -q 873244d9b124fa7b4e4d41523b2db45d61d965ed
+        JSSDB_SOURCE="$RUNNER_TEMP/source" CARGO_TARGET_DIR="$RUNNER_TEMP/target" packaging/linux/build.sh "$RUNNER_TEMP/unused"
+        mkdir old-program
+        strip -o old-program/jssdb "$RUNNER_TEMP/target/linux-package/release/jssdb"
+
+    - name: Pack the first version
+      shell: bash
+      run: JSSDB_PROGRAM=old-program/jssdb packaging/linux/build.sh "$RUNNER_TEMP/old"
+
+    - name: Fetch the previous version
+      id: previous
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        file=$(packaging/release.sh previous .tar.gz "$RUNNER_TEMP/previous")
+        echo "file=$file" | tee -a "$GITHUB_OUTPUT"
+
+    # Until a version is published, the package that was handed out on 1 January 2027 stands for it.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: steps.previous.outputs.file == ''
+      id: handed-out
+      with:
+        path: handed-out
+        key: server-package-handed-out-e3a0ef091f
+
+    - name: Build the package of 1 January 2027
+      if: steps.previous.outputs.file == '' && steps.handed-out.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        git clone -q --no-checkout . "$RUNNER_TEMP/handed-out"
+        git -C "$RUNNER_TEMP/handed-out" checkout -q e3a0ef091f
+        CARGO_TARGET_DIR="$RUNNER_TEMP/target-handed-out" "$RUNNER_TEMP/handed-out/packaging/linux/build.sh" handed-out
+
+    - name: Update from the first version on Ubuntu 24.04
+      shell: bash
+      run: |
+        docker build -q -t jssdb-try-ubuntu - < packaging/linux/Dockerfile.ubuntu
+        packaging/linux/test-package.sh "$RUNNER_TEMP"/new/*.tar.gz "$RUNNER_TEMP"/old/*.tar.gz jssdb-try-ubuntu
+
+    - name: Update from the previous version on Ubuntu 24.04
+      if: ${{ !cancelled() && steps.previous.outcome == 'success' }}
+      shell: bash
+      env:
+        PREVIOUS: ${{ steps.previous.outputs.file }}
+      run: packaging/linux/test-package.sh "$RUNNER_TEMP"/new/*.tar.gz "${PREVIOUS:-$(ls handed-out/*.tar.gz)}" jssdb-try-ubuntu
+
+    # The same as Red Hat 8, with the oldest glibc that the program is made for.
+    - name: Update from the first version on AlmaLinux 8
+      if: ${{ !cancelled() && steps.previous.outcome == 'success' }}
+      shell: bash
+      run: packaging/linux/test-package.sh "$RUNNER_TEMP"/new/*.tar.gz "$RUNNER_TEMP"/old/*.tar.gz almalinux/8-init

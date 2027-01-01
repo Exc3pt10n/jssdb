@@ -67,6 +67,8 @@ The other way round, developers can fetch [test data](platform.md#test-data-from
 
 ## Updating the program
 
+What an update keeps, and what the numbers mean, is promised [in the handbook](handbuch/versionen.md) (German). Changes are listed in the [change log](../CHANGELOG.md).
+
 Unpack the new archive and run the same command as for the first time:
 
 ```sh
@@ -133,7 +135,7 @@ Damage usually comes from the disk or the memory of the machine, so check both b
 `packaging/linux/build.sh OUTPUT_DIR` needs Docker, Python and Rust. It links the program in a container of Debian 10, so that it runs with every glibc from 2.28 on.
 `packaging/linux/test-package.sh NEW OLD IMAGE` installs the archive OLD in a container with systemd, updates to NEW, goes back with and without the data, tries an update that does not start and one without a backup, removes everything and installs again.
 
-The check "Server package" (`.github/workflows/server-package.yml`) does all this on Ubuntu 24.04 and AlmaLinux 8, with a program of 31 December 2026 as the old one. It runs on main, and for pull requests that change the packaging or a dependency. It uploads nothing, so the file to hand out is built separately.
+The check "Server package" (`.github/workflows/server-package.yml`) does all this on Ubuntu 24.04 and AlmaLinux 8, with a program of 31 December 2026 as the old one, and on Ubuntu also with the previous version from its release. As long as nothing is published, the package of 1 January 2027 (e3a0ef091f) stands for that. It runs on main and for every pull request that is not only documentation. It uploads nothing. The file to hand out comes from the workflow [New version](releasing.md#the-button), which does the same steps.
 
 **Tried** on 1 January 2027 with these steps, in containers on Ubuntu 22.04 and 24.04 and AlmaLinux 8, 9 and 10 (the same as Red Hat 8 to 10), with the example project, a program from before storage format 2 as the old version, a certificate on port 443, and the container killed at the end. On Debian 11 to 13, SUSE Leap 15.6 and 16.0 and Fedora only the program was started, not the service.
 **Not tried:** a real machine, SELinux (containers have none; the package sets the labels with `restorecon`), and updates of large projects.
@@ -155,4 +157,4 @@ On 31 December 2026, with containers that run systemd on one cloud machine, a ne
 | Small tables with one wrong byte | the platform does not start and names them; works again after deleting them and a run |
 | Renewed certificate, first with a key that the platform may not read | the old one stays, the new one is used once the rights are right |
 
-Not tried: cutting the power of a real machine, a real company network, Windows as the server, more than two people at once, and an update that changes the storage format, because there has been none.
+Not tried: cutting the power of a real machine, a real company network, Windows as the server, more than two people at once, and, at that time, an update that changes the storage format.
