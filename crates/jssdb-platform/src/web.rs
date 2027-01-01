@@ -646,6 +646,10 @@ impl Web {
                     app.worked(run);
                     app.renew();
                     app.print = print(&project, self.start);
+                    // What somebody can take back is listed by `Merkmale`.
+                    let traits = |p: &Project, n: &str| p.plannings.get(n).map(|p| p.traits.iter().map(|t| t.0.clone()).collect::<Vec<_>>());
+                    let old = std::mem::take(&mut app.undo);
+                    app.undo = old.into_iter().filter(|(k, _)| traits(&app.project, &k[0]) == traits(&project, &k[0])).collect();
                     app.project = project;
                     let root = app.project.root.clone();
                     drop(app);

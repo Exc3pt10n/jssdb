@@ -11,6 +11,7 @@ mod area;
 mod assistant;
 mod backup;
 mod build;
+mod carry;
 mod calendar;
 mod catalog;
 mod changes;

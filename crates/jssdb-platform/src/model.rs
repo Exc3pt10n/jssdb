@@ -583,6 +583,10 @@ pub struct Planning {
     pub shown: Option<(Span, usize)>,
     /// Those that can be planned, if not all that are shown.
     pub open: Option<(Span, usize)>,
+    /// `Merkmale` of before over which entries may be added up.
+    pub dropped: Vec<(String, usize)>,
+    /// What entries from before a `Merkmal` was there get for it.
+    pub earlier: Vec<(String, usize, jssdb_types::Value)>,
     pub line: usize,
 }
 
@@ -1640,6 +1644,31 @@ impl Reader<'_> {
     }
 
     /// `{von: 202701, bis: 202712}`, where one of both can be missing.
+    /// `bisher: {kanal: LADEN}`.
+    fn earlier(&mut self, own: &[(String, usize)], known: &BTreeMap<String, Trait>) -> Vec<(String, usize, jssdb_types::Value)> {
+        let Some(node) = self.get("bisher") else { return Vec::new() };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'bisher' muss so aussehen: {kanal: LADEN}");
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (name, node) in entries {
+            let (line, Value::Text(text)) = (node.line, node.value) else {
+                self.problem(node.line, format!("'bisher' braucht für '{name}' genau einen Wert"));
+                continue;
+            };
+            if !own.iter().any(|(t, _)| *t == name) {
+                self.problem(line, format!("'{name}' aus 'bisher' steht nicht in 'merkmale'"));
+            } else if let Some(t) = known.get(&name) {
+                match crate::access::value(&text, t.ty) {
+                    Some(v) => out.push((name, line, v)),
+                    None => self.problem(line, format!("'{text}' ist kein Wert vom Typ {} für '{name}'", t.ty.name())),
+                }
+            }
+        }
+        out
+    }
+
     fn span(&mut self, key: &str, node: Node, of: &str, ty: Type) -> Option<Span> {
         let line = node.line;
         let Value::Map(entries) = node.value else {
@@ -1976,7 +2005,7 @@ impl Project {
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), any_day, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, (&mut problems, &mut belongs), |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "struktur", "filter", "zeigen", "planen", "titel", "freigabe"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "struktur", "filter", "zeigen", "planen", "titel", "freigabe", "entfallen", "bisher"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -2000,6 +2029,11 @@ impl Project {
                 Some((r.span(key, node.clone(), of, ty)?, node.line))
             };
             let (shown, open) = (span("zeigen"), span("planen"));
+            let dropped = r.list("entfallen");
+            for (t, line) in dropped.iter().filter(|(t, _)| traits.iter().any(|(o, _)| o == t)) {
+                r.problem(*line, format!("'{t}' steht auch in 'merkmale', kann also nicht entfallen"));
+            }
+            let earlier = r.earlier(&traits, &p.traits);
             let (structure, mut filters) = (r.text("struktur"), r.filters());
             if let Some((s, line)) = structure.as_ref().and_then(|(s, line)| Some((p.structures.get(s)?, line))) {
                 filters.extend(s.scope.iter().map(|(t, _, l)| (t.clone(), *line, l.clone())));
@@ -2015,7 +2049,7 @@ impl Project {
                     r.problem(*line, "'planen' muss innerhalb von 'zeigen' liegen, sonst wäre nicht zu sehen, was geplant wird");
                 }
             }
-            Some(Planning { title: r.title("planung"), filters, structure, shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
+            Some(Planning { title: r.title("planung"), filters, structure, shown, open, dropped, earlier, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.functions = each(root, FUNCTIONS, (&mut problems, &mut belongs), |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);

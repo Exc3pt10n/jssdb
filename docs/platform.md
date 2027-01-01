@@ -334,6 +334,18 @@ filter: {konto: {von: 6000, bis: 6999}, region: [Nord, West]}
 
 What does not meet it is not part of the planning: the form leaves it out of rows and sums, entries, functions and Excel files cannot write it, and **Ist-Werte übernehmen** does not copy it. Reports show only planned values that meet it, but all of the figures beside them. It holds for everybody, while `werte` of a role only limit what one person sees. Like rights it follows the `stammdaten` of today. Several plannings can share the `sicht`, such as one for costs and one for revenue, but each keeps its own values. A change of the filter deletes nothing.
 
+**The `merkmale` of a planning can change when it already has entries.** `vorschau` and the preview of `ausliefern` say what happens to them, and the next run does it:
+
+- **A new `merkmal`:** What was entered before stands under `(leer)` there, or under a value that you name with `bisher: {region: Nord}`. That value is needed if a `filter` or `zeigen` would hide `(leer)`, and it must be one that the `merkmal` allows.
+- **A `merkmal` less:** If several planned values would become one, this is refused, with their number and an example, until the planning says `entfallen: [region]`. The values are then added up. Scenarios and drafts count as people see them, with the version below.
+- **The way back:** Put the `merkmal` in again and every entry has its old value. The journal keeps the column behind its own. What was entered in between has no value there and stands under `(leer)`.
+- **Until the next run** nobody can enter or comment anything in this planning, because the data are still as before.
+- **Comments** go along. Locks of single columns hold only while the same `merkmal` is the last one; the run says how many do not. What **Rückgängig** could take back is forgotten.
+- **Not possible** is another type for a `merkmal` or the figure. Take a new name for the planning then.
+- **Programs before this** refuse a planning whose journal has such a column, without changing anything.
+
+`bisher` and `entfallen` may stay in the file or go after the run; the entries remain as they are.
+
 ### Converting currencies and units
 
 A table with rates is a `bestand` like every other, loaded from a file or a database. A file in `kurse/` says how to read it:

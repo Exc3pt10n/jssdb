@@ -42,6 +42,19 @@ fn across(plan: &Planning) -> Option<&str> {
     plan.traits.last().filter(|_| plan.traits.len() > 1).map(|(t, _)| t.as_str())
 }
 
+/// How many values of a `Merkmal` are locked, in all versions of a planning.
+pub fn values(name: &str, of: &str, db: &Database) -> usize {
+    let Some(t) = db.table(LOCKS).filter(|t| t.schema().fields == schema()) else { return 0 };
+    let mut last = BTreeMap::new();
+    for row in 0..t.rows() {
+        let get = |c: usize| t.columns()[c].get(row);
+        if get(0) == Value::Utf8(name.into()) && get(2) == Value::Utf8(of.into()) {
+            last.insert((get(1).to_string(), shown(&get(3))), get(4) == Value::Bool(true));
+        }
+    }
+    last.values().filter(|l| **l).count()
+}
+
 impl Locks {
     pub fn read(name: &str, plan: &Planning, version: &str, db: &Database) -> Locks {
         // A draft is locked with its version.

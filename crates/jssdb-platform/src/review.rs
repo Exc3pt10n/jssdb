@@ -1,6 +1,7 @@
 //! Comments on planned values, and the way of a version from its planners to somebody who approves
 //! it. Both are lines in tables of their own that are only ever added to.
 
+use crate::carry;
 use crate::build::{append_own, store};
 use crate::http::{list, text as json};
 use crate::model::{Approval, Planning, Type};
@@ -9,7 +10,8 @@ use crate::runs::now;
 use jssdb_persist::Store;
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Field, Meaning, Value};
-use std::collections::HashSet;
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, HashSet};
 
 pub const COMMENTS: &str = "plattform_kommentare";
 pub const STEPS: &str = "plattform_freigaben";
@@ -27,7 +29,7 @@ fn schema(own: [&str; 2]) -> Vec<Field> {
     names.iter().map(|n| Type::TEXT.field(n, false)).chain([time.field("zeit", false)]).collect()
 }
 
-fn comments() -> Vec<Field> {
+pub fn comments() -> Vec<Field> {
     schema(["merkmale", "kommentar"])
 }
 
@@ -43,6 +45,42 @@ pub struct Said {
     pub text: String,
     pub user: String,
     pub time: i64,
+}
+
+/// The rows of all comments.
+pub fn all_comments(db: &Database) -> Vec<Vec<Value>> {
+    let Some(t) = db.table(COMMENTS).filter(|t| t.schema().fields == comments()) else { return Vec::new() };
+    (0..t.rows()).map(|r| t.columns().iter().map(|c| c.get(r)).collect()).collect()
+}
+
+/// Let the places of comments say which value belongs to which `Merkmal`, because those of the planning change. Before
+/// it had those in `had`, and those in `filled` are new, with the values that entries got. Returns whether there was anything to do.
+pub fn move_comments(name: &str, had: &[Field], filled: &BTreeMap<String, String>, rows: &mut [Vec<Value>]) -> bool {
+    let mut any = false;
+    for row in rows.iter_mut().filter(|r| r[0] == text(name)) {
+        let Value::Utf8(place) = &row[2] else { continue };
+        let mut by_name = match serde_json::from_str(place) {
+            Ok(Json::Object(all)) => all,
+            Ok(Json::Array(all)) if all.len() == had.len() => had.iter().map(|f| f.name.clone()).zip(all).collect(),
+            _ => continue,
+        };
+        for (n, v) in filled {
+            if by_name.get(n).is_none_or(Json::is_null) {
+                by_name.insert(n.clone(), if v.is_empty() { Json::Null } else { v.clone().into() });
+            }
+        }
+        row[2] = text(&Json::Object(by_name).to_string());
+        any = true;
+    }
+    any
+}
+
+/// A place as `place` writes it.
+fn in_order(what: String, m: &Mask) -> String {
+    match serde_json::from_str(&what) {
+        Ok(Json::Object(all)) => list(m.rows.iter().chain(&m.column).map(|f| all.get(&f.name).and_then(Json::as_str).map_or("null".into(), json))),
+        _ => what,
+    }
 }
 
 fn read(of: &str, schema: &[Field], name: &str, version: &str, db: &Database) -> Vec<Said> {
@@ -86,6 +124,7 @@ pub fn comments_in(name: &str, version: &str, m: &Mask, db: &Database) -> Vec<Sa
     let mut all = read(COMMENTS, &comments(), name, version, db);
     if !all.is_empty() {
         let places = places(m);
+        all.iter_mut().for_each(|c| c.what = in_order(std::mem::take(&mut c.what), m));
         all.retain(|c| places.contains(&c.what));
     }
     all
@@ -94,6 +133,7 @@ pub fn comments_in(name: &str, version: &str, m: &Mask, db: &Database) -> Vec<Sa
 /// `key` has the `Merkmale` as the form sent them.
 pub fn comment(name: &str, version: &str, key: &[Option<&str>], said: &str, m: &Mask, user: &str, to: &mut Store) -> Result<(), String> {
     let said = typed(said)?.ok_or("der Kommentar ist leer")?;
+    carry::is_current(name, m.rows.iter().chain(&m.column).map(|f| f.name.as_str()), to.database())?;
     let at = list(key.iter().map(|k| k.map_or("null".into(), json)));
     // Says the same about values that do not exist and those that one may not see.
     if !places(m).contains(&at) {
