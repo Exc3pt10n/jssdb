@@ -1,6 +1,6 @@
 # Builds the installer and tries it on a real Windows, with the update from earlier versions, for every change. Wine, in
 # which it is developed, hides some faults: the first installer crashed on every start.
-# The steps are in .github/actions/windows-setup. Nothing leaves this job: no artifact, no cache, no release.
+# The steps are in .github/actions/windows-setup. Nothing leaves this job: no artifact, no release.
 name: Windows setup
 
 on:
