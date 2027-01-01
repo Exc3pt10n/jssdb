@@ -16,7 +16,8 @@ docker run -d --name "$box" --privileged --cgroupns=host --network none --tmpfs 
   -v "$keys:/keys:ro" -v "$here/test-steps.sh:/steps.sh:ro" "$3" > /dev/null
 up() {
   for _ in $(seq 30); do
-    case $(docker exec "$box" systemctl is-system-running 2> /dev/null) in running | degraded) return ;; esac
+    # For `degraded` systemctl fails, and a plain `return` would pass that on and end the script without a word.
+    case $(docker exec "$box" systemctl is-system-running 2> /dev/null) in running | degraded) return 0 ;; esac
     sleep 1
   done
 }
