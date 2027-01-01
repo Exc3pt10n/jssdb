@@ -2,7 +2,7 @@
 //! that a crash leaves either the old or the new ones, and the client that sends them.
 
 use crate::tls::client;
-use crate::web::SHIP;
+use crate::web::{SHIP, TESTS, UNKNOWN};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use std::collections::BTreeMap;
@@ -295,6 +295,14 @@ impl Client {
             self.cookie = cookie.split(';').next().unwrap_or("").into();
         }
         Ok(if head.starts_with("HTTP/1.1 200 ") { Ok(body.into()) } else { Err(body.into()) })
+    }
+
+    /// Ask what test data would contain, or for the data with the code from that answer.
+    pub fn test_data(&mut self, user: &str, password: &str, agreed: Option<&str>) -> Result<String, String> {
+        self.post("/api/anmelden", &[("name", user), ("passwort", password)])??;
+        let done = self.post(TESTS, &agreed.map(|a| ("zustimmung", a)).into_iter().collect::<Vec<_>>());
+        let _ = self.post("/api/abmelden", &[]);
+        done?.map_err(|e| if e == UNKNOWN { "der Server kennt noch keine Testdaten. Dort läuft eine ältere Version von JSSDB".into() } else { e })
     }
 
     /// Send the model. Without `agreed` the server only says what would change.

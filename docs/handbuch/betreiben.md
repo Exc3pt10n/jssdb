@@ -116,6 +116,42 @@ jssdb app ausliefern verkauf https://server.firma.de --nutzer chef --ja 19f229e4
 
 Vorher macht der Server eine Sicherung. Dafür muss er mit `--sicherungen` laufen. Daten, Nutzer und Planwerte bleiben auf dem Server, übertragen wird nur das Modell. Scheitert der Lauf, bleibt das alte Modell in Kraft.
 
+## Testdaten auf den PC holen
+
+Damit du auf dem PC nicht mit erfundenen Zahlen entwickelst, schickt der Server einen Ausschnitt seiner Daten. Vertrauliches ersetzt er vorher. Auf dem PC brauchst du nur das Modell, keine Dateien und keinen Zugang zu euren Datenbanken:
+
+```sh
+jssdb app testdaten verkauf https://server.firma.de --nutzer chef
+```
+
+Das zeigt zuerst nur, welche Tabellen kämen und was mit jeder Spalte geschieht. Mit dem Code aus dieser Antwort holst du sie:
+
+```sh
+jssdb app testdaten verkauf https://server.firma.de --nutzer chef --ja 4fe5192e8ea8e872
+```
+
+Danach sind alle Tabellen und Berichte auf dem PC neu berechnet. **Was dort vorher in den Rohdaten stand, ist ersetzt.** `jssdb app testdaten verkauf` zeigt, welche Tabellen Testdaten sind, und mit `--loeschen` lädt das Projekt wieder aus seinen eigenen Quellen.
+
+- **Namen, Texte und Nummern** werden durch erfundene ersetzt, in allen Tabellen durch dieselben. Aufträge finden also weiter ihren Kunden.
+- **Beträge und Mengen** werden verfälscht. Reihenfolge und Größe stimmen ungefähr, die Zahlen nicht.
+- **Unverändert** bleiben Tage, an denen etwas gebucht wurde, und Werte, die im Modell selbst stehen, etwa die Region in einer Rolle. Von Tagen, die nur etwas beschreiben, wie ein Geburtsdatum, bleibt das Jahr.
+- **Nicht dabei** sind Planwerte, Nutzer und das Protokoll.
+
+Was für eure Daten anders sein soll, schreibst du in `testdaten.yaml`. Die Datei gehört zum Modell und gilt, sobald du sie ausgeliefert hast:
+
+```sh
+# testdaten.yaml
+hoechstens: 50000            # Zeilen je Tabelle, sonst 100000
+auswahl: {kunde: 10}         # von 10 % der Kunden alle Zeilen, in jeder Tabelle
+felder: {warengruppe: offen} # ist nicht vertraulich
+tabellen:
+  kunden_roh: {bemerkung: leer}
+```
+
+Holen darf die Daten, wer die Rolle `alles` hat oder eine mit `testdaten: ja`. Jede Abholung steht im Protokoll des Servers.
+
+**Das ist kein vollständiger Schutz.** Wer eure Firma kennt, kann den größten Kunden vielleicht an der Zahl seiner Aufträge erkennen. Behandle Testdaten deshalb weiter als vertraulich, und lies die Vorschau, bevor du sie zum ersten Mal holst.
+
 ## Ladeläufe überwachen
 
 Die Seite **Ladeläufe** zeigt den aktuellen Lauf, wie frisch jede Tabelle ist und was die letzten Läufe getan haben. Von dort startest du einen Lauf oder lädst eine einzelne Tabelle neu. Sehen kann sie, wer `laden: ja` hat.

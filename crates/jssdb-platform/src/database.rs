@@ -2,11 +2,11 @@
 //! through here, so that another database could take its place.
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute_with};
-use jssdb_jqir::{AggFunc, Aggregate, Expr, JoinKind, Node, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
+use jssdb_jqir::{AggFunc, Aggregate, CmpOp, Expr, JoinKind, Node, TextFn, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
 use jssdb_optimizer::Planner;
 use jssdb_sql::{Content, SqlError, Statement};
 use jssdb_storage::{Database, Room, Table};
-use jssdb_types::{Cancel, DataType, Error, Field};
+use jssdb_types::{Cancel, DataType, Error, Field, Meaning, Value};
 use std::collections::{BTreeSet, HashMap};
 
 /// A name in SQL. Names of models contain nothing that needs escaping.
@@ -84,9 +84,26 @@ pub struct Origins {
 
 /// Where the columns of a query come from. `None` for a wrong query.
 pub fn origins(sql: &str, db: &Database) -> Option<Origins> {
+    trace(sql, db).map(|t| t.0)
+}
+
+/// How a query deals with the content of columns.
+#[derive(Debug, Default)]
+pub struct Looks {
+    /// Values that it compares columns with, for being equal or not.
+    pub values: Vec<(Value, Places)>,
+    /// Columns whose order, parts or size matter to it.
+    pub inside: Places,
+}
+
+pub fn looks(sql: &str, db: &Database) -> Option<Looks> {
+    trace(sql, db).map(|t| t.1)
+}
+
+fn trace(sql: &str, db: &Database) -> Option<(Origins, Looks)> {
     let q = jssdb_sql::compile(sql, db).ok()?;
     let plan = validate(q.plan.clone(), db).ok()?;
-    let mut t = Tracer { db, own: HashMap::new(), rows: Places::new() };
+    let mut t = Tracer { db, own: HashMap::new(), rows: Places::new(), looks: Looks::default(), beside: Places::new() };
     for r in &q.plan.recursions {
         let mut all = t.node(&r.first);
         // Each round can only add columns, and there are few of them.
@@ -104,7 +121,7 @@ pub fn origins(sql: &str, db: &Database) -> Option<Origins> {
     found.truncate(found.len() - q.hidden);
     let names = plan.output_schema().fields.iter().map(|f| f.name.clone());
     let tables = q.plan.tables.iter().map(|t| t.0.clone()).filter(|t| !t.is_empty()).collect();
-    Some(Origins { columns: names.zip(found).collect(), rows: t.rows, tables })
+    Some((Origins { columns: names.zip(found).collect(), rows: t.rows, tables }, Looks { inside: &t.looks.inside - &t.beside, ..t.looks }))
 }
 
 /// The columns of a query that computes each row from one row of the only table it reads, in the same
@@ -138,9 +155,43 @@ struct Tracer<'a> {
     /// Tables that the query computes by itself.
     own: HashMap<&'a str, Vec<Places>>,
     rows: Places,
+    looks: Looks,
+    /// Columns by which windows are divided.
+    beside: Places,
 }
 
 impl<'a> Tracer<'a> {
+    /// Remember what an expression does with columns of these origins, and return its own.
+    fn of(&mut self, e: &Expr, from: &[Places]) -> Places {
+        match e {
+            Expr::Column(_) | Expr::Literal(..) => {}
+            Expr::Compare(CmpOp::Eq | CmpOp::Ne, a, b) => {
+                for (one, other) in [(a, b), (b, a)] {
+                    if let Expr::Literal(_, v) = &**other {
+                        self.looks.values.push((v.clone(), of(one, from)));
+                    }
+                }
+                self.of(a, from);
+                self.of(b, from);
+            }
+            Expr::Compare(_, a, b) | Expr::Arith(_, a, b) => {
+                let both = &self.of(a, from) | &self.of(b, from);
+                self.looks.inside.extend(both);
+            }
+            // Zeros in front and digits that become a number do not depend on which digits these are.
+            Expr::Text(TextFn::Pad { .. }, a) => drop(self.of(a, from)),
+            Expr::FromText(r, a) if r.ty == DataType::Int64 && r.meaning == Meaning::Plain => drop(self.of(a, from)),
+            Expr::Text(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => {
+                let all = self.of(a, from);
+                self.looks.inside.extend(all);
+            }
+            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => drop(self.of(a, from)),
+            Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => [a, b].into_iter().for_each(|e| drop(self.of(e, from))),
+            Expr::If(a, b, c) => [a, b, c].into_iter().for_each(|e| drop(self.of(e, from))),
+        }
+        of(e, from)
+    }
+
     /// The origins of each column that a node yields.
     fn node(&mut self, n: &Node) -> Vec<Places> {
         match n {
@@ -153,17 +204,18 @@ impl<'a> Tracer<'a> {
             }
             Node::Filter { predicate, input } => {
                 let from = self.node(input);
-                self.rows.extend(of(predicate, &from));
+                let found = self.of(predicate, &from);
+                self.rows.extend(found);
                 from
             }
             Node::Project { exprs, input } => {
                 let from = self.node(input);
-                exprs.iter().map(|(_, e)| of(e, &from)).collect()
+                exprs.iter().map(|(_, e)| self.of(e, &from)).collect()
             }
             Node::Aggregate { keys, aggs, input } => {
                 let from = self.node(input);
-                let values = aggs.iter().map(|a| a.arg.as_ref().map_or_else(Places::new, |e| of(e, &from)));
-                keys.iter().map(|(_, e)| of(e, &from)).chain(values).collect()
+                let args = keys.iter().map(|(_, e)| Some(e)).chain(aggs.iter().map(|a| a.arg.as_ref()));
+                args.map(|e| e.map_or_else(Places::new, |e| self.of(e, &from))).collect()
             }
             Node::Join { kind, on, condition, left, right } => {
                 let mut from = self.node(left);
@@ -172,7 +224,10 @@ impl<'a> Tracer<'a> {
                 for i in on.iter().flat_map(|(l, r)| [*l, wide + r]) {
                     self.rows.extend(from[i].iter().cloned());
                 }
-                self.rows.extend(condition.iter().flat_map(|c| of(c, &from)));
+                if let Some(c) = condition {
+                    let found = self.of(c, &from);
+                    self.rows.extend(found);
+                }
                 if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
                     from.truncate(wide);
                 }
@@ -186,6 +241,8 @@ impl<'a> Tracer<'a> {
             }
             Node::Window { partition, order, funcs, input } => {
                 let mut from = self.node(input);
+                // They decide which row a value comes from, but are no part of it.
+                self.beside.extend(partition.iter().flat_map(|c| from[*c].clone()));
                 let frame: Vec<usize> = partition.iter().copied().chain(order.iter().map(|k| k.column)).collect();
                 for f in funcs {
                     let new = frame.iter().copied().chain(f.arg).flat_map(|c| from[c].clone()).collect();
@@ -286,7 +343,6 @@ pub fn rows_within(table: &str, columns: &[String], sql: &str, db: &Database, ro
 #[cfg(test)]
 mod improved {
     use super::*;
-    use jssdb_types::Value;
 
     /// 30,000 sales of 50 products, of which `shift` have no master data.
     fn sales(shift: i64) -> Database {
@@ -383,5 +439,16 @@ mod tests {
             assert_eq!(trace(sql), want, "{sql}");
         }
         assert_eq!(origins("SELECT nothing FROM a", &db), None);
+
+        let look = |sql: &str| {
+            let l = looks(sql, &db).unwrap();
+            let values: Vec<_> = l.values.iter().map(|(v, p)| format!("{v}={}", show(p))).collect();
+            format!("{} | {}", values.join(" "), show(&l.inside))
+        };
+        assert_eq!(look("SELECT k FROM a WHERE x = 7 AND y IN (1, 2) AND k > 5"), "7=a.x 1=a.y 2=a.y | a.k");
+        assert_eq!(look("SELECT CASE WHEN x <> 3 THEN y * 100 END AS c FROM a"), "3=a.x | a.y");
+        assert_eq!(look("SELECT a.k FROM a LEFT JOIN b ON b.k = a.k AND b.z = 4 WHERE CAST(a.x AS TEXT) LIKE '1%'"), "4=b.z | a.x");
+        // Neither zeros in front nor dividing a window depend on which values these are.
+        assert_eq!(look("SELECT LPAD(CAST(k AS TEXT), 8, '0') AS l, SUM(y) OVER (PARTITION BY x ORDER BY k) AS s FROM a"), " | ");
     }
 }

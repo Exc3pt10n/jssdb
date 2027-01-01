@@ -722,6 +722,8 @@ pub struct Role {
     pub lock: bool,
     /// Whether they may approve plannings.
     pub approve: bool,
+    /// Whether they may fetch test data, in which everything is protected as the model says.
+    pub test_data: bool,
     /// What `alle` leaves out because it lacks a `Merkmal` of `values`: what it is, its name, the `Merkmal` and the line.
     pub left_out: Vec<(&'static str, String, String, usize)>,
     pub line: usize,
@@ -763,6 +765,61 @@ pub struct Schedule {
     pub every: Option<u32>,
     /// Seconds from the end of one look for new rows to the next, with the line that says so.
     pub quick: Option<(u32, usize)>,
+}
+
+/// What happens to a column before it leaves the server as test data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Guard {
+    /// Something else in its place, the same for equal values in all tables.
+    Replace,
+    /// A number of about the same size, in a scale that nobody is told.
+    Blur,
+    /// Only the year of a day remains.
+    Year,
+    Empty,
+    /// As it is.
+    Open,
+}
+
+impl Guard {
+    pub const ALL: [(&'static str, Guard); 5] =
+        [("ersetzen", Guard::Replace), ("verfaelschen", Guard::Blur), ("jahr", Guard::Year), ("leer", Guard::Empty), ("offen", Guard::Open)];
+
+    /// Whether it makes sense for a type.
+    pub fn suits(self, ty: Type) -> bool {
+        match self {
+            Guard::Replace => ty == Type::TEXT || ty == Type::INTEGER,
+            Guard::Blur => ty.is_number(),
+            Guard::Year => ty == Type::TEXT || ty == Type::INTEGER || matches!(ty.meaning, Meaning::Date | Meaning::Timestamp),
+            Guard::Empty | Guard::Open => true,
+        }
+    }
+}
+
+/// `testdaten.yaml`: how data are protected that leave the server for development, and how many.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TestRules {
+    /// Rows for each table.
+    pub most: Option<usize>,
+    /// Percent of the values of a `Merkmal` or column whose rows come along.
+    pub share: Vec<(String, u32, usize)>,
+    /// By `Merkmal` or column, in all `Rohdaten`.
+    pub fields: Vec<(String, Guard, usize)>,
+    pub tables: Vec<TestTable>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TestTable {
+    pub name: String,
+    pub line: usize,
+    /// It comes without rows.
+    pub without: bool,
+    pub fields: Vec<(String, Guard, usize)>,
+}
+
+impl TestRules {
+    pub const FILE: &str = "testdaten.yaml";
+    pub const MOST: usize = 1_000_000;
 }
 
 /// Columns of the table that keeps what was planned, besides the `Merkmale`.
@@ -828,6 +885,7 @@ pub struct Project {
     pub functions: BTreeMap<String, Function>,
     pub roles: BTreeMap<String, Role>,
     pub schedule: Option<Schedule>,
+    pub test_data: TestRules,
     pub areas: BTreeMap<String, Area>,
     /// The area of each part that has one, by folder and name, with the line that says so.
     pub belongs: Belongs,
@@ -969,6 +1027,31 @@ impl Reader<'_> {
     /// What something means, in the words of people.
     fn about(&mut self) -> String {
         self.text("beschreibung").map_or(String::new(), |t| t.0)
+    }
+
+    /// A map, or nothing if the key is missing.
+    fn entries_of(&mut self, key: &str, with: &str) -> Vec<(String, Node)> {
+        match self.get(key) {
+            None => Vec::new(),
+            Some(Node { value: Value::Map(entries), .. }) => entries,
+            Some(n) => {
+                self.problem(n.line, format!("'{key}' muss {with} enthalten"));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Columns with what happens to them in test data.
+    fn guards(&mut self, key: &str) -> Vec<(String, Guard, usize)> {
+        let mut out = Vec::new();
+        for (name, node) in self.entries_of(key, "Felder mit ihrer Behandlung, etwa ort: offen") {
+            let known = Guard::ALL.map(|g| g.0);
+            match &node.value {
+                Value::Text(t) if known.contains(&t.as_str()) => out.extend(Guard::ALL.iter().find(|g| g.0 == t).map(|g| (name, g.1, node.line))),
+                _ => self.problem(node.line, format!("'{name}' braucht eines davon: {}", known.join(", "))),
+            }
+        }
+        out
     }
 
     /// The keys within a map.
@@ -1940,7 +2023,7 @@ impl Project {
             }
         }
         p.roles = each(root, ROLES, (&mut problems, &mut belongs), |r| {
-            r.only(&["rolle", "berichte", "planungen", "ansehen", "verborgen", "werte", "laden", "sperren", "freigeben"]);
+            r.only(&["rolle", "berichte", "planungen", "ansehen", "verborgen", "werte", "laden", "sperren", "freigeben", "testdaten"]);
             let mut selection = |key| match r.list(key) {
                 names if names.len() == 1 && names[0].0 == Selection::ALL => Selection::All(names[0].1),
                 names => Selection::These(names),
@@ -1950,9 +2033,11 @@ impl Project {
             let load = r.one_of("laden", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let lock = r.one_of("sperren", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let approve = r.one_of("freigeben", &[("ja", true), ("nein", false)]).unwrap_or(false);
-            Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, left_out: Vec::new(), line: r.line })
+            let test_data = r.one_of("testdaten", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, test_data, left_out: Vec::new(), line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
+        p.test_data = read_test_rules(root, &mut problems)?;
         p.belongs = belongs;
         crate::area::limit_roles(&mut p);
         crate::access::limit_roles(&mut p);
@@ -1960,9 +2045,9 @@ impl Project {
     }
 }
 
-fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Option<Schedule>> {
-    const FILE: &str = "zeitplan.yaml";
-    let text = match std::fs::read_to_string(root.join(FILE)) {
+/// A file of the model beside its folders.
+fn alone<T>(root: &Path, file: &str, problems: &mut Vec<Problem>, f: impl FnOnce(&mut Reader) -> T) -> std::io::Result<Option<T>> {
+    let text = match std::fs::read_to_string(root.join(file)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         text => text?,
     };
@@ -1970,23 +2055,65 @@ fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Op
         Ok(Node { line, value: Value::Map(entries) }) => (line, entries),
         Ok(n) => (n.line, Vec::new()),
         Err((line, message)) => {
-            problems.push(Problem { file: FILE.into(), line, message });
+            problems.push(Problem { file: file.into(), line, message });
             return Ok(None);
         }
     };
-    let mut r = Reader { file: FILE.into(), entries, line, problems };
-    r.only(&["taeglich", "alle_minuten", "alle_sekunden"]);
-    let mut s = r.times();
-    if let Some((text, line)) = r.text("alle_sekunden") {
-        s.quick = text.parse().ok().filter(|m| (5..=3600).contains(m)).map(|n| (n, line));
-        if s.quick.is_none() {
-            r.problem(line, "'alle_sekunden' muss eine Zahl von 5 bis 3600 sein");
+    Ok(Some(f(&mut Reader { file: file.into(), entries, line, problems })))
+}
+
+pub const SCHEDULE: &str = "zeitplan.yaml";
+
+fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Option<Schedule>> {
+    alone(root, SCHEDULE, problems, |r| {
+        r.only(&["taeglich", "alle_minuten", "alle_sekunden"]);
+        let mut s = r.times();
+        if let Some((text, line)) = r.text("alle_sekunden") {
+            s.quick = text.parse().ok().filter(|m| (5..=3600).contains(m)).map(|n| (n, line));
+            if s.quick.is_none() {
+                r.problem(line, "'alle_sekunden' muss eine Zahl von 5 bis 3600 sein");
+            }
         }
-    }
-    if r.entries.is_empty() {
-        r.problem(line, "die Datei braucht 'taeglich', 'alle_minuten' oder 'alle_sekunden'");
-    }
-    Ok(Some(s))
+        if r.entries.is_empty() {
+            r.problem(r.line, "die Datei braucht 'taeglich', 'alle_minuten' oder 'alle_sekunden'");
+        }
+        s
+    })
+}
+
+fn read_test_rules(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<TestRules> {
+    let rules = alone(root, TestRules::FILE, problems, |r| {
+        r.only(&["hoechstens", "auswahl", "felder", "tabellen"]);
+        let mut rules = TestRules::default();
+        if let Some((text, line)) = r.text("hoechstens") {
+            rules.most = text.parse().ok().filter(|n| (1..=TestRules::MOST).contains(n));
+            if rules.most.is_none() {
+                r.problem(line, format!("'hoechstens' ist die größte Zahl von Zeilen je Tabelle, von 1 bis {}", TestRules::MOST));
+            }
+        }
+        for (name, node) in r.entries_of("auswahl", "Merkmale mit Prozenten, etwa kunde: 10") {
+            match &node.value {
+                Value::Text(t) if t.parse().is_ok_and(|n: u32| (1..=100).contains(&n)) => rules.share.push((name, t.parse().unwrap_or(100), node.line)),
+                _ => r.problem(node.line, format!("'{name}' braucht eine ganze Zahl von 1 bis 100: So viel Prozent der Werte kommen mit")),
+            }
+        }
+        rules.fields = r.guards("felder");
+        for (name, node) in r.entries_of("tabellen", "Rohdaten mit ihren Feldern, etwa kunden_roh: {ort: offen}") {
+            let line = node.line;
+            let mut t = TestTable { name, line, without: false, fields: Vec::new() };
+            match node.value {
+                Value::Text(what) if what == "leer" => t.without = true,
+                Value::Map(_) => {
+                    let entries = vec![(t.name.clone(), node)];
+                    t.fields = Reader { file: r.file.clone(), entries, line, problems: r.problems }.guards(&t.name);
+                }
+                _ => r.problem(line, format!("'{}' braucht Felder, etwa {{ort: offen}}, oder 'leer': Dann kommt keine Zeile mit", t.name)),
+            }
+            rules.tables.push(t);
+        }
+        rules
+    })?;
+    Ok(rules.unwrap_or_default())
 }
 
 fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {

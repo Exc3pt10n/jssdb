@@ -484,7 +484,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     let planning = std::fs::read_to_string(f.0.join("p/.agents/skills/jssdb-planung/SKILL.md")).unwrap();
     let beside = |file: &str| std::fs::read_to_string(path.with_file_name(file)).unwrap();
     // AICA loads at most this many characters at once.
-    assert!([&guide, &planning, &beside("bereiche.md"), &beside("quellen.md"), &beside("stichtage.md"), &beside("strukturen.md")].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
+    assert!([&guide, &planning, &beside("bereiche.md"), &beside("quellen.md"), &beside("stichtage.md"), &beside("strukturen.md"), &beside("testdaten.md")].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
     f.write(&format!("p/{GUIDE}"), "alt");
     f.write("noch.csv", "Kunde,Betrag\nA,1\n");
     f.ok(&["vorschlag", "@p", "@noch.csv"]);

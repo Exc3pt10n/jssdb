@@ -39,7 +39,7 @@ Months in text, such as `02.2027` or `2027-02`, become numbers like 202702 under
 
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1. A line that begins with `Hinweis:` is no error: the model works, but a chart in it would be hard to read, or a name may mean something else than you think.
 
-`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `bereiche.md` about areas, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `bereiche.md` about areas, `stichtage.md` tells about relations and key dates, `strukturen.md` about lines of your own, and `testdaten.md` about [test data](#test-data-from-a-server). [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
 
 ## Finding what there is
 
@@ -166,6 +166,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `kurse/` | Which table converts currencies or units, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
+| `testdaten.yaml` | How data are disguised that developers [fetch from a server](#test-data-from-a-server), optional |
 | `zugang/` | Users with hashed passwords, the databases with theirs, and the log of [changes](#who-changed-what). Keeps itself out of Git |
 | `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
 
@@ -984,6 +985,7 @@ werte:                       # optional: only rows with these values
 laden: nein                  # ja: may load data and read messages of runs
 freigeben: nein              # ja: may approve the plannings of which they see all
 sperren: nein                # ja: may lock and unlock the plannings of which they see all
+testdaten: nein              # ja: may fetch disguised test data, of all tables
 ```
 
 - **What no role allows is refused.** The role `alles` always exists and may do everything.
@@ -1145,6 +1147,46 @@ The first command sends the model to the server, which checks it, computes it wi
 - **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
 - **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
 - **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.
+
+## Test data from a server
+
+```sh
+jssdb app testdaten verkauf https://server.firma.de:4080 --nutzer chef                          # only show
+jssdb app testdaten verkauf https://server.firma.de:4080 --nutzer chef --ja 4fe5192e8ea8e872    # fetch
+jssdb app testdaten verkauf                                                                     # which tables are test data
+jssdb app testdaten verkauf --loeschen                                                          # back to the own sources
+```
+
+This brings an excerpt of the data of a server to the computer where the model is developed. The server disguises it before it sends anything. Only the `rohdaten` travel; the computer computes everything else from them with its own model. There they take the place of the files, databases and streams, which need not exist, and `ausfuehren` leaves them alone until `--loeschen`. A column that is new in the model stays empty, with a warning. Plan values, users and the log stay on the server.
+
+What happens to a column follows from its type and from how the model uses it:
+
+| Column | Treatment |
+|---|---|
+| Texts, whole numbers that are no figure | `ersetzen`: another value of the same kind, the same one in all tables and at every fetch. Numbers and codes keep their length, and two values never become one. Names and free texts become two invented words |
+| Figures | `verfaelschen`: times a secret factor for all, and up to 10 % more or less for each value |
+| Days that only describe something, such as a birthday | `jahr`: 1 January of the same year |
+| Other days, points in time, yes and no | `offen`: as they are |
+
+Values that the model names stay, because it would no longer work without them: those that SQL compares with, and those in filters, roles, `erlaubt` and hierarchies. The preview lists the treatment of every column.
+
+`testdaten.yaml` in the project folder says what should be different. It is part of the model, so the server follows the version that was shipped to it:
+
+```yaml
+hoechstens: 50000                   # rows per table; otherwise 100,000, at most 1,000,000
+auswahl: {kunde: 10}                # all rows of 10 % of the customers, in every table that has one
+felder: {warengruppe: offen}        # a Merkmal or a column, in all tables
+tabellen:
+  kunden_roh: {bemerkung: leer}     # single columns
+  gehaelter_roh: leer               # no rows of this table
+```
+
+Without `auswahl`, a table with more rows than allowed sends every nth one. Then an order may arrive without all of its lines.
+
+- **Who may:** people with the role `alles` or one with `testdaten: ja`. Each fetch stands in the log of the server before data leaves it.
+- **The secret** is in `zugang/testdaten.schluessel` on the server. It is made at the first use and is part of backups. Without it nobody can compute the replacements. If it is deleted, the next fetch replaces everything differently.
+- **Order and parts are lost.** `konto BETWEEN 5000 AND 6999` or `LIKE '50%'` no longer fit to replaced values. The preview says for which columns the model does this. `offen` helps if they are not confidential. A constant that a query writes into a column, such as an account of its own, is not among the values that stay.
+- **It is a disguise, not anonymity.** How often something occurs, when, and roughly how large it is compared with others remains, or the data would be useless for development. Who knows the company can recognize the largest customer by that. Treat test data as confidential, and use `leer` for what must not leave the server in any form.
 
 ## Testing the pages
 

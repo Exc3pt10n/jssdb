@@ -66,6 +66,8 @@ jssdb app ausliefern verkauf https://server.firma.de --nutzer chef
 
 A later version goes the same way while people work. Entries that arrive meanwhile wait or are kept; none is lost.
 
+The other way round, developers can fetch [test data](platform.md#test-data-from-a-server) that the server disguises first. `zugang/testdaten.schluessel` belongs to that. It never leaves the server: whoever has it can find out which replacement stands for which value.
+
 ## Users and certificate
 
 - **Users** can be changed at any time: `su -s /bin/sh jssdb -c 'jssdb app nutzer /var/lib/jssdb/verkauf anna --rollen vertrieb'`. All commands for the project run under the account `jssdb`. As `root` they refuse a folder that belongs to another account, because links placed there could lead them to files of the system.
