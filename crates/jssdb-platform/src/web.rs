@@ -38,7 +38,7 @@ use crate::openid::BACK;
 use crate::users::{Sessions, Users, user_name};
 use crate::tries::{Devices, From};
 use crate::visitors::{Visitor, Visitors};
-use crate::watch::{self, ANY_TIME, BACKUP, CERTIFICATE, CERTIFICATE_NEW, CERTIFICATE_URGENT, DATABASE, DISK, DISK_BACKUPS, DISK_SECOND, DISK_TEMPORARY, Folder, Health, POINTS, PROTOCOL, SECOND_BACKUP, Watch, WRITING};
+use crate::watch::{self, ANY_TIME, BACKUP, CERTIFICATE, CERTIFICATE_NEW, CERTIFICATE_URGENT, DATABASE, DELETION, DISK, DISK_BACKUPS, DISK_SECOND, DISK_TEMPORARY, Folder, Health, POINTS, PROTOCOL, SECOND_BACKUP, Watch, WRITING};
 use jssdb_execution::{Gate, Pass};
 use jssdb_persist::Store;
 use jssdb_types::Cancel;
@@ -258,6 +258,16 @@ struct Web {
 /// Why the platform does not serve other computers.
 pub const FOR_OTHERS: &str = "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)";
 
+/// Say on the board whether a deletion waits to be finished. Messages go elsewhere, so this does not name files, which can
+/// be called like the person.
+fn tell_deletion(watch: &Watch, done: bool) {
+    if done {
+        watch.fine(DELETION, now());
+    } else {
+        watch.wrong(DELETION, "Das Löschen einer Person ist nicht zu Ende gekommen. Bis dahin lädt JSSDB keine Dateien, und die Person kann noch in Dateien stehen. Woran es liegt, steht beim nächsten Laden unter Ladeläufe.");
+    }
+}
+
 /// Answer until the program ends. Other computers can be let in only with encryption, because
 /// passwords cross the network, and with users, because otherwise everybody may read and plan.
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
@@ -272,15 +282,14 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
     protocol::model(&root, &protocol::model_files(&root), &user(), "Start").map_err(invalid)?;
     let data = data.unwrap_or_else(|| root.join(crate::backup::DATABASE));
-    {
+    let deleted = {
         // A deletion that was interrupted.
         let mut app = app.lock().unwrap_or_else(PoisonError::into_inner);
         let (p, db) = (app.project.clone(), app.store.database().clone());
         // People can still work. Only loading has to wait, see `finish_deletion`.
-        if let Err(e) = person::finish(&p, &data, db, &user(), &mut || app.store.checkpoint().map(drop).map_err(|e| e.to_string())) {
-            eprintln!("Löschen einer Person: {e}");
-        }
-    }
+        let done = person::finish(&p, &data, db, &user(), &mut || app.store.checkpoint().map(drop).map_err(|e| e.to_string()));
+        done.inspect_err(|e| eprintln!("Löschen einer Person: {e}")).is_ok()
+    };
     let users = Users::of(&root);
     let closed = users.read().map_err(invalid)?.is_some();
     company::prepare(&root, &user()).map_err(invalid)?;
@@ -310,6 +319,8 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
         [CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW].iter().for_each(|c| watch.expect(*c, ANY_TIME));
     }
     watch::expect_rooms(&watch, &folders);
+    watch.expect(DELETION, ANY_TIME);
+    tell_deletion(&watch, deleted);
     let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
@@ -946,11 +957,12 @@ impl Web {
     fn run(&self, why: &str, user: &str, load: Load) -> Result<Vec<String>, String> {
         let reason = &reason(why, load);
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        self.finish_deletion(user)?;
         let root = self.app().project.root.clone();
         let begin = now();
         let (progress, _shown) = self.show(begin, reason, user);
         self.run_model(&Run { begin, reason, user, progress: &progress }, load, || {
+            // In here, so that a run that fails because of it is in the list. Nobody looks at what a schedule answers.
+            self.finish_deletion(user)?;
             let files = protocol::model_files(&root);
             Ok((crate::command::read(&root)?, files))
         })
@@ -1357,10 +1369,12 @@ impl Web {
             return Ok(());
         }
         self.uploads.clear();
-        person::finish(&p, &self.data, db, user, &mut || {
+        let done = person::finish(&p, &self.data, db, user, &mut || {
             self.fold_if(|_| true)?;
             if self.app().store.has_failed() { Err("die Datenbank kann gerade nicht speichern".into()) } else { Ok(()) }
-        })
+        });
+        tell_deletion(&self.watch, done.is_ok());
+        done
     }
 
     /// Find, hand out or delete what there is about a person.

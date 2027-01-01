@@ -445,19 +445,3 @@ pub fn drop_plan(access: &Path) -> Result<(), String> {
         _ => Ok(()),
     }
 }
-
-/// Correct the deliveries of a project that came from a backup.
-pub fn redact(p: &Project, edits: &[Edit]) -> Result<(), String> {
-    for f in edits {
-        let to = p.root.join(&f.name);
-        let failed = |e: std::io::Error| format!("{}: {}", to.display(), e.reason());
-        match &f.new {
-            None => std::fs::remove_file(&to).map_err(failed)?,
-            Some(new) => {
-                let beside = to.with_extension("neu");
-                std::fs::write(&beside, new).and_then(|()| put(&beside, &to)).map_err(failed)?;
-            }
-        }
-    }
-    Ok(())
-}

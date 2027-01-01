@@ -334,7 +334,13 @@ fn a_deletion_that_was_cut_off_is_finished_later() {
         let cookie = sign_in(addr, "chef", &chief);
         assert_eq!(request(addr, "GET", "/api/bericht?name=summe", &cookie, "").0, "200");
         let load = || request(addr, "POST", "/api/ausfuehren", &cookie, "").1;
+        let health = || request(addr, "GET", "/health", "", "").1;
+        assert!(health().contains("warnung"), "{}", health());
         assert!(load().contains("aber noch nicht überall"));
+        // Also where somebody sees it who was not there, as with a schedule.
+        assert!(request(addr, "GET", "/api/laeufe", &cookie, "").1.contains("aber noch nicht überall"));
+        let state = || request(addr, "GET", "/api/verwaltung/zustand", &cookie, "").1;
+        assert!(state().contains("Löschen nicht zu Ende"), "{}", state());
         let code = request(addr, "POST", "/api/person", &cookie, "tun=loeschen&wer=kunde%3D4712").1;
         assert!(code.contains("aber noch nicht überall"), "{code}");
         fs::remove_dir_all(copy.0.join("p/daten/.a_1.csv.neu")).unwrap();
@@ -342,6 +348,7 @@ fn a_deletion_that_was_cut_off_is_finished_later() {
         copy.write("p/daten/a_2.csv", "kdnr,auftrag,monat,menge,notiz\n4712,A7,3,1,\n");
         let out = load();
         assert!(!out.contains("aber noch nicht"), "{out}");
+        assert!(!state().contains("Löschen nicht zu Ende"), "{}", state());
         let done = Folder(copy.0.join("danach"));
         copy_all(&copy.0.join("p"), &done.0.join("p"));
         assert_eq!(done.query("SELECT kdnr, auftrag FROM a_roh ORDER BY auftrag"), ["4712|A2", "4713|A3", "4712|A5", "4713|A6", "4712|A7"]);
@@ -459,4 +466,29 @@ fn deliveries_after_hers_count() {
     f.ok(&["ausfuehren", "@p"]);
     f.ok(&["ausfuehren", "@p", "--neu"]);
     assert_eq!(sum(), "5018");
+}
+
+/// Getting a backup back that still has her, and one of its files cannot be changed.
+#[test]
+fn a_restored_project_waits_for_its_files() {
+    let f = project("restored");
+    f.write("p/daten/.a_1.csv.neu/x", "");
+    f.ok(&["sichern", "@p", "@s"]);
+    fs::remove_dir_all(f.0.join("p/daten/.a_1.csv.neu")).unwrap();
+    f.delete(&["kunde=4711", "Erika Muster"]);
+    let backup = fs::read_dir(f.0.join("s")).unwrap().flatten().next().unwrap().path();
+    fs::create_dir_all(backup.join("zugang")).unwrap();
+    for name in ["geloescht.json", "geloescht.schluessel"] {
+        fs::copy(f.0.join("p/zugang").join(name), backup.join("zugang").join(name)).unwrap();
+    }
+    let g = Folder(f.0.join("neu"));
+    let out = f.ok(&["wiederherstellen", &backup.display().to_string(), "@neu/p"]);
+    assert!(out.contains("ACHTUNG") && out.contains("a_1.csv"), "{out}");
+    let rows = || g.query("SELECT kdnr, auftrag FROM a_roh ORDER BY auftrag");
+    assert!(g.app(&["ausfuehren", "@p"]).unwrap_err().contains("aber noch nicht überall"));
+    assert_eq!(rows(), ["4712|A2", "4713|A3", "4712|A5"]);
+    fs::remove_dir_all(g.0.join("p/daten/.a_1.csv.neu")).unwrap();
+    g.ok(&["ausfuehren", "@p"]);
+    assert_eq!(rows(), ["4712|A2", "4713|A3", "4712|A5"]);
+    assert_eq!(traces(&g.0.join("p"), &HER), Vec::<String>::new());
 }

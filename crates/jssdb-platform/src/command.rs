@@ -567,8 +567,12 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             known_area(&p, load)?;
             let mut s = open(&database(project))?;
             let user = user();
-            finish_deletion(&p, &database(project), &mut s, &user)?;
             let run = Run { begin: now(), reason: &reason("Befehl", load), user: &user, progress: &Progress::default() };
+            if let Err(e) = finish_deletion(&p, &database(project), &mut s, &user) {
+                // Nobody looks at what a schedule answers.
+                let _ = run.failed(&e, &mut s);
+                return Err(e);
+            }
             run.alone(&p, &mut s, load, &mut |changes| {
                 // Whoever closed the output still wants the run.
                 let _ = show(changes, out);
