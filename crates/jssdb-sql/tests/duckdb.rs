@@ -234,6 +234,34 @@ impl Gen<'_> {
         }
     }
 
+    /// An aggregate that is no window function. Infinities have no difference to interpolate.
+    fn other_aggregate(&mut self) -> String {
+        let of = match self.r.below(7) {
+            0 | 1 if self.tables.len() == 1 => {
+                // Each row has an id of its own, so there is one answer.
+                let by = self.r.pick(&["id", "-id", "CASE WHEN n > 0 THEN id END", "CAST(id AS VARCHAR)"]);
+                format!("{}({}, {by})", self.r.pick(&["arg_max", "arg_min", "max_by", "min_by"]), self.any())
+            }
+            2 => {
+                let x = self.number(1);
+                let q = self.r.pick(&["0.5", "0", "1", "0.25", "0.9", "0.333"]);
+                let call = match self.r.below(3) {
+                    0 => format!("median({x})"),
+                    1 => format!("quantile_cont({x}, {q})"),
+                    _ => format!("percentile_cont({q}) WITHIN GROUP (ORDER BY {x}{})", self.r.pick(&["", " DESC"])),
+                };
+                return format!("{call} FILTER (WHERE {x} BETWEEN -1e6 AND 1e6)");
+            }
+            3 => format!("quantile_disc({}, {})", self.any(), self.r.pick(&["0.5", "0", "1", "0.25", "0.9"])),
+            4 => format!("{}(DISTINCT {})", self.r.pick(&["sum", "avg", "min"]), self.number(1)),
+            5 => format!("{}({})", self.r.pick(&["bool_and", "bool_or", "count_if"]), self.bool(1)),
+            _ => self.aggregate().replace(" + count(*)", ""),
+        };
+        let of = if self.r.below(2) == 0 { of } else { format!("{of} FILTER (WHERE {})", self.bool(1)) };
+        // Without any row DuckDB gives NULL.
+        if of.starts_with("count_if") { format!("coalesce({of}, 0)") } else { of }
+    }
+
     /// A window function over the rows of FROM. Where peers are not alike, the ids of all tables
     /// settle their order.
     fn window(&mut self) -> String {
@@ -400,7 +428,7 @@ impl Gen<'_> {
                 })
                 .collect();
             items.extend(keys.iter().cloned());
-            items.extend((0..1 + self.r.below(3)).map(|_| self.aggregate()));
+            items.extend((0..1 + self.r.below(3)).map(|_| if self.r.below(3) == 0 { self.other_aggregate() } else { self.aggregate() }));
             if self.r.below(5) == 0 {
                 items.push(self.value(true));
             }

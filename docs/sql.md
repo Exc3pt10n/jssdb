@@ -36,7 +36,10 @@ LIMIT n [OFFSET m]
 
 - Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`, `IS [NOT] TRUE`, `IS [NOT] FALSE`; `= <> != < <= > >=`;
   `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`, `[NOT] LIKE 'pattern'`, `[NOT] ILIKE 'pattern'`; `+ -`; `* /`; unary `-`.
-- `COUNT(*)`, `COUNT`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`.
+- `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each also with `DISTINCT`, and `COUNT_IF(c)`, `BOOL_AND(c)`, `BOOL_OR(c)`.
+- `MODE(x)`, the most frequent value; `ARG_MAX(x, y)` and `ARG_MIN(x, y)`, also `MAX_BY` and `MIN_BY`, the x where y is largest or smallest; `ANY_VALUE(x)`.
+- `MEDIAN(x)`, `QUANTILE_CONT(x, 0.9)`, `QUANTILE_DISC(x, 0.9)` and `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)`, `PERCENTILE_DISC` likewise.
+- `aggregate(...) FILTER (WHERE condition)` for all of them.
 - Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year', t)`,
   `DATE_DIFF('unit', a, b)`, also `DATEDIFF`, with the same units: how many of them begin after `a` and up to `b`, so it is 1 hour from 9:59 to 10:01, and only for `week` how often seven days have passed,
@@ -72,7 +75,7 @@ LIMIT n [OFFSET m]
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
 Everything else is an error. Notably missing: `DISTINCT ON`, other window functions and frames, other scalar
-functions, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
+functions, standard deviations, aggregates that collect values such as `STRING_AGG`, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
 Tables can be written as `public.name`, but there are no other schemas.
 
 ## INSERT
@@ -278,6 +281,16 @@ total overflows, where DuckDB widens to 128 bits.
 **COUNT(DISTINCT x)** becomes two groupings, first by the keys and x, then by the keys. If there are other
 aggregates or a second such count, each gets a grouping of its own and joins put them together, so the
 input is read once for each.
+
+**MODE, ARG_MAX and ARG_MIN** pass over rows in which one of their arguments is NULL. If several values fit, they give the smallest of them, so that
+results do not change from run to run; DuckDB gives the one it finds first. `ANY_VALUE` is always the smallest.
+
+**MEDIAN and QUANTILE_CONT** take numbers, interpolate between the two nearest values and give an f64, for decimals too. `QUANTILE_DISC` takes one
+of the values, of any type: the first one up to which the given share of all lies. The share is a literal from 0 to 1 with at most 6 decimal
+places. These sort the values of each group, which is much slower than other aggregates: 0.9 s for 3M rows on 4 cores.
+
+**FILTER** computes nothing for the rows that it leaves out, so `SUM(a / b) FILTER (WHERE b <> 0)` is safe. `COUNT_IF` is 0 without rows, in DuckDB it is NULL.
+Each `DISTINCT`, mode, quantile, `ARG_MAX` or `ARG_MIN` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function.
 
 **SELECT DISTINCT** groups by all output columns, so NULLs count as equal. It applies after `GROUP BY` and `HAVING` and before
 `LIMIT`. `ORDER BY` can then use only what is selected.

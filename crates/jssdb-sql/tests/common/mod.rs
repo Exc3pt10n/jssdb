@@ -181,7 +181,7 @@ pub fn duckdb(mut script: String, queries: &[String]) -> Option<Vec<Vec<String>>
         println!("skipped: JSSDB_DUCKDB is not set");
         return None;
     };
-    script.insert_str(0, ".mode csv\n.nullvalue NULL\n");
+    script.insert_str(0, ".mode csv\n.nullvalue NULL\nSET order_by_non_integer_literal=true;\n");
     for q in queries {
         script += &format!(".print @@@\n{q};\n");
     }
