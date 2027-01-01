@@ -11,7 +11,7 @@ description: Datenmodell, Berichte und Dashboards dieses JSSDB-Projekts anlegen 
 
 1. Such zuerst, was es schon gibt: `jssdb app suche . Umsatz Region Monat` mit den Wörtern des Wunsches (alles zeigt `jssdb app katalog .`). Erweitere das Vorhandene nach den Schritten, die sie nennt, statt daneben Neues zu bauen. Heißt eine Kennzahl oder ein Merkmal beim Nutzer anders, schreib das Wort in dessen `beschreibung` (`beschreibung: Auch Tonnage genannt`), dann findet die Suche es. Bevor du etwas änderst oder löschst, zeigt `jssdb app verwendung . NAME`, was davon abhängt.
 2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Bei SAP-Dateien wie HRP1001 im selben Ordner genügt ein Aufruf. Das legt ein Modell an, auch mit Gültigkeit, Hierarchien und Beziehungen. Passt die Datei zu dem, was es gibt, erweitert es das. Stell dem Nutzer seine Fragen, auch zu weiteren Blättern. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
-3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Behebe alle Meldungen. Ein `Hinweis` ist kein Fehler, macht das Ergebnis aber lesbarer.
+3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Behebe alle Meldungen. Ein `Hinweis` ist kein Fehler.
 4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde und welche Berichte das trifft. Zeig es dem Nutzer, auch jedes `Achtung`.
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
@@ -206,12 +206,12 @@ baum:
     - B                      # Wert direkt unter Lebensmittel
 ```
 
-Statt `baum` geht `tabelle: NAME`, ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`.
+Oder statt `baum` `tabelle: NAME`, ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`.
 Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten. Was fehlt, steht unter `(nicht zugeordnet)`.
 
-**Struktur** (freiwillig): Zeilen oder Spalten in eigener Reihenfolge, mit Zwischensummen und Formeln, etwa eine Gewinn- und Verlustrechnung. Lies dann zuerst `strukturen.md` in diesem Ordner.
+**Struktur** (freiwillig): eigene Zeilen oder Spalten mit Zwischensummen und Formeln, etwa eine Gewinn- und Verlustrechnung. Lies dann zuerst `strukturen.md`.
 
-**Bericht:** Felder der Stammdaten stehen zur Verfügung, als stünden sie in der Sicht.
+**Bericht:** Felder der Stammdaten gehen wie die der Sicht.
 
 ```yaml
 # berichte/absatz_bericht.yaml
@@ -230,13 +230,13 @@ filter:                      # freiwillig: gilt immer
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
 abweichung: ja               # freiwillig: Ist minus Plan
-sortierung: {nach: menge, richtung: absteigend, hoechstens: 10}   # freiwillig; der Rest wird die Zeile "Übrige", im Diagramm fehlt sie
+sortierung: {nach: menge, richtung: absteigend, hoechstens: 10}   # der Rest wird die Zeile "Übrige", nicht im Diagramm
 berechnet:                   # freiwillig: rechnet mit den Summen des Berichts
   erreicht: {formel: 100 * menge / menge.plan, nachkommastellen: 1, einheit: "%", bezeichnung: Planerfüllung}
   menge_kumuliert: {kumuliert: menge}   # über die Spalten, sonst über das letzte Merkmal der Zeilen
 ```
 
-**Diagramm** (freiwillig): `diagramm: linien` in einem Bericht, auch `saeulen` oder `balken`. Mit `spalten` gibt es eine Linie je Zeile, höchstens 8, lesbar bis etwa 5. `diagramm: {art: linien, kennzahlen: [menge]}` zeigt nur diese Kennzahlen.
+**Diagramm** (freiwillig): `diagramm: linien` im Bericht, auch `saeulen` oder `balken`. Mit `spalten` eine Linie je Zeile, höchstens 8, lesbar bis etwa 5. `{art: linien, kennzahlen: [menge]}` zeigt nur diese Kennzahlen.
 
 **Übersicht** (freiwillig): mehrere Berichte auf einer Seite. Die erste nach dem Namen ist die Startseite.
 
