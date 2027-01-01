@@ -1164,14 +1164,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (root, into) = (dir.join("p"), dir.join("s"));
         std::fs::create_dir_all(root.join("zugang")).unwrap();
-        let day = 24 * 60 * 60 * 1_000_000;
-        let name = |ago: i64| format!("p-{}", jiff::Timestamp::from_microsecond(now() - ago * day).unwrap().strftime("%Y-%m-%d-%H%M%S"));
+        // Once, because the names change every second.
+        let (day, now) = (24 * 60 * 60 * 1_000_000, now());
+        let name = |ago: i64| format!("p-{}", jiff::Timestamp::from_microsecond(now - ago * day).unwrap().strftime("%Y-%m-%d-%H%M%S"));
         for ago in [20, 17, 15, 3] {
             std::fs::create_dir_all(into.join(name(ago)).join("zugang")).unwrap();
             std::fs::write(into.join(name(ago)).join(crate::backup::MARK), crate::backup::origin(&root).unwrap()).unwrap();
         }
         let left = || std::fs::read_dir(&into).unwrap().count();
-        let entry = |ago: i64| Entry { number: 1, time: now() - ago * day, sums: false, keys: Vec::new(), words: Vec::new(), empty: BTreeMap::new() };
+        let entry = |ago: i64| Entry { number: 1, time: now - ago * day, sums: false, keys: Vec::new(), words: Vec::new(), empty: BTreeMap::new() };
         for (ago, want) in [(13, 4), (16, 2), (14, 1)] {
             write_list(&root.join("zugang"), &[entry(ago)]).unwrap();
             crate::backup::forget_old(&root, &into).unwrap();
