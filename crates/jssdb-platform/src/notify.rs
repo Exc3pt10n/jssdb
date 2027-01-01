@@ -152,6 +152,8 @@ pub struct Situation {
     pub running: Option<i64>,
     /// When a run was due before the platform was started.
     pub missed: Option<i64>,
+    /// The last run, if it failed and that could not be written down.
+    pub unwritten: Option<Past>,
 }
 
 /// A run that should have started while the platform was not running.
@@ -185,11 +187,16 @@ pub fn troubles(p: &Project, db: &Database, s: &Situation, zone: &TimeZone) -> V
     if let Some(quick) = last_quick(db).filter(|l| l.result == FAILED && l.begin + AWAY <= s.now) {
         add("neue_zeilen".into(), false, format!("Seit {} lassen sich keine neuen Zeilen laden{}.", show_time(quick.begin), place(&quick)));
     }
+    if let Some(l) = &s.unwritten {
+        add("aufschreiben".into(), false, format!(
+            "Der Lauf vom {} ({}) ist fehlgeschlagen, und nicht einmal das ließ sich speichern. Vermutlich ist die Festplatte voll. Alle Tabellen sind wie vor dem Lauf.",
+            show_time(l.begin), l.reason));
+    }
     if let Some(due) = s.missed {
         add(format!("ausgefallen {due}"), true, format!(
             "Der Lauf vom {} ist ausgefallen, weil die Plattform nicht lief. Er wird nach dem Start um {} nachgeholt.", show_time(due), show_time(s.start)));
     }
-    let last = last_whole(db).map_or(s.start, |l| l.begin).max(s.missed.map_or(0, |_| s.start)).max(s.running.unwrap_or(0));
+    let last = last_whole(db).map_or(s.start, |l| l.begin).max(s.missed.map_or(0, |_| s.start)).max(s.running.unwrap_or(0)).max(s.unwritten.as_ref().filter(|l| whole(l)).map_or(0, |l| l.begin));
     let late = if s.running.is_some() { LATE_BEHIND } else { LATE };
     if let Some(due) = p.schedule.as_ref().and_then(|c| next_due(c, last, zone)).filter(|due| due + late < s.now) {
         let why = s.running.map_or(String::new(), |r| format!(", weil der vom {} noch läuft", show_time(r)));
@@ -286,6 +293,8 @@ pub fn title(root: &Path) -> String {
 #[derive(Default)]
 pub struct Sender {
     waits: BTreeMap<String, (i64, i64)>,
+    /// What people were told, if it could not be written down. Otherwise they would be told again every time.
+    unsaved: Option<Told>,
     /// Why somebody was not reached, by name.
     pub failed: BTreeMap<String, String>,
 }
@@ -294,8 +303,8 @@ impl Sender {
     /// Tell everybody what is new to them.
     pub fn tell(&mut self, root: &Path, all: &BTreeMap<String, Way>, troubles: &[Trouble], now: i64) -> Result<(), String> {
         let ways = Ways::of(root);
-        let before = ways.told();
-        let mut told = before.clone();
+        let saved = ways.told();
+        let mut told = self.unsaved.take().unwrap_or_else(|| saved.clone());
         told.retain(|n, _| all.contains_key(n));
         self.failed.retain(|n, _| all.contains_key(n));
         for (name, way) in all {
@@ -317,7 +326,10 @@ impl Sender {
             }
             told.insert(name.clone(), after);
         }
-        if told != before { ways.remember(&told) } else { Ok(()) }
+        if told == saved {
+            return Ok(());
+        }
+        ways.remember(&told).inspect_err(|_| self.unsaved = Some(told))
     }
 }
 
@@ -386,7 +398,7 @@ mod tests {
         let begin = last_whole(&db).unwrap().begin;
         let zone = TimeZone::UTC;
         let found = |minutes: i64, running: Option<i64>, missed: Option<i64>| {
-            let s = Situation { now: begin + minutes * MINUTE, start: begin, running: running.map(|m| begin + m * MINUTE), missed };
+            let s = Situation { now: begin + minutes * MINUTE, start: begin, running: running.map(|m| begin + m * MINUTE), missed, unwritten: None };
             troubles(&p, &db, &s, &zone).into_iter().map(|t| t.key).collect::<Vec<_>>()
         };
         assert!(found(74, None, None).is_empty());
@@ -404,7 +416,12 @@ mod tests {
         // Loading one table does not make up for it.
         crate::command::run(&["ausfuehren", &dir.display().to_string(), "--tabelle", "roh"].map(String::from), &mut Vec::new()).unwrap_err();
         let (p, db) = state();
-        let all = troubles(&p, &db, &Situation { now: crate::runs::now(), start: begin, running: None, missed: None }, &zone);
+        let all = troubles(&p, &db, &Situation { now: crate::runs::now(), start: begin, running: None, missed: None, unwritten: None }, &zone);
+        // A run that could not be written down is not taken for one that did not begin.
+        let lost = Past { begin: begin + 60 * MINUTE, end: 0, reason: "Zeitplan".into(), user: String::new(), result: FAILED.into(), message: "geheim".into() };
+        let full = Situation { now: begin + 100 * MINUTE, start: begin, running: None, missed: None, unwritten: Some(lost) };
+        let full = troubles(&p, &db, &full, &zone);
+        assert!(full.iter().any(|t| t.key == "aufschreiben" && !t.text.contains("geheim")) && full.iter().all(|t| t.key != "ausgefallen"));
         assert!(all.len() == 1 && all[0].text.contains("(Befehl) ist fehlgeschlagen, an der Tabelle roh aus daten/a.csv.") && !all[0].text.contains("geheim"), "{all:?}");
 
         // An area that fails by itself is named, and is over with its next run.
@@ -416,7 +433,7 @@ mod tests {
         let area = || crate::command::run(&["ausfuehren", &dir.display().to_string(), "--bereich", "lager"].map(String::from), &mut Vec::new());
         let texts = || {
             let (p, db) = state();
-            troubles(&p, &db, &Situation { now: crate::runs::now(), start: begin, running: None, missed: None }, &zone).into_iter().map(|t| t.text).collect::<Vec<_>>()
+            troubles(&p, &db, &Situation { now: crate::runs::now(), start: begin, running: None, missed: None, unwritten: None }, &zone).into_iter().map(|t| t.text).collect::<Vec<_>>()
         };
         write("daten/b.csv", "y\ngeheim\n");
         area().unwrap_err();
@@ -448,6 +465,36 @@ mod tests {
         // One minute, then two; in between nothing is tried.
         assert_eq!([0, 1, 2, 3, 6].map(&mut waits), [1, 2, 2, 4, 4]);
         assert!(Ways::of(&dir).told().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// As on a full disk.
+    #[test]
+    fn nobody_is_told_twice_if_that_cannot_be_written_down() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let dir = std::env::temp_dir().join(format!("jssdb-unsaved-{}", std::process::id()));
+        let blocked = dir.join("zugang/gemeldet.neu");
+        fs::create_dir_all(&blocked).unwrap();
+        let channel = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let all = BTreeMap::from([("t".to_string(), Way::Teams(format!("http://{}/x", channel.local_addr().unwrap())))]);
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for c in channel.incoming() {
+                let (mut c, mut length) = (BufReader::new(c.unwrap()), 0);
+                let head = (&mut c).lines().map(|l| l.unwrap().to_lowercase()).take_while(|l| !l.is_empty());
+                head.for_each(|l| length = l.strip_prefix("content-length: ").map_or(length, |n| n.parse().unwrap()));
+                c.by_ref().take(length).read_to_end(&mut Vec::new()).unwrap();
+                c.get_mut().write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
+                tell.send(()).unwrap();
+            }
+        });
+        let mut sender = Sender::default();
+        let mut at = |minutes: i64| (sender.tell(&dir, &all, &[trouble("a")], minutes * MINUTE).is_ok(), told.try_iter().count());
+        assert_eq!(at(0), (false, 1));
+        assert_eq!(at(1), (false, 0));
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(at(2), (true, 0));
+        assert!(Ways::of(&dir).told()["t"]["a"].open);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -22,6 +22,7 @@ mod convert;
 mod csv;
 mod database;
 mod directory;
+mod disk;
 mod export;
 mod extend;
 mod follow;

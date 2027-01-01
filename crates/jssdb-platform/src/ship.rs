@@ -1,6 +1,7 @@
 //! A model on its way to a server: which files belong to it, putting them in place there so
 //! that a crash leaves either the old or the new ones, and the client that sends them.
 
+use crate::disk::Reason;
 use crate::tls::client;
 use crate::web::{SHIP, TESTS, UNKNOWN};
 use rustls::pki_types::ServerName;
@@ -26,8 +27,8 @@ const LOCAL: [&str; 3] = ["daten", "datenbank", "zugang"];
 /// To compute what a new model changes can take long.
 const PATIENCE: Duration = Duration::from_secs(60 * 60);
 
-fn failed(path: &Path, e: &dyn std::fmt::Display) -> String {
-    format!("{}: {e}", path.display())
+fn failed(path: &Path, e: &std::io::Error) -> String {
+    format!("{}: {}", path.display(), e.reason())
 }
 
 /// Whether a path names a file of a model, and nothing outside of it on any system.
@@ -94,7 +95,13 @@ fn write(root: &Path, files: &Files) -> Result<(), String> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|e| failed(dir, &e))?;
         }
-        let done = File::create(&path).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()));
+        // On a full disk the files that stay as they are must not be lost.
+        let is_there = fs::read(&path).is_ok_and(|t| t == text.as_bytes());
+        let done = if is_there {
+            File::options().write(true).open(&path).and_then(|f| f.sync_all())
+        } else {
+            File::create(&path).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+        };
         done.map_err(|e| failed(&path, &e))?;
     }
     Ok(())
@@ -265,7 +272,7 @@ impl Client {
             None => Some(client(None)?),
             Some(path) => {
                 let pem = fs::read(path).map_err(|e| failed(path, &e))?;
-                Some(client(Some(&pem)).map_err(|e| failed(path, &e))?)
+                Some(client(Some(&pem)).map_err(|e| format!("{}: {e}", path.display()))?)
             }
         };
         Ok(Client { server, tls: config.map(Arc::new), cookie: String::new() })

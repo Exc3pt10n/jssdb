@@ -40,9 +40,9 @@ byte is sent. A response without `END`, `DONE` or `ERROR` was cut off.
 |---|---|---|
 | `sql`, `plan` | The query is invalid | stays open |
 | `execution` | Overflow, division by zero or an engine limit | stays open |
-| `read-only` | The server does not allow changes, or no longer since a write failed. Nothing was changed | stays open |
+| `read-only` | The server does not allow changes, or an earlier write failed and cannot be [undone](#writing) yet. Nothing was changed | stays open |
 | `file` | The [file](#loading-files) to load cannot be read, does not fit the table, or is none that may be loaded. Nothing was changed | stays open |
-| `storage` | Storing a change failed. The message says whether nothing was changed or [only a restart](#writing) shows whether it took effect | stays open |
+| `storage` | Storing a change failed. Nothing was changed, unless the message says that it could not be [undone](#writing) | stays open |
 | `transaction` | There is no transaction to end, or one is already open | stays open |
 | `conflict` | Another client has changed the same rows, or a table that the transaction replaces. The transaction is over and nothing was stored; repeat it | stays open |
 | `aborted` | An earlier statement of the transaction failed. For `COMMIT`: nothing was stored, and the transaction is over | stays open |
@@ -88,8 +88,11 @@ no other `jssdb` command can use it meanwhile. JQIR only reads.
   So `timeout`, `cancelled` and `shutdown` mean that nothing was changed.
 - **If the connection breaks before the answer**, the client cannot know whether the change was stored. Look before
   repeating it.
-- **If storing fails**, for example on a full disk, the answer is `storage`. It is unknown whether the change will be there
-  after a restart. Until then queries see the state without it, and further writes are refused.
+- **If storing fails**, for example on a full disk, the answer is `storage`. What may have reached the files is undone at once, so
+  nothing was changed and writing goes on: the next write works as soon as there is room. If even undoing fails, the message says so. Queries see the
+  state without the change, but it may be there after a restart. Every further write first tries again to undo it, and is refused with `read-only` if that fails.
+- **Deleting needs some room, too.** `DROP TABLE` writes a few KB before it frees anything, and `DELETE` frees disk only with the next
+  [checkpoint](#checkpoints). If nothing at all is left, make room elsewhere on the disk first.
 
 **Adding rows is cheap, changing them is not.** `INSERT` writes behind the rows that are there, and running queries do not
 notice. `UPDATE` and `DELETE` copy the whole table, since running queries may still read the old one. For a moment it then exists twice, and

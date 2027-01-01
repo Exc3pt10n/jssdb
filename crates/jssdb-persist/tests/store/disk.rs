@@ -86,6 +86,13 @@ fn random_histories_match_a_model() {
 }
 
 #[test]
+fn a_full_disk_has_its_own_error() {
+    let error = |kind: std::io::ErrorKind| Error::from(std::io::Error::from(kind));
+    assert!(matches!(error(std::io::ErrorKind::StorageFull), Error::Full(_)));
+    assert!(matches!(error(std::io::ErrorKind::PermissionDenied), Error::Io(_)));
+}
+
+#[test]
 fn rejected_requests_change_nothing() {
     let dir = Temp::new("rejected");
     let mut s = Store::open(&dir.0).unwrap();

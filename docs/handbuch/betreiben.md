@@ -293,6 +293,7 @@ Auf der Seite kann niemand das Protokoll ändern. Es ist aber eine Datei im Proj
 | `the database is open elsewhere` | Die Seite oder ein anderer Befehl benutzt die Datenbank. Lade auf der Seite oder beende sie |
 | `für andere Rechner braucht es ein Zertifikat …` | `--adresse` verlangt Zertifikat, Schlüssel und mindestens einen Nutzer |
 | `dafür reicht der Speicher nicht …` | Ein Lauf liest zu viel auf einmal oder ein Bericht hat zu viele Zeilen, siehe [Viele Daten](#viele-daten) |
+| `Die Festplatte ist voll …` | Nichts Gespeichertes geht verloren, und Berichte gehen weiter. Schaffe Platz außerhalb des Projekts, dann geht es ohne Neustart weiter. Im Ordner `datenbank` darfst du nichts löschen |
 | Ein Lauf scheitert | Nichts ist gespeichert. Die Seite **Ladeläufe** nennt Tabelle, Datei und Zeile. Behebe die Ursache und wiederhole den Lauf |
 | Berichte zeigen keine Namen | Der Lauf warnt mit „stehen nicht in den Stammdaten“. Meist schreiben zwei Systeme Nummern verschieden, etwa mit und ohne führende Nullen |
 | Alle Nutzer haben ihr Passwort verloren | `jssdb app nutzer PROJEKT NAME --neues-passwort` auf dem Rechner, auf dem JSSDB läuft |

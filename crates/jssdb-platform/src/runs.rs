@@ -87,20 +87,26 @@ impl Run<'_> {
         Ok((edit_own(RUNS, schema(), steps::ranges(gone), &[row], db)?, begin))
     }
 
-    /// Write down that the run failed. That it could not be written down is worth no second error.
-    pub fn failed(&self, message: &str, to: &mut Store) {
+    /// Write down that the run failed. Returns its line if that fails, too, as on a full disk.
+    pub fn failed(&self, message: &str, to: &mut Store) -> Option<Past> {
         // A database that is down for hours is worth one line and no writing every few seconds.
         if self.reason == QUICK && last(to.database()).is_some_and(|l| l.reason == QUICK && l.result == FAILED && l.message == message) {
-            return;
+            return None;
         }
         let write = |db: &Database| {
             let (line, begin) = self.line(FAILED, message, db)?;
             let step = steps::write(begin, &[], self.progress.failed(message, db), db)?;
             Ok::<_, String>([line].into_iter().chain(step).collect())
         };
-        if let Ok(changes) = write(to.database()) {
-            let _ = store(changes, to);
-        }
+        let done = write(to.database()).and_then(|changes| store(changes, to));
+        done.is_err().then(|| Past {
+            begin: self.begin,
+            end: now(),
+            reason: self.reason.into(),
+            user: self.user.into(),
+            result: FAILED.into(),
+            message: message.into(),
+        })
     }
 
     /// Store what was computed together with a line that says so. `None` if somebody has changed
@@ -137,7 +143,8 @@ impl Run<'_> {
                 Ok(())
             }
             Err(e) => {
-                self.failed(&e, to);
+                // Whoever started it sees the error.
+                let _ = self.failed(&e, to);
                 Err(e)
             }
         }
@@ -145,7 +152,7 @@ impl Run<'_> {
 }
 
 /// A line of the log.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Past {
     pub begin: i64,
     pub end: i64,

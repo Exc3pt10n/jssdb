@@ -3,6 +3,7 @@
 
 use self::gather::Gather;
 use self::stream::{AllPositions, Known, POSITIONS, load_stream, position_rows, read_positions};
+use crate::disk::not_stored;
 use crate::check::{broken_sql, columns, guides};
 use crate::csv;
 use crate::database::{query, rows_for, rows_within};
@@ -1389,7 +1390,6 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
 
 /// Store what was computed for the present content of `store`: everything or, after an error, nothing.
 pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
-    let failed = |e: jssdb_persist::Error| format!("nicht gespeichert: {e}");
     // It would be taken for a table that does not exist yet, and what it held would be lost.
     if let Some(d) = store.damaged().first() {
         return Err(format!("nicht gespeichert: die Tabelle '{}' ist beschädigt, siehe 'jssdb check' und 'jssdb recover'", d.table));
@@ -1407,13 +1407,13 @@ pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
         db.narrow_numbers();
         let names: Vec<_> = db.tables().map(|(n, _)| n.to_string()).collect();
         let tables = names.into_iter().filter_map(|n| db.remove(&n).map(|t| (n, Some(t)))).collect();
-        store.switch_tables(tables).map_err(failed)?;
+        store.switch_tables(tables).map_err(not_stored)?;
     } else {
         let part = |c: Change| match c.what {
             What::Part(removed, added) => Some(jssdb_persist::Change { table: c.table, removed, added }),
             _ => None,
         };
-        store.commit(&changes.into_iter().filter_map(part).collect::<Vec<_>>()).map_err(failed)?;
+        store.commit(&changes.into_iter().filter_map(part).collect::<Vec<_>>()).map_err(not_stored)?;
     }
     Ok(())
 }

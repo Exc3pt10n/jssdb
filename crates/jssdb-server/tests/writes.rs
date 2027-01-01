@@ -152,13 +152,17 @@ fn a_change_is_neither_visible_nor_acknowledged_before_it_is_durable() {
     assert_eq!(writer.receive(), ["DONE 1 inserted"]);
     assert_eq!(reader.sql(SUM)[1], "ROW 5\t500");
 
-    // If the disk fails, nobody knows whether the change is stored, and nothing may follow it.
-    go.send(Err(io::Error::other("disk on fire"))).unwrap();
-    assert_error(&writer.sql(insert), "storage I/O error: disk on fire; only a restart");
+    // While the disk fails, nobody knows whether the change is stored, and nothing may follow it.
+    disk.on_sync(|| Err(io::Error::other("disk on fire")));
+    assert_error(&writer.sql(insert), "storage I/O error: disk on fire; the change cannot be undone yet");
     for q in [insert, "DELETE FROM t"] {
         assert_error(&reader.sql(q), "read-only nothing was changed, because an earlier write failed");
     }
     assert_eq!(reader.sql(SUM)[1], "ROW 5\t500");
+    // Once it works again, the change is undone and others go on.
+    disk.on_sync(|| Ok(()));
+    assert_eq!(writer.sql(insert), ["DONE 1 inserted"]);
+    assert_eq!(reader.sql(SUM)[1], "ROW 6\t600");
 }
 
 #[test]

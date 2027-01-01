@@ -28,7 +28,12 @@ pub(crate) struct Log {
     salt: u64,
     /// Where the next frame goes. All before it is synced.
     end: u64,
+    /// What is before `end`, back to where the failed write of a block could begin. See `undo`.
+    tail: Vec<u8>,
 }
+
+/// No common file system has larger blocks.
+const BLOCK: u64 = 1 << 16;
 
 fn make_head(kind: u32, payload: &[u8], salt: u64, at: u64) -> [u8; HEAD] {
     let mut h = [0; HEAD];
@@ -215,23 +220,50 @@ impl Log {
         let mut file = dir.create(name)?;
         file.write_at(0, &b)?;
         file.sync()?;
-        Ok(Log { file, salt, end })
+        let mut log = Log { file, salt, end, tail: vec![] };
+        log.keep_tail(&b[..end as usize]);
+        Ok(log)
     }
 
     /// Continue a scanned log.
     pub fn resume(dir: &dyn Dir, name: &str, log: &[u8], scan: &Scan) -> Result<Log> {
-        let mut out = Log { file: dir.open(name)?, salt: scan.salt, end: scan.end as u64 };
+        let mut out = Log { file: dir.open(name)?, salt: scan.salt, end: scan.end as u64, tail: vec![] };
+        out.keep_tail(&log[..scan.end]);
         if !scan.sealed {
             out.file.set_len(out.end)?;
             // The last frame may never have been synced, or its sync may have
             // failed, after which some systems drop the pages from their list of
-            // unwritten ones. Writing it again puts it back on that list.
+            // unwritten ones. Writing it again puts it back on that list. The same goes
+            // for what stands before it in its block, which shares a page with it or which
+            // an `undo` that failed had written again.
             let last = scan.payloads.last().map_or(0, |p| p.start - HEAD);
+            let last = last - last % BLOCK as usize;
             out.file.write_at(last as u64, &log[last..scan.end])?;
             out.file.sync()?;
-            out.seal()?;
+            // This one needs room, and a full disk must not keep anybody from reading.
+            let _ = out.seal();
         }
         Ok(out)
+    }
+
+    /// Remember the start of the block in which the next frame begins. `written` ends at `end`.
+    fn keep_tail(&mut self, written: &[u8]) {
+        let len = (self.end % BLOCK) as usize;
+        match written.len().checked_sub(len) {
+            Some(from) => self.tail = written[from..].to_vec(),
+            None => self.tail.extend_from_slice(written),
+        }
+    }
+
+    /// Take back what a failed `append` may have left. After an error this may be tried again. An entry that was
+    /// taken back is not there after a crash either.
+    pub fn undo(&mut self) -> Result<()> {
+        self.file.set_len(self.end)?;
+        // The failed write or sync may also have hit the acknowledged bytes in the same block, see `resume`.
+        self.file.write_at(self.end - self.tail.len() as u64, &self.tail)?;
+        self.file.sync()?;
+        let _ = self.seal();
+        Ok(())
     }
 
     fn seal(&mut self) -> Result<()> {
@@ -245,11 +277,48 @@ impl Log {
         self.file.write_at(self.end, frame)?;
         self.file.sync()?;
         self.end += frame.len() as u64;
-        self.seal()
+        self.keep_tail(frame);
+        // The entry is durable. Without its mark it only looks as if the process had died here.
+        let _ = self.seal();
+        Ok(())
     }
 
     /// Bytes of entries.
     pub fn len(&self) -> u64 {
         self.end - HEADER as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dir::RealDir;
+
+    #[test]
+    fn what_is_written_again_is_what_was_there() {
+        let path = std::env::temp_dir().join(format!("jssdb-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let dir = RealDir::open(&path).unwrap();
+        let mut log = Log::create(&dir, "l", 1, [&[7; 90_000][..]].into_iter()).unwrap();
+        for round in 0..40_u8 {
+            let mut frame = vec![round; HEAD + [3, 20_000, 200_000][round as usize % 3]];
+            log.append(&mut frame).unwrap();
+            if round % 8 == 0 {
+                log = Log::resume(&dir, "l", &read(&dir, "l").unwrap(), &scan(&read(&dir, "l").unwrap(), 1).unwrap()).unwrap();
+            }
+            let (bytes, end) = (read(&dir, "l").unwrap(), log.end as usize);
+            assert_eq!(log.tail, bytes[end - end % BLOCK as usize..end]);
+            // An entry that was written, but not acknowledged, and damage in the same block.
+            let mut more = vec![9; HEAD + 500];
+            let (before, head) = (end, make_head(FRAME, &more[HEAD..], log.salt, log.end));
+            more[..HEAD].copy_from_slice(&head);
+            log.file.write_at(log.end, &more).unwrap();
+            log.file.write_at(log.end - log.tail.len() as u64, &vec![0; log.tail.len()]).unwrap();
+            log.undo().unwrap();
+            assert_eq!(read(&dir, "l").unwrap()[..before], bytes[..before]);
+            assert_eq!(read(&dir, "l").unwrap().len(), before + HEAD);
+        }
+        drop(dir);
+        std::fs::remove_dir_all(&path).unwrap();
     }
 }

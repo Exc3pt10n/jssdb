@@ -8,6 +8,7 @@ mod crash;
 mod damage;
 mod data;
 mod disk;
+mod goes_on;
 mod lazy;
 mod packed;
 mod recover;

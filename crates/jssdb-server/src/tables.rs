@@ -477,12 +477,12 @@ fn failure(e: Error, store: &Store) -> Failure {
     match e {
         Error::Rejected(m) => Failure::new("execution", m),
         Error::Failed => {
-            let m = "nothing was changed, because an earlier write failed; restart the server to write again";
+            let m = "nothing was changed, because an earlier write failed and cannot be undone yet; make room if the disk is full, the next write tries again";
             Failure::new("read-only", m)
         }
         e if !store.has_failed() => Failure::new("storage", format!("{e}; nothing was changed, and writing goes on")),
         e => {
-            let m = format!("{e}; only a restart of the server shows whether the change was stored, until then nothing can be written");
+            let m = format!("{e}; the change cannot be undone yet, so it may be there after a restart; make room if the disk is full, the next write tries again");
             Failure::new("storage", m)
         }
     }
