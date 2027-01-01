@@ -63,6 +63,10 @@ impl<'a> Exec<'a> {
             held: self.memory.nothing(),
             expected: input_rows / threads / router.partitions() * 9 / 8,
             check_at: if too_many { input_rows / threads / 8 } else { usize::MAX },
+            judged: false,
+            // Each worker may find every group, and arrays are up to twice as large as needed.
+            most_groups: self.memory.limit() / (shape.width() * threads * 3 / 2),
+            range,
         })?;
         if parts.len() == 1 && parts[0].parts.is_empty() {
             return Ok(vec![parts.remove(0).groups.finish(types)?]);
@@ -241,7 +245,7 @@ impl Slots {
 
     #[cold]
     fn grow(&mut self, size: usize) {
-        let old = std::mem::replace(&mut self.slots, vec![0; size]);
+        let old = std::mem::replace(&mut self.slots, written(size));
         for slot in old.into_iter().filter(|s| *s != 0) {
             let mut at = (slot >> (64 - size.trailing_zeros())) as usize;
             while self.slots[at] != 0 {
@@ -250,6 +254,15 @@ impl Slots {
             self.slots[at] = slot;
         }
     }
+}
+
+/// Zeros in memory that has been written. Most of it would be read before that otherwise, and then the system
+/// first lends each page to the thread and interrupts all others when it is written.
+fn written(len: usize) -> Vec<u64> {
+    let mut out = Vec::with_capacity(len);
+    // So that the compiler does not ask the system for zeros instead.
+    std::hint::black_box(&mut out).resize(len, 0);
+    out
 }
 
 const LOW_HALF: u64 = u32::MAX as u64;
@@ -624,7 +637,7 @@ impl<'a> Groups<'a> {
         self.count()
     }
 
-    /// Before `rows` rows are absorbed. They were scattered because about every second one is a new group.
+    /// Before about `rows` new groups are added.
     pub(super) fn expect(&mut self, rows: usize) {
         let size = Slots::size_for(rows);
         if let Store::Ints { index, .. } | Store::Cells { index, .. } = &mut self.store
@@ -633,6 +646,12 @@ impl<'a> Groups<'a> {
         {
             index.grow(size);
         }
+    }
+
+    /// `expect`, after `fresh` of the first `seen` rows were new groups and while `left` rows are to come. Too
+    /// large a table would not fit into the caches.
+    pub(super) fn expect_from(&mut self, seen: usize, fresh: usize, left: usize) {
+        self.expect(self.len() + keys_from(seen, fresh).min(left));
     }
 
     /// Aggregate rows that a worker scattered into this partition.
@@ -724,6 +743,24 @@ struct Spread<'a> {
     expected: usize,
     /// Look then whether the groups will fit, if the rows do not.
     check_at: usize,
+    /// Whether it is known if the groups will fit, when the rows do not.
+    judged: bool,
+    /// More groups than this do not fit if each worker finds all of them.
+    most_groups: usize,
+    /// There cannot be more different keys.
+    range: u64,
+}
+
+/// Rows after which a worker estimates how many groups there will be.
+const JUDGED: usize = 1 << 16;
+
+/// About how many keys there are, if `seen` rows had `found` different ones. Too few for keys that come in order.
+fn keys_from(seen: usize, found: usize) -> usize {
+    // Among n rows that are spread evenly over d keys, about n² / 2d have the key of an earlier one.
+    match seen - found {
+        0 => usize::MAX,
+        again => seen.saturating_mul(seen) / (2 * again),
+    }
 }
 
 /// Local groups must at least outgrow the cache before scattering is considered.
@@ -770,6 +807,14 @@ impl<'a> Partial<'a> for Spread<'a> {
             // If hardly any key has come back so far, there is no room for all groups either. Do not find
             // that out by filling it.
             if self.share_of_new() > 0.875 {
+                return Err(self.memory.refuse());
+            }
+        }
+        if self.scattering && !room && !self.judged && self.parts.is_empty() && self.seen - n >= JUDGED {
+            self.judged = true;
+            // Filling the memory first would only take time, before all starts again with temporary files.
+            let groups = keys_from(self.seen - n, self.groups.len()).min(usize::try_from(self.range).unwrap_or(usize::MAX));
+            if groups > self.most_groups {
                 return Err(self.memory.refuse());
             }
         }
@@ -857,6 +902,22 @@ mod tests {
             assert_eq!(full.route(&[], Router::Hash { partitions: 2 }).err(), want);
             assert_eq!(full.finish(&types).err(), want);
         }
+    }
+
+    #[test]
+    fn the_number_of_keys_is_estimated_from_repeated_ones() {
+        for keys in [1_000usize, 30_000, 2_000_000] {
+            let (mut x, mut found) = (1u64, std::collections::HashSet::new());
+            let seen = 4096.max(keys / 30);
+            for _ in 0..seen {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                found.insert((x >> 32) as usize % keys);
+            }
+            let got = keys_from(seen, found.len());
+            // Once most keys were seen, there is nothing left to estimate.
+            assert!(if keys < seen { got < 2 * seen } else { (keys / 2..keys * 2).contains(&got) }, "{got} instead of {keys}");
+        }
+        assert_eq!((keys_from(0, 0), keys_from(10, 10), keys_from(10, 1)), (usize::MAX, usize::MAX, 5));
     }
 
     /// Most of a hash is dropped here, so nearly all keys look alike at first.

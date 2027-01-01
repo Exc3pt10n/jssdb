@@ -19,6 +19,8 @@ const MIN_PARTITIONS: usize = 16;
 const SMALLEST_BLOCK: usize = 4 << 10;
 /// More memory for each worker makes it slower, because less of it is in the cache.
 const MAX_SHARE: usize = 32 << 20;
+/// Rows of a partition after which it is clear how many groups there will be.
+const JUDGED: usize = 1 << 12;
 
 fn failed(e: io::Error) -> Error {
     Error::Storage(format!("cannot use a temporary file: {e}"))
@@ -326,13 +328,18 @@ impl<'a> Parts<'a> for Regroup<'a> {
         }
         let _turn = self.turns.wait((rows + known) * self.shape.width() * 2 + bytes);
         let mut g = self.shape.groups(None);
-        g.expect(rows);
         for (groups, keys, routes) in &self.first {
             g.merge(groups, keys, &routes[part])?;
         }
-        self.rows.read(part, |cols, _| {
+        let (before, mut seen) = (g.len(), 0);
+        self.rows.read(part, |cols, n| {
             let _held = self.shape.memory.hold(cols.iter().map(Gathered::bytes).sum())?;
-            g.absorb(cols, &self.shape.key_types, &self.shape.arg_types, o.batch)
+            g.absorb(cols, &self.shape.key_types, &self.shape.arg_types, o.batch)?;
+            if seen < JUDGED && seen + n >= JUDGED {
+                g.expect_from(seen + n, g.len() - before, rows - seen - n);
+            }
+            seen += n;
+            Ok(())
         })?;
         let chunk = g.finish(&self.shape.types)?;
         each_batch(&chunk.cols, chunk.len, o, sink)
