@@ -88,6 +88,7 @@ With one exception JSSDB connects only to what was set up on the command line. T
 | Active Directory | LDAPS only | 5 seconds, then the next server. Who is signed in stays for about an hour |
 | Provider (OpenID Connect) | HTTPS only, no redirects | The same |
 | Mail server, webhooks | TLS | Tried again later |
+| Folder for the second backup (`--zweite-sicherung`) | The system that mounts it, such as NFS or SMB. JSSDB opens no connection itself | Tried again every minute, and reported. Nothing else waits for it |
 | `api.github.com`, a minute after the start and then once a day | HTTPS only with a checked certificate, also after a redirect. 20 seconds and 4 MB at most | Nothing happens, the next try is a day later |
 
 **What GitHub learns** is the address from which the server reaches the internet and the word `jssdb`, not the version in use and nothing about the project. `--ohne-versionshinweis` switches the question off. Of the answer only the numbers of versions are used. They are read as numbers, and the link on the page is made of them and a fixed address. Nothing is downloaded or installed.
@@ -112,7 +113,7 @@ All in `zugang/` in the project folder, on Linux readable only for the user of t
 
 TLS 1.2 and 1.3 with AES-GCM or ChaCha20-Poly1305, always with forward secrecy, by rustls and aws-lc. The key exchange is X25519MLKEM768 where the browser can do it, which also holds against quantum computers.
 
-**Files are not encrypted,** neither the database nor backups. Encrypt the disks of the server and of the backups.
+**Files are not encrypted,** neither the database nor backups, nor the second backup on its way over the network unless the mounted drive does it. Encrypt the disks of the server and of the backups.
 
 ## Data
 
