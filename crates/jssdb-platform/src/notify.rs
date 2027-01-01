@@ -267,9 +267,12 @@ fn news(now: i64, troubles: &[Trouble], unknown: &dyn Fn(&str) -> bool, told: &A
     if new.is_empty() && over.is_empty() {
         return (None, after);
     }
-    let title = format!("JSSDB {project}: {}", first.or(still).unwrap_or("wieder in Ordnung"));
+    // Right after a start, for example, before all tables were read again.
+    let unsure: Vec<_> = after.iter().filter(|(k, s)| s.open && !troubles.iter().any(|t| t.key == **k)).map(|(_, s)| s.text.clone()).collect();
+    let good = if unsure.is_empty() { "wieder in Ordnung" } else { "teilweise wieder in Ordnung" };
+    let title = format!("JSSDB {project}: {}", first.or(still).unwrap_or(good));
     let mut lines = Vec::new();
-    for (head, texts) in [("", new), ("Wieder in Ordnung, gemeldet war:", over), ("Weiterhin offen:", open)] {
+    for (head, texts) in [("", new), ("Wieder in Ordnung, gemeldet war:", over), ("Weiterhin offen:", open), ("Noch nicht wieder geprüft:", unsure)] {
         if texts.is_empty() {
             continue;
         }
@@ -387,6 +390,8 @@ mod tests {
         assert!(letters < 12, "{letters}");
         // Nobody says that something is over of which nothing is known yet, as right after a start.
         assert!(at(2500, &["neu"]).is_some() && at(2501, &[]).is_none() && at(2502, &["neu"]).is_none());
+        assert_eq!(at(2503, &["neu", "c"]), Some((bad, "c geht nicht||Weiterhin offen:|neu geht nicht".into())));
+        assert_eq!(at(2504, &[]), Some((good, "Wieder in Ordnung, gemeldet war:|c geht nicht||Noch nicht wieder geprüft:|neu geht nicht".into())));
         // After a calm day it is new again.
         at(4000, &[]);
         assert!(at(6000, &["b"]).is_some() && at(6001, &[]).is_some());

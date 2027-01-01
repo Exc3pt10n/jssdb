@@ -298,17 +298,25 @@ fn people_are_told_when_the_platform_itself_is_in_trouble() {
 
     // Right after the next start nobody knows yet whether the table is still damaged, and nobody is told that it is not.
     certificate(200);
-    let (server, _) = start(&f, &more(&["--sicherungen", "PROJEKT/../belegt/hier"]));
-    let told = until(&channel, &|t| t.split("Wieder in Ordnung").nth(1).is_some_and(|t| t.contains("gilt nur bis") && t.contains("sind nur noch")));
+    let (server, _) = start(&f, &more(&["--sicherungen", "PROJEKT/../belegt/hier", "--frei-mindestens", "1MB"]));
+    // What is over, out of any number of messages.
+    let over = |told: &str| -> String {
+        let of = |card: &str| {
+            let rest = card.split_once("Wieder in Ordnung, gemeldet war:")?.1;
+            Some(rest.split("Weiterhin offen:").next()?.split("Noch nicht wieder geprüft:").next()?.to_string())
+        };
+        told.split("\"$schema\"").filter_map(of).collect()
+    };
+    let told = until(&channel, &|t| ["gilt nur bis", "sind nur noch"].iter().all(|a| over(t).contains(a)));
     std::thread::sleep(std::time::Duration::from_secs(6));
     let told = told + &channel.try_iter().collect::<String>();
-    assert!(!told.split("Wieder in Ordnung").skip(1).any(|t| t.split("Weiterhin offen").next().unwrap().contains("beschädigt")), "{told}");
+    assert!(!over(&told).contains("beschädigt") && !told.contains("JSSDB alarm: wieder in Ordnung"), "{told}");
     drop(server);
 
     fs::write(file, good).unwrap();
-    let (_server, _) = start(&f, &more(&["--sicherungen", "PROJEKT/../gut"]));
-    let told = until(&channel, &|t| t.contains("JSSDB alarm: wieder in Ordnung"));
-    assert!(told.contains("Die Datenbank ist besch") && told.contains("gliche Sicherung ist"), "{told}");
+    let (_server, _) = start(&f, &more(&["--sicherungen", "PROJEKT/../gut", "--frei-mindestens", "1MB"]));
+    let told = until(&channel, &|t| ["Die Datenbank ist beschädigt", "Die tägliche Sicherung ist"].iter().all(|a| over(t).contains(a)));
+    assert!(told.contains("JSSDB alarm: wieder in Ordnung"), "{told}");
 }
 
 /// A small table is read at the start, and the platform does not start without it. Somebody is told all the same, once.

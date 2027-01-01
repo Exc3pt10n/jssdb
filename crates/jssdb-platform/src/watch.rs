@@ -16,6 +16,8 @@ const DAY: i64 = 24 * 60 * MINUTE;
 pub const ANY_TIME: i64 = i64::MAX;
 /// The platform counts as hanging if nobody could work with its tables for so long.
 const HANGS: i64 = 2 * MINUTE;
+/// The same while a run is stored. Writing large tables anew keeps them from everybody else, and must not be cut off.
+const STORES: i64 = 120 * MINUTE;
 /// A disk that is asked every few seconds and gives no answer for so long.
 const SILENT: i64 = 5 * MINUTE;
 /// How long both files of a renewed certificate may take to arrive.
@@ -107,6 +109,8 @@ pub struct Watch {
     states: Mutex<Vec<State>>,
     /// When somebody could last work with the tables.
     beat: AtomicI64,
+    /// How many runs are being stored now.
+    storing: AtomicI64,
     /// What is wrong with the data, which follows from the log and is worked out elsewhere.
     data: Mutex<Vec<Trouble>>,
     rooms: Mutex<BTreeMap<&'static str, Room>>,
@@ -130,6 +134,7 @@ impl Watch {
         Watch {
             states: Mutex::default(),
             beat: AtomicI64::new(now()),
+            storing: AtomicI64::new(0),
             data: Mutex::default(),
             rooms: Mutex::default(),
             answered: Default::default(),
@@ -192,11 +197,21 @@ impl Watch {
 
     /// Somebody could work with the tables just now.
     pub fn beat(&self) {
-        self.beat.store(now(), Ordering::Relaxed);
+        self.beat.store(now(), Ordering::SeqCst);
     }
 
     pub fn hangs(&self, now: i64) -> bool {
-        self.beat.load(Ordering::Relaxed).saturating_add(HANGS) < now
+        self.silent(now, if self.storing.load(Ordering::SeqCst) > 0 { STORES } else { HANGS })
+    }
+
+    fn silent(&self, now: i64, limit: i64) -> bool {
+        self.beat.load(Ordering::SeqCst).saturating_add(limit) < now
+    }
+
+    /// Until what is returned goes away, a run that holds the tables is being stored.
+    pub fn storing(&self) -> Storing<'_> {
+        self.storing.fetch_add(1, Ordering::SeqCst);
+        Storing(self)
     }
 
     pub fn set_data(&self, troubles: Vec<Trouble>) {
@@ -213,7 +228,7 @@ impl Watch {
     pub fn health(&self, now: i64) -> Health {
         if self.hangs(now) || self.is_wrong(DATABASE) {
             Health::Broken
-        } else if self.all(now).is_empty() {
+        } else if self.all(now).is_empty() && !self.silent(now, HANGS) {
             Health::Fine
         } else {
             Health::Warning
@@ -278,6 +293,17 @@ impl Watch {
     pub fn requests(&self) -> ([u64; 6], [u64; STEPS.len()], f64) {
         let read = |n: &AtomicU64| n.load(Ordering::Relaxed);
         (std::array::from_fn(|i| read(&self.answered[i])), std::array::from_fn(|i| read(&self.quick[i])), read(&self.took) as f64 / 1e6)
+    }
+}
+
+/// See `Watch::storing`.
+pub struct Storing<'a>(&'a Watch);
+
+impl Drop for Storing<'_> {
+    fn drop(&mut self) {
+        // First, or it would look for a moment as if everything had been hanging.
+        self.0.beat();
+        self.0.storing.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -367,6 +393,12 @@ mod tests {
         let (w, t) = (Watch::new(), now());
         assert_eq!(w.health(t + MINUTE), Health::Fine);
         assert_eq!(w.health(t + 3 * MINUTE), Health::Broken);
+        // Large tables may take longer to store, and nobody should stop that.
+        let storing = w.storing();
+        assert!(w.health(t + 3 * MINUTE) == Health::Warning && !w.hangs(t + 119 * MINUTE) && w.hangs(t + 121 * MINUTE));
+        w.beat.store(t - 60 * MINUTE, Ordering::SeqCst);
+        drop(storing);
+        assert!(!w.hangs(now()) && w.hangs(now() + 3 * MINUTE));
     }
 
     #[test]
