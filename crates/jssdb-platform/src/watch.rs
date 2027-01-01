@@ -59,12 +59,21 @@ pub fn is_own(key: &str) -> bool {
     ALL.iter().any(|c| c.key == key)
 }
 
+/// What is at stake on the disk of the project.
+pub const FULL: &str = "Ist sie voll, lässt sich nichts mehr speichern.";
+/// The same for backups.
+pub const FULL_BACKUPS: &str = "Ist sie voll, scheitern neue Sicherungen. Arbeiten und speichern geht weiter.";
+/// The same for what large queries put aside.
+pub const FULL_TEMPORARY: &str = "Ist sie voll, können große Berichte und Läufe scheitern.";
+
 /// A folder whose disk should have room.
 pub struct Folder {
     pub check: Check,
     /// Goes on after "Auf der Platte mit".
     pub with: &'static str,
     pub path: PathBuf,
+    /// What happens if there is no room at all.
+    pub full: &'static str,
     /// Bytes that should be free, instead of what is usual.
     pub least: Option<u64>,
 }
@@ -174,6 +183,20 @@ impl Watch {
         self.change(check, |s| (s.wrong, s.heard) = (Some(text.into()), true));
     }
 
+    /// How it is now, for what is looked at all the time: nothing is wrong, or `wrong`. The log of the service
+    /// gets a line when that changes, because nothing else there tells of it.
+    pub fn report(&self, check: Check, wrong: Option<String>) {
+        match (self.is_wrong(check), &wrong) {
+            (false, Some(text)) => eprintln!("{}: {text}", check.title),
+            (true, None) => eprintln!("Wieder in Ordnung: {}", check.title),
+            _ => {}
+        }
+        match wrong {
+            Some(text) => self.wrong(check, text),
+            None => self.fine(check, now()),
+        }
+    }
+
     /// It went well before the program started. That says nothing about now.
     pub fn before(&self, check: Check, at: i64) {
         self.change(check, |s| s.last = Some(at));
@@ -254,10 +277,7 @@ impl Watch {
             held(&self.rooms).insert(f.check.key, room);
             let known = seen.iter().any(|s| s.total == room.total && s.free.abs_diff(room.free) < room.total / 100);
             seen.push(room);
-            match scarce(f, room, self.is_wrong(f.check)) {
-                Some(text) if !known => self.wrong(f.check, text),
-                _ => self.fine(f.check, now()),
-            }
+            self.report(f.check, scarce(f, room, self.is_wrong(f.check)).filter(|_| !known));
         }
     }
 
@@ -266,20 +286,11 @@ impl Watch {
         // Those that are renewed by themselves every few weeks are renewed when a third of the time is left.
         let soon = (30 * DAY).min((v.until - v.from) / 4);
         let urgent = (3 * DAY).min(soon);
-        if v.until < now + soon {
-            self.wrong(CERTIFICATE, format!(
+        self.report(CERTIFICATE, (v.until < now + soon).then(|| format!(
                 "Das Zertifikat der Seite gilt nur bis {}. Danach warnen Browser vor der Seite, und Programme wie 'jssdb app ausliefern' verweigern sie. \
-                 Ein neues wird ohne Neustart benutzt, sobald es an der Stelle des alten liegt.", show_time(v.until)));
-        } else {
-            self.fine(CERTIFICATE, now);
-        }
-        if v.until < now {
-            self.wrong(CERTIFICATE_URGENT, format!("Das Zertifikat der Seite ist abgelaufen, am {}.", show_time(v.until)));
-        } else if v.until < now + urgent {
-            self.wrong(CERTIFICATE_URGENT, format!("Das Zertifikat der Seite läuft in den nächsten Tagen ab, am {}.", show_time(v.until)));
-        } else {
-            self.fine(CERTIFICATE_URGENT, now);
-        }
+                 Ein neues wird ohne Neustart benutzt, sobald es an der Stelle des alten liegt.", show_time(v.until))));
+        let how = if v.until < now { "ist abgelaufen" } else { "läuft in den nächsten Tagen ab" };
+        self.report(CERTIFICATE_URGENT, (v.until < now + urgent).then(|| format!("Das Zertifikat der Seite {how}, am {}.", show_time(v.until))));
         match &v.refused {
             Some((e, since)) if since + ARRIVING < now => self.wrong(CERTIFICATE_NEW, format!("Das erneuerte Zertifikat geht nicht, das alte bleibt in Gebrauch: {e}.")),
             _ => self.fine(CERTIFICATE_NEW, now),
@@ -343,8 +354,8 @@ fn scarce(f: &Folder, room: Room, before: bool) -> Option<String> {
     // Not told as over while it goes up and down around the limit.
     let least = if before { least.saturating_add(least / 5) } else { least };
     (room.free < least).then(|| format!(
-        "Auf der Platte mit {} sind nur noch {} von {} frei ({}). Ist sie voll, lässt sich nichts mehr speichern.",
-        f.with, gigabytes(room.free), gigabytes(room.total), f.path.display()))
+        "Auf der Platte mit {} sind nur noch {} von {} frei ({}). {}",
+        f.with, gigabytes(room.free), gigabytes(room.total), f.path.display(), f.full))
 }
 
 fn gigabytes(bytes: u64) -> String {
@@ -410,7 +421,7 @@ mod tests {
 
     #[test]
     fn room_is_scarce_below_a_tenth_or_twenty_gigabytes() {
-        let f = |least| Folder { check: DISK, with: "dem Projekt", path: "/p".into(), least };
+        let f = |least| Folder { check: DISK, with: "dem Projekt", path: "/p".into(), full: FULL, least };
         let gb = |free: u64, total: u64| Room { free: free << 30, total: total << 30 };
         assert!(scarce(&f(None), gb(11, 100), false).is_none());
         assert_eq!(scarce(&f(None), gb(9, 100), false).unwrap(),
