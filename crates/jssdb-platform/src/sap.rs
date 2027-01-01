@@ -312,11 +312,12 @@ pub fn relations(p: &Project, table: &str, rows: &mut Rows) -> Model {
         format!("SELECT q.{} AS {as_}, q.{} AS qualifikation, {level} AS stufe FROM {table} AS q{more} WHERE {}", l.from, l.to, q_on(l))
     };
     let parts: Vec<_> = needs.iter().map(|(of, l)| format!(
-        "    SELECT b.planstelle, q.qualifikation, q.stufe FROM kette AS b JOIN ({}) AS q ON q.{of} = b.{of}", find(l, of))).collect();
+        "    SELECT b.planstelle, q.qualifikation, q.stufe, {} AS eigene FROM kette AS b JOIN ({}) AS q ON q.{of} = b.{of}",
+        if *of == "planstelle" { "q.stufe" } else { "CAST(NULL AS BIGINT)" }, find(l, of))).collect();
     out.files.push(("sichten/abgleich.sql".into(), format!(
         "WITH kette AS (\n  SELECT {chain}\n  FROM {table} AS os\n  JOIN {}\n),\nverlangt AS (\n\
-         \x20 -- Die Planstelle erbt von der Stelle. Verlangen beide dasselbe, zählt die höhere Stufe.\n\
-         \x20 SELECT planstelle, qualifikation, MAX(stufe) AS stufe\n  FROM (\n{}\n  ) AS alle\n  GROUP BY planstelle, qualifikation\n),\nvorhanden AS (\n\
+         \x20 -- Die Planstelle erbt von der Stelle. Verlangen beide dasselbe, zählt ihre eigene Stufe, auch eine niedrigere.\n\
+         \x20 SELECT planstelle, qualifikation, COALESCE(MAX(eigene), MAX(stufe)) AS stufe\n  FROM (\n{}\n  ) AS alle\n  GROUP BY planstelle, qualifikation\n),\nvorhanden AS (\n\
          \x20 SELECT person, qualifikation, MAX(stufe) AS stufe FROM ({}) AS q GROUP BY person, qualifikation\n)\n\
          SELECT {}, v.qualifikation, 1 AS personen,\n       1 AS verlangt, CASE WHEN h.stufe >= v.stufe THEN 1 ELSE 0 END AS erfuellt\n\
          FROM kette AS b\nJOIN verlangt AS v ON v.planstelle = b.planstelle\nLEFT JOIN vorhanden AS h ON h.person = b.person AND h.qualifikation = v.qualifikation\n",

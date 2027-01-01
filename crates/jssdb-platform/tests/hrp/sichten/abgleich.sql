@@ -7,17 +7,17 @@ WITH besetzung AS (
   WHERE os.objekt_typ = 'O' AND os.richtung = 'B' AND os.art = '003'
 ),
 stufen AS (
-  SELECT b.objekt_typ, b.objekt, b.art, b.ziel AS qualifikation, a.stufe
+  SELECT b.objekt_typ, b.objekt, b.art, b.ziel AS qualifikation, COALESCE(a.stufe, 0) AS stufe
   FROM beziehungen AS b LEFT JOIN auspraegungen AS a ON a.zusatz = b.zusatz
   WHERE b.richtung = 'A' AND b.art IN ('031', '032') AND b.ziel_typ = 'Q'
 ),
 verlangt AS (
-  -- Die Planstelle erbt von der Stelle. Verlangen beide dasselbe, zählt die höhere Stufe.
-  SELECT planstelle, qualifikation, MAX(stufe) AS stufe
+  -- Die Planstelle erbt von der Stelle. Verlangen beide dasselbe, zählt ihre eigene Stufe, auch eine niedrigere.
+  SELECT planstelle, qualifikation, COALESCE(MAX(eigene), MAX(stufe)) AS stufe
   FROM (
-    SELECT b.planstelle, s.qualifikation, s.stufe FROM besetzung AS b JOIN stufen AS s ON s.objekt = b.planstelle AND s.objekt_typ = 'S'
+    SELECT b.planstelle, s.qualifikation, s.stufe, s.stufe AS eigene FROM besetzung AS b JOIN stufen AS s ON s.objekt = b.planstelle AND s.objekt_typ = 'S'
     UNION ALL
-    SELECT b.planstelle, s.qualifikation, s.stufe FROM besetzung AS b JOIN stufen AS s ON s.objekt = b.stelle AND s.objekt_typ = 'C'
+    SELECT b.planstelle, s.qualifikation, s.stufe, NULL FROM besetzung AS b JOIN stufen AS s ON s.objekt = b.stelle AND s.objekt_typ = 'C'
   ) AS alle
   GROUP BY planstelle, qualifikation
 )

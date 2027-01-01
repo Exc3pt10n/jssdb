@@ -448,6 +448,35 @@ fn events_belong_to_the_unit_of_their_day() {
     assert!(f.app(&["pruefen"]).unwrap_err().contains("den Bericht 'bestand' kennt dieses Merkmal nicht"));
 }
 
+/// Position 50001004 asks for less than its job from 1 July on: level 1 of 50003004 instead of 2.
+fn with_a_lower_level(name: &str, text: String) -> String {
+    text + match name {
+        "HRP1001.csv" => "S;50001004;01;A;031;1;;20260701;99991231;Q;50003004;0.00;AD0020\nQ;50003004;01;B;031;1;;20260701;99991231;S;50001004;0.00;AD0020\n",
+        "HRPAD31.csv" => "AD0020;1\n",
+        _ => "",
+    }
+}
+
+#[test]
+fn a_position_can_ask_for_less_than_its_job() {
+    let f = Hr::new();
+    for name in ["HRP1001.csv", "HRPAD31.csv"] {
+        let text = fs::read_to_string(f.0.join("daten").join(name)).unwrap();
+        f.write(&format!("daten/{name}"), &with_a_lower_level(name, text));
+    }
+    f.app(&["ausfuehren"]).unwrap();
+    let (p, store) = f.open();
+    let on = |day: &str| by_unit(&p, day, &Reach::All, Choice::default(), &store);
+    assert_eq!(on("2026-06-30"), "10 1/1, 11 4/3, 12 2/1, 20 1/1");
+    // 1005 has level 1 until 14 August.
+    assert_eq!(on("2026-07-01"), "10 1/1, 11 4/3, 12 2/2, 20 1/1");
+    // The proposed model follows the same rule: one requirement more is met than without the lower level.
+    let (f, _) = proposed("HRP1000.csv", with_a_lower_level);
+    let (g, _) = proposed("HRP1000.csv", |_, text| text);
+    let _ = [&f, &g].map(|f| on_proposed(f, &["ausfuehren"]));
+    assert_eq!([totals(&f, "2026-06-30"), totals(&f, "2026-07-01"), totals(&g, "2026-07-01")], ["4 8 6", "4 8 7", "4 8 6"]);
+}
+
 /// A folder with only the files, and what `vorschlag` makes of them.
 fn proposed(csv: &str, change: impl Fn(&str, String) -> String) -> (Hr, String) {
     let f = Hr::new();
