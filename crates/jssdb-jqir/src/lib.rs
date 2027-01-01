@@ -122,12 +122,47 @@ pub enum WindowFunc {
     Aggregate(AggFunc),
     /// From the start of the partition to this row.
     Running(AggFunc),
+    /// Over the rows of a frame.
+    Framed(FrameFunc, Frame),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameFunc {
+    Aggregate(AggFunc),
+    /// The value in the first row of the frame or, if true, in the first one where it is not NULL.
+    First(bool),
+    Last(bool),
+    /// The value in the row with this number, counted from 1.
+    Nth(u64),
+}
+
+/// Some rows of the partition, one after the other, relative to each row. Can be empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub unit: FrameUnit,
+    pub from: Edge,
+    /// Included.
+    pub to: Edge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// The first row of the partition.
+    First,
+    /// So many units behind the row, or before it if negative. 0 is the row, and except with `Rows` all its peers.
+    Near(i64),
+    /// The last row of the partition.
+    Last,
 }
 
 impl WindowFunc {
     /// Whether the result depends on the order among peers.
     pub fn is_positional(self) -> bool {
-        !matches!(self, WindowFunc::Rank | WindowFunc::DenseRank | WindowFunc::Aggregate(_))
+        match self {
+            WindowFunc::Rank | WindowFunc::DenseRank | WindowFunc::Aggregate(_) => false,
+            WindowFunc::Framed(FrameFunc::Aggregate(_), f) => f.unit == FrameUnit::Rows,
+            _ => true,
+        }
     }
 }
 
@@ -222,6 +257,17 @@ named_enum!(
         Semi = "semi-join",
         /// Left rows without a match.
         Anti = "anti-join",
+    }
+);
+named_enum!(
+    /// What the distance to an edge of a frame counts.
+    FrameUnit {
+        Rows = "rows",
+        /// The difference in the only `order` column, an i64, in the direction of the order. A NULL is as far from
+        /// all values as the ends of the partition, and at any distance from other NULLs.
+        Range = "range",
+        /// Groups of peers.
+        Groups = "groups",
     }
 );
 named_enum!(ArithOp { Add = "add", Sub = "sub", Mul = "mul", Div = "div" });

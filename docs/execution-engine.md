@@ -9,7 +9,8 @@ checked against 600 vectors from CPython's `math.fsum`.
 **Vectorized** lowers a logical plan to pipelines: a source plus filter, project and probe
 steps. Join builds, aggregates and sorts are materialised first. The inputs of a union
 are read one after the other by the same workers, without a copy. Window functions sort their input with all threads and are then computed
-by one thread, in one pass per function.
+by one thread, in one pass per function. Neither end of a frame ever moves back within a partition, so sums add what enters
+and subtract what leaves, which is exact also for f64, and minima and maxima keep a queue of the rows that can still win.
 
 - Batches hold 2048 rows. Filters mark rows in a bitmap instead of copying them.
 - Integer arithmetic runs on whole batches and tracks overflow. Only if a batch overflows

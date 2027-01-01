@@ -1,6 +1,6 @@
-use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Recursive, Select, Share, Source, Window, WindowCall, clip, for_each_column, parse_select};
+use crate::parser::{Ast, Distance, Edge, Func, Input, Item, Join, Kind, Order, Recursive, Select, Share, Source, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, JoinKind, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
 use crate::lexer::lex;
 use crate::params::Inferred;
 use crate::types::{Step, Type, Unit};
@@ -19,6 +19,8 @@ type Columns = Vec<(String, Type)>;
 const LATE: usize = 1 << 32;
 /// From here on, columns stand for the results of window functions.
 const WINDOW: usize = 1 << 33;
+/// The whole partition, whatever the order.
+const EVERY_ROW: Frame = Frame { unit: FrameUnit::Rows, from: jssdb_jqir::Edge::First, to: jssdb_jqir::Edge::Last };
 
 /// `SELECT *` from a table or view.
 pub fn compile_all(name: &str, catalog: &dyn Catalog) -> Res<Query> {
@@ -196,6 +198,8 @@ enum Context<'a> {
 
 struct Output {
     name: String,
+    /// With an alias.
+    named: bool,
     bound: Bound,
 }
 
@@ -204,6 +208,8 @@ struct Compiler<'a> {
     work: usize,
     /// The subqueries in the expression being bound, by position.
     values: HashMap<usize, Bound>,
+    /// What SELECT has named, while QUALIFY is bound.
+    aliases: Vec<(String, Bound)>,
     recursions: Vec<Recursion>,
     /// Table and columns of recursive definitions, by number.
     computed: HashMap<usize, (String, Vec<(String, Type)>)>,
@@ -300,14 +306,15 @@ fn windows<'a>(a: &'a Ast, out: &mut Vec<(usize, &'a Window)>) {
 
 fn is_grouped(s: &Select) -> bool {
     let in_items = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_aggregate);
-    !s.group.is_empty() || s.having.is_some() || s.items.iter().any(in_items) || s.order.iter().any(|o| o.ast.has_aggregate)
+    let filter = s.qualify.as_ref().is_some_and(|a| a.has_aggregate);
+    !s.group.is_empty() || s.having.is_some() || filter || s.items.iter().any(in_items) || s.order.iter().any(|o| o.ast.has_aggregate)
 }
 
 /// Whether all but SELECT, FROM and WHERE is missing, apart from grouping. DISTINCT does not
 /// count, since it changes neither what EXISTS and IN find nor a single row.
 fn is_plain(s: &Select) -> bool {
     let window = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_window);
-    !s.items.iter().any(window) && s.group.is_empty() && s.having.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
+    !s.items.iter().any(window) && s.group.is_empty() && s.having.is_none() && s.qualify.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
 }
 
 fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
@@ -437,13 +444,12 @@ fn quantile(keys: &[(String, Expr)], (value, ty): (Expr, Type), share: Share, na
     use build::{arith, cmp, col, if_else, int, or};
     let n = keys.len();
     let all: Vec<_> = (0..n).collect();
-    let call = |name: &str, func, arg| vec![Windowed { name: name.into(), func, arg }];
+    let call = |name: &str, func, arg| Windowed { name: name.into(), func, arg };
     let exprs = keys.iter().cloned().chain([("value".to_string(), value)]).collect();
     let key = SortKey { column: n, descending: false, nulls_first: false };
     // Behind the value, how many there are in the group, and the number of each. NULLs come last.
     let numbered = Node::Project { exprs, input: input.into() }
-        .window(&all, vec![], call("count", WindowFunc::Aggregate(AggFunc::Count), Some(n)))
-        .window(&all, vec![key], call("number", WindowFunc::RowNumber, None));
+        .window(&all, vec![key], vec![call("count", WindowFunc::Framed(FrameFunc::Aggregate(AggFunc::Count), EVERY_ROW), Some(n)), call("number", WindowFunc::RowNumber, None)]);
     let whole = || int(share.whole);
     let at = |place: Expr| if_else(cmp(CmpOp::Eq, col(n + 2), place), col(n), null(ty));
     let max = |name: &str, arg| Aggregate { name: name.into(), func: AggFunc::Max, arg: Some(arg) };
@@ -621,7 +627,7 @@ impl Scope<'_> {
 impl<'a> Compiler<'a> {
     fn new(catalog: &'a dyn Catalog) -> Compiler<'a> {
         Compiler {
-            catalog, work: 0, values: HashMap::new(), recursions: vec![], computed: HashMap::new(),
+            catalog, work: 0, values: HashMap::new(), aliases: vec![], recursions: vec![], computed: HashMap::new(),
             views: HashMap::new(), open_views: vec![],
         }
     }
@@ -828,7 +834,7 @@ impl Compiler<'_> {
         // Subqueries used as values are joined to the rows, or to the groups if there are any.
         let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
         let mut found = Vec::new();
-        items.chain(&s.having).chain(s.order.iter().map(|o| &o.ast)).for_each(|a| subqueries(a, &mut found));
+        items.chain(&s.having).chain(s.qualify.as_deref()).chain(s.order.iter().map(|o| &o.ast)).for_each(|a| subqueries(a, &mut found));
         found.retain(|(a, _)| matches!(a.kind, Kind::Scalar(_)));
         let mut late = Vec::new();
         if grouped {
@@ -848,7 +854,7 @@ impl Compiler<'_> {
         };
         let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
         let mut calls = Vec::new();
-        items.chain(s.order.iter().map(|o| &o.ast)).for_each(|a| windows(a, &mut calls));
+        items.chain(s.qualify.as_deref()).chain(s.order.iter().map(|o| &o.ast)).for_each(|a| windows(a, &mut calls));
         let mut over = Vec::new();
         for (pos, w) in &calls {
             let value = self.window(*pos, w, &mut ctx, &mut over)?;
@@ -861,6 +867,16 @@ impl Compiler<'_> {
         let mut having = Vec::new();
         if let Some(h) = &s.having {
             having = self.predicates(h, &mut ctx)?;
+        }
+        let mut qualify = Vec::new();
+        if let Some(q) = &s.qualify {
+            if calls.is_empty() {
+                return semantic(q.pos, "QUALIFY without a window function; write WHERE or HAVING");
+            }
+            self.aliases = outputs.iter().filter(|o| o.named).map(|o| (o.name.clone(), o.bound.clone())).collect();
+            let bound = self.predicates(q, &mut ctx);
+            self.aliases.clear();
+            qualify = bound?;
         }
         let mut sort = Vec::new();
         for o in &s.order {
@@ -890,7 +906,7 @@ impl Compiler<'_> {
             let settled = |i: usize| build::col(if i >= LATE { i - LATE + width } else { i });
             let settled = |i: usize| if i >= WINDOW { build::col(i) } else { settled(i) };
             let settle = |e: &mut Expr| *e = replace_columns(std::mem::replace(e, build::int(0)), &settled);
-            having.iter_mut().chain(outputs.iter_mut().map(|o| &mut o.bound)).for_each(|b| settle(&mut b.expr));
+            having.iter_mut().chain(&mut qualify).chain(outputs.iter_mut().map(|o| &mut o.bound)).for_each(|b| settle(&mut b.expr));
             over.iter_mut().flat_map(Over::exprs).for_each(settle);
             rows.node = apply_filters(having, rows.node);
         }
@@ -898,7 +914,8 @@ impl Compiler<'_> {
             let place;
             (rows, place) = apply_windows(rows, over);
             let settled = |i: usize| build::col(if i >= WINDOW { place[i - WINDOW] } else { i });
-            outputs.iter_mut().for_each(|o| o.bound.expr = replace_columns(o.bound.expr.clone(), &settled));
+            outputs.iter_mut().map(|o| &mut o.bound).chain(&mut qualify).for_each(|b| b.expr = replace_columns(b.expr.clone(), &settled));
+            rows.node = apply_filters(qualify, rows.node);
         }
         let mut node = rows.node;
         let columns: Vec<_> = distinct_names(outputs.iter().map(|o| o.name.clone()).collect())
@@ -929,15 +946,19 @@ impl Compiler<'_> {
             let b = self.bind(a, ctx)?;
             typed(a.pos, b)
         };
-        let partition = w.partition.iter().map(|a| Ok(bind(a)?.expr)).collect::<Res<Vec<_>>>()?;
-        let mut order = Vec::new();
-        for o in &w.order {
+        let partition = w.over.partition.iter().map(|a| Ok(bind(a)?.expr)).collect::<Res<Vec<_>>>()?;
+        let (mut order, mut first) = (Vec::new(), None);
+        for o in &w.over.order {
             if let Kind::Literal(_) = o.ast.kind {
                 return unsupported(o.ast.pos, "a constant in the ORDER BY of a window");
             }
-            order.push((bind(&o.ast)?.expr, o.descending, o.nulls_first));
+            let key = bind(&o.ast)?;
+            first = first.or(key.ty);
+            order.push((key.expr, o.descending, o.nulls_first));
         }
         let arg = w.arg.as_ref().map(&mut bind).transpose()?;
+        let default = w.default.as_ref().map(|a| self.bind(a, ctx)).transpose()?;
+        let frame = w.over.frame.map(|f| frame(f, first)).transpose()?;
         self.spend(pos, 1 + over.iter().map(|o| 1 + o.funcs.len()).sum::<usize>())?;
         let id = over.iter().map(|o| o.funcs.len()).sum::<usize>();
         let known = over.iter().position(|o| same(&o.partition, &partition) && same(&o.order, &order));
@@ -952,18 +973,68 @@ impl Compiler<'_> {
             next += 1;
             Bound { expr: build::col(WINDOW + next - 1), ty: Some(ty), fallible: false, size: 1, param: None }
         };
-        let (func, running) = match (w.func, arg) {
-            (WindowCall::Own(f), arg) => {
+        let int = |n| literal(Value::Int64(n));
+        let op = |op, a: &Bound, b: &Bound| arith(pos, op, a.clone(), b.clone());
+        let all = WindowFunc::Framed(FrameFunc::Aggregate(AggFunc::Count), EVERY_ROW);
+        use ArithOp::{Add, Div, Mul, Sub};
+        match w.func {
+            WindowCall::Own(f) => {
                 let ty = arg.as_ref().map_or(Type::Int64, |b| b.ty.expect("typed"));
-                return Ok(add(f, arg.map(|b| b.expr), ty));
+                let value = add(f, arg.map(|b| b.expr), ty);
+                let Some(default) = default else { return Ok(value) };
+                // There is such a row if so many are before or behind this one.
+                let number = add(WindowFunc::RowNumber, None, Type::Int64);
+                let distance = |n: u64| int(i64::try_from(n).unwrap_or(i64::MAX));
+                let missing = match f {
+                    WindowFunc::Lead(n) => {
+                        let behind = op(Sub, &add(all, None, Type::Int64), &number)?;
+                        compare(pos, CmpOp::Lt, behind, distance(n))?
+                    }
+                    WindowFunc::Lag(n) => compare(pos, CmpOp::Le, number, distance(n))?,
+                    _ => unreachable!("others have no default"),
+                };
+                choose(pos, vec![missing], vec![default, value])
             }
-            (WindowCall::Aggregate(f), arg) => ((f, arg), false),
-            (WindowCall::Running(f), arg) => ((f, arg), true),
-        };
-        self.aggregate_of(pos, func.0, func.1, &mut |f, arg, ty| {
-            let Func::Plain(f) = f else { unreachable!("the parser refuses DISTINCT") };
-            add(if running { WindowFunc::Running(f) } else { WindowFunc::Aggregate(f) }, arg, ty)
-        })
+            WindowCall::Ntile(parts) => {
+                let before = op(Sub, &add(WindowFunc::RowNumber, None, Type::Int64), &int(1))?;
+                let count = add(all, None, Type::Int64);
+                // The first parts have one row more.
+                let small = op(Div, &count, &int(parts))?;
+                let large = op(Add, &small, &int(1))?;
+                let more = op(Sub, &count, &op(Mul, &small, &int(parts))?)?;
+                let rows = op(Mul, &more, &large)?;
+                let early = op(Add, &op(Div, &before, &large)?, &int(1))?;
+                let late = op(Add, &op(Add, &op(Div, &op(Sub, &before, &rows)?, &small)?, &more)?, &int(1))?;
+                choose(pos, vec![compare(pos, CmpOp::Lt, before, rows)?], vec![early, late])
+            }
+            WindowCall::PercentRank => {
+                let rank = to_f64(op(Sub, &add(WindowFunc::Rank, None, Type::Int64), &int(1))?);
+                let others = op(Sub, &add(all, None, Type::Int64), &int(1))?;
+                let alone = compare(pos, CmpOp::Eq, others.clone(), int(0))?;
+                let share = arith(pos, Div, rank, to_f64(others))?;
+                choose(pos, vec![alone], vec![literal(Value::Float64(0.0)), share])
+            }
+            WindowCall::CumeDist => {
+                let here = add(WindowFunc::Aggregate(AggFunc::Count), None, Type::Int64);
+                arith(pos, Div, to_f64(here), to_f64(add(all, None, Type::Int64)))
+            }
+            WindowCall::Framed(f) => {
+                let x = arg.expect("the parser wants one");
+                let peers = Frame { unit: FrameUnit::Range, from: jssdb_jqir::Edge::First, to: jssdb_jqir::Edge::Near(0) };
+                Ok(add(WindowFunc::Framed(f, frame.unwrap_or(peers)), Some(x.expr), x.ty.expect("typed")))
+            }
+            WindowCall::Aggregate(func) => self.aggregate_of(pos, func, arg, &mut |f, arg, ty| {
+                let Func::Plain(f) = f else { unreachable!("the parser refuses DISTINCT") };
+                let call = match frame {
+                    None => WindowFunc::Aggregate(f),
+                    Some(Frame { unit, from: jssdb_jqir::Edge::First, to: jssdb_jqir::Edge::Near(0) }) => {
+                        if unit == FrameUnit::Rows { WindowFunc::Running(f) } else { WindowFunc::Aggregate(f) }
+                    }
+                    Some(frame) => WindowFunc::Framed(FrameFunc::Aggregate(f), frame),
+                };
+                add(call, arg, ty)
+            }),
+        }
     }
 
     /// Group `input`. The output has the columns `k0`, `k1`, ... and then `a0`, `a1`, ...
@@ -1156,7 +1227,7 @@ impl Compiler<'_> {
             }
         }
         asts.extend(s.from.iter().filter_map(|f| f.on.as_ref()));
-        asts.extend(s.filter.iter().chain(&s.group).chain(&s.having));
+        asts.extend(s.filter.iter().chain(&s.group).chain(&s.having).chain(s.qualify.as_deref()));
         asts.extend(s.order.iter().map(|o| &o.ast));
         for a in asts {
             let mut names = Vec::new();
@@ -1675,10 +1746,10 @@ impl Compiler<'_> {
         let mut out = Vec::new();
         for item in &s.items {
             match item {
-                Item::Expr { ast, name, .. } => {
+                Item::Expr { ast, name, alias } => {
                     let b = self.bind(ast, ctx)?;
                     let bound = if untyped { b } else { typed(ast.pos, b)? };
-                    out.push(Output { name: name.clone(), bound });
+                    out.push(Output { name: name.clone(), named: alias.is_some(), bound });
                 }
                 Item::Star { table, pos } => {
                     if table.is_some() && !scope.tables.contains(table) {
@@ -1688,7 +1759,7 @@ impl Compiler<'_> {
                     for c in &scope.columns {
                         if table.is_none() || scope.tables[c.source] == *table {
                             let bound = self.column(*pos, c, ctx)?;
-                            out.push(Output { name: c.name.clone(), bound });
+                            out.push(Output { name: c.name.clone(), named: false, bound });
                         }
                     }
                 }
@@ -1724,7 +1795,7 @@ impl Compiler<'_> {
         if let Some(i) = outputs.iter().position(|x| same(&x.bound.expr, &bound.expr)) {
             return Ok(i);
         }
-        outputs.push(Output { name: "order".into(), bound });
+        outputs.push(Output { name: "order".into(), named: false, bound });
         Ok(outputs.len() - 1)
     }
 
@@ -1803,6 +1874,14 @@ impl Compiler<'_> {
                     Context::Groups { scope, .. } => (*scope, scope.tables.len()),
                 };
                 self.spend(pos, scope.columns.len() / 16)?;
+                if table.is_none() && !self.aliases.is_empty() && scope.matches(None, name, tables).next().is_none() {
+                    self.spend(pos, 1 + self.aliases.len() / 8)?;
+                    let mut hits = self.aliases.iter().filter(|a| a.0 == *name).map(|a| a.1.clone());
+                    if let (Some(b), None) = (hits.next(), hits.next()) {
+                        self.spend(pos, b.size)?;
+                        return Ok(b);
+                    }
+                }
                 let c = scope.resolve(pos, table.as_deref(), name, tables)?;
                 self.column(pos, c, ctx)?
             }
@@ -2053,7 +2132,7 @@ impl Compiler<'_> {
                     self.spend(pos, b.size)?;
                     b
                 }
-                None => return semantic(pos, "window functions are only allowed in SELECT and ORDER BY"),
+                None => return semantic(pos, "window functions are only allowed in SELECT, QUALIFY and ORDER BY"),
             },
         })
     }
@@ -2282,6 +2361,35 @@ impl Compiler<'_> {
 /// Conjuncts apply left to right: one that can fail sees only rows that passed all
 /// earlier ones. Those that cannot fail share a filter with their predecessors,
 /// which gives the same result with fewer nodes.
+/// The frame of a plan. `by` is the type of the first key in the order.
+fn frame(f: crate::parser::Frame, by: Option<Type>) -> Res<Frame> {
+    use jssdb_jqir::Edge as To;
+    let steps = |d: Distance| match (f.unit, d, by) {
+        (FrameUnit::Rows | FrameUnit::Groups, Distance::Number(n, _), _) => Ok(n),
+        (_, Distance::Number(n, 0), Some(Type::Int64)) => Ok(n),
+        (_, Distance::Number(n, scale), Some(Type::Decimal(to))) if scale <= to => {
+            n.checked_mul(decimal::power(to - scale)).map_or_else(|| unsupported(f.pos, "RANGE with a distance that large"), Ok)
+        }
+        (_, Distance::Micros(n), Some(Type::Timestamp)) => Ok(n),
+        (_, Distance::Micros(n), Some(Type::Date)) if n % time::MICROS_PER_DAY == 0 => Ok(n / time::MICROS_PER_DAY),
+        (_, _, Some(Type::Float64)) => unsupported(f.pos, "RANGE with a distance in the order of an f64; write CAST(x AS DECIMAL(18, 2)) or similar in ORDER BY"),
+        (_, Distance::Number(..), Some(Type::Date | Type::Timestamp)) => semantic(f.pos, "RANGE over dates and timestamps needs a distance such as INTERVAL '7' DAY"),
+        (_, Distance::Number(..), Some(Type::Int64 | Type::Decimal(_))) => semantic(f.pos, "RANGE with a distance that has more decimal places than the values in ORDER BY"),
+        (_, Distance::Micros(_), Some(Type::Date)) => semantic(f.pos, "RANGE over dates needs a distance in whole days"),
+        (_, _, by) => semantic(f.pos, format!("RANGE with such a distance in the order of {}", by.map_or("nothing".into(), |t| t.to_string()))),
+    };
+    let edge = |e| {
+        Ok(match e {
+            Edge::First => To::First,
+            Edge::Current => To::Near(0),
+            Edge::Before(d) => To::Near(-steps(d)?),
+            Edge::After(d) => To::Near(steps(d)?),
+            Edge::Last => To::Last,
+        })
+    };
+    Ok(Frame { unit: f.unit, from: edge(f.from)?, to: edge(f.to)? })
+}
+
 /// Compute the window functions. Returns also where the column of each is.
 fn apply_windows(mut rows: Rows, over: Vec<Over>) -> (Rows, Vec<usize>) {
     let mut place = vec![0; over.iter().map(|o| o.funcs.len()).sum()];

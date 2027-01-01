@@ -260,6 +260,26 @@ fn aggregate(s: &Sexp) -> Result<Aggregate> {
 fn windowed(s: &Sexp) -> Result<Windowed> {
     let [name, func, args @ ..] = s.list()? else { return err("expected (\"name\" FUNC [COLUMN [ROWS]])") };
     let f = func.atom()?;
+    if let [args @ .., frame @ Sexp::List(_)] = args {
+        let [unit, from, to] = frame.list()? else { return err("expected (rows|range|groups FROM TO)") };
+        let edge = |s: &Sexp| match s.atom()? {
+            "first" => Ok(Edge::First),
+            "last" => Ok(Edge::Last),
+            _ => s.number().map(Edge::Near),
+        };
+        let Some(unit) = FrameUnit::parse(unit.atom()?) else { return err("expected rows, range or groups") };
+        let (func, arg) = match (f, args) {
+            ("first", [c]) => (FrameFunc::First(false), Some(c)),
+            ("last", [c]) => (FrameFunc::Last(false), Some(c)),
+            ("first-not-null", [c]) => (FrameFunc::First(true), Some(c)),
+            ("last-not-null", [c]) => (FrameFunc::Last(true), Some(c)),
+            ("nth", [c, n]) => (FrameFunc::Nth(n.number()?), Some(c)),
+            (_, [] | [_]) if AggFunc::parse(f).is_some() => (FrameFunc::Aggregate(AggFunc::parse(f).expect("just parsed")), args.first()),
+            _ => return err(format!("window function '{f}' with {} arguments and a frame", args.len())),
+        };
+        let func = WindowFunc::Framed(func, Frame { unit, from: edge(from)?, to: edge(to)? });
+        return Ok(Windowed { name: name.string()?, func, arg: arg.map(Sexp::number).transpose()? });
+    }
     let (func, arg) = match (f, args) {
         ("row-number", []) => (WindowFunc::RowNumber, None),
         ("rank", []) => (WindowFunc::Rank, None),
@@ -520,7 +540,13 @@ fn show_node(n: &Node, indent: usize, o: &mut String) {
         }
         Node::Window { partition, order, funcs, input } => {
             let partition: Vec<_> = partition.iter().map(usize::to_string).collect();
+            let show_edge = |e: Edge| match e {
+                Edge::First => "first".to_string(),
+                Edge::Near(n) => n.to_string(),
+                Edge::Last => "last".to_string(),
+            };
             let show_func = |w: &Windowed| {
+                let mut frame = String::new();
                 let (func, more) = match w.func {
                     WindowFunc::RowNumber => ("row-number".into(), None),
                     WindowFunc::Rank => ("rank".into(), None),
@@ -529,9 +555,18 @@ fn show_node(n: &Node, indent: usize, o: &mut String) {
                     WindowFunc::Lead(n) => ("lead".into(), Some(n)),
                     WindowFunc::Aggregate(f) => (f.name().to_string(), None),
                     WindowFunc::Running(f) => (format!("running-{}", f.name()), None),
+                    WindowFunc::Framed(f, Frame { unit, from, to }) => {
+                        frame = format!(" ({} {} {})", unit.name(), show_edge(from), show_edge(to));
+                        match f {
+                            FrameFunc::Aggregate(f) => (f.name().to_string(), None),
+                            FrameFunc::First(skip) => (if skip { "first-not-null" } else { "first" }.into(), None),
+                            FrameFunc::Last(skip) => (if skip { "last-not-null" } else { "last" }.into(), None),
+                            FrameFunc::Nth(n) => ("nth".into(), Some(n)),
+                        }
+                    }
                 };
                 let arg = w.arg.map_or(String::new(), |c| format!(" {c}"));
-                format!("({} {func}{arg}{})", quote(&w.name), more.map_or(String::new(), |n| format!(" {n}")))
+                format!("({} {func}{arg}{}{frame})", quote(&w.name), more.map_or(String::new(), |n| format!(" {n}")))
             };
             let funcs: Vec<_> = funcs.iter().map(show_func).collect();
             let _ = write!(o, "(window ({}) ({}) ({})", partition.join(" "), show_keys(order), funcs.join(" "));

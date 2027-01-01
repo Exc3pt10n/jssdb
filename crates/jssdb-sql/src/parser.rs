@@ -1,6 +1,6 @@
 use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
-use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, MAX_DEPTH, MAX_PAD, MAX_REGEXES, TextFn, WindowFunc};
+use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, FrameFunc, FrameUnit, MAX_DEPTH, MAX_PAD, MAX_REGEXES, TextFn, WindowFunc};
 use crate::types::{Step, Type, Unit};
 use jssdb_types::{DataType, Meaning, Value, View};
 use crate::params::{Inferred, Params};
@@ -8,6 +8,9 @@ use crate::Environment;
 use std::rc::Rc;
 
 
+
+/// More than any sensible statement needs, so that short names for long windows cannot keep the parser busy.
+const MAX_REREAD: usize = 1 << 20;
 
 /// For everything that people try instead.
 pub const BETWEEN_TIMES: &str = "for the time between two points in time write EXTRACT(EPOCH FROM later - earlier), which gives seconds, \
@@ -42,17 +45,17 @@ fn instead_of(function: &str) -> Option<&'static str> {
 }
 
 /// Words that cannot be used as identifiers without quotes.
-const RESERVED: [&str; 36] = [
+const RESERVED: [&str; 38] = [
     "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "BY", "LIMIT", "AS", "ON", "JOIN",
     "INNER", "AND", "OR", "NOT", "IN", "IS", "NULL", "BETWEEN", "TRUE", "FALSE", "CAST", "ASC",
     "DESC", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "CROSS", "INTERVAL", "UNION", "ALL",
-    "INTERSECT", "EXCEPT",
+    "INTERSECT", "EXCEPT", "WINDOW", "QUALIFY",
 ];
 /// Also reserved: they start or join constructs that are not implemented.
-const UNSUPPORTED: [&str; 30] = [
+const UNSUPPORTED: [&str; 28] = [
     "LEFT", "RIGHT", "FULL", "OUTER", "NATURAL", "ASOF", "SEMI", "ANTI", "POSITIONAL",
     "LATERAL", "USING", "DISTINCT", "ANY", "SOME", "OFFSET",
-    "FETCH", "WITH", "WINDOW", "OVER", "FILTER", "QUALIFY", "ILIKE", "SIMILAR",
+    "FETCH", "WITH", "OVER", "FILTER", "ILIKE", "SIMILAR",
     "GLOB", "EXISTS", "VALUES", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
 ];
 
@@ -64,6 +67,8 @@ pub struct Select {
     pub filter: Option<Ast>,
     pub group: Vec<Ast>,
     pub having: Option<Ast>,
+    /// What rows have to fulfil once the window functions are computed.
+    pub qualify: Option<Box<Ast>>,
     pub order: Vec<Order>,
     pub limit: Option<u64>,
     pub offset: u64,
@@ -74,7 +79,7 @@ impl Select {
     pub fn all_of(input: Input, pos: usize) -> Select {
         let from = Source { input, name: None, columns: vec![], pos, on: None, join: Join::Inner };
         let items = vec![Item::Star { table: None, pos }];
-        Select { distinct: false, items, from: vec![from], filter: None, group: vec![], having: None, order: vec![], limit: None, offset: 0 }
+        Select { distinct: false, items, from: vec![from], filter: None, group: vec![], having: None, qualify: None, order: vec![], limit: None, offset: 0 }
     }
 }
 
@@ -225,23 +230,63 @@ pub enum Kind {
     Window(Box<Window>),
 }
 
-/// `func(arg) OVER (PARTITION BY ... ORDER BY ...)`.
+/// `func(arg) OVER (PARTITION BY ... ORDER BY ... frame)`.
 #[derive(Debug)]
 pub struct Window {
     pub func: WindowCall,
     pub arg: Option<Ast>,
+    /// What LAG and LEAD yield where there is no such row.
+    pub default: Option<Ast>,
+    pub over: Over,
+}
+
+/// What stands behind OVER.
+#[derive(Debug, Default)]
+pub struct Over {
     pub partition: Vec<Ast>,
     pub order: Vec<Order>,
+    /// `None` is up to the last peer.
+    pub frame: Option<Frame>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub pos: usize,
+    pub unit: FrameUnit,
+    pub from: Edge,
+    pub to: Edge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edge {
+    /// The first row of the partition.
+    First,
+    /// The row itself, and except with ROWS its peers.
+    Current,
+    Before(Distance),
+    After(Distance),
+    /// The last row of the partition.
+    Last,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Distance {
+    /// An integer divided by this power of 10.
+    Number(i64, u8),
+    Micros(i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WindowCall {
-    /// A function that is no aggregate.
+    /// A function that is no aggregate and has no frame.
     Own(WindowFunc),
-    /// Up to the last peer.
+    /// The number of one of so many parts of about the same size.
+    Ntile(i64),
+    PercentRank,
+    CumeDist,
+    /// Over the rows of the frame.
     Aggregate(Func),
-    /// Up to the row itself.
-    Running(Func),
+    Framed(FrameFunc),
 }
 
 impl Kind {
@@ -261,7 +306,7 @@ impl Kind {
                 x.iter().chain(other).map(|a| &**a).chain(whens).collect()
             }
             Kind::In(a, v) => std::iter::once(&**a).chain(v).collect(),
-            Kind::Window(w) => w.arg.iter().chain(&w.partition).chain(w.order.iter().map(|o| &o.ast)).collect(),
+            Kind::Window(w) => w.arg.iter().chain(&w.default).chain(&w.over.partition).chain(w.over.order.iter().map(|o| &o.ast)).collect(),
         }
     }
 }
@@ -437,6 +482,10 @@ struct Parser<'a> {
     recursions: Vec<usize>,
     /// The number of the first of them.
     first_recursion: usize,
+    /// The names that the WINDOW of the current SELECT defines, and where the parentheses begin.
+    windows: Vec<(String, usize)>,
+    /// How many tokens were read again because of such names.
+    reread: usize,
 }
 
 /// A SELECT that stands alone, such as that of a view, and how deeply it nests. Its recursive definitions get
@@ -497,7 +546,7 @@ pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str, tokens: Vec<Token>, env: &'a Environment<'a>, params: Params<'a>) -> Parser<'a> {
-        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0 }
+        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0, windows: vec![], reread: 0 }
     }
 }
 
@@ -968,7 +1017,9 @@ impl Parser<'_> {
                 self.definition(outer, recursive)?;
             }
         }
+        let windows = std::mem::take(&mut self.windows);
         let s = self.union();
+        self.windows = windows;
         self.definitions.truncate(outer);
         s
     }
@@ -1018,7 +1069,7 @@ impl Parser<'_> {
         }
         let grouped = |a: &Ast| a.has_aggregate || a.has_window;
         let items = |i: &Item| matches!(i, Item::Expr { ast, .. } if grouped(ast));
-        if !step.group.is_empty() || step.having.is_some() || step.items.iter().any(items) || !step.order.is_empty() || step.limit.is_some() || step.offset > 0 {
+        if !step.group.is_empty() || step.having.is_some() || step.qualify.is_some() || step.items.iter().any(items) || !step.order.is_empty() || step.limit.is_some() || step.offset > 0 {
             return unsupported(pos, "grouping, window functions, ORDER BY or LIMIT in the recursive part of a definition");
         }
         let (all, before) = (parts.len() + 1, distinct.min(parts.len()));
@@ -1143,6 +1194,7 @@ impl Parser<'_> {
 
     fn body(&mut self) -> Res<Select> {
         self.need_word("SELECT")?;
+        self.windows = self.named_windows();
         let distinct = self.word("DISTINCT");
         if distinct && self.is_word("ON") {
             return unsupported(self.pos(), "DISTINCT ON");
@@ -1213,7 +1265,11 @@ impl Parser<'_> {
             }
         }
         let having = if self.word("HAVING") { Some(self.expr()?) } else { None };
-        Ok(Select { distinct, items, from, filter, group, having, order: vec![], limit: None, offset: 0 })
+        if self.word("WINDOW") {
+            self.define_windows()?;
+        }
+        let qualify = if self.word("QUALIFY") { Some(self.expr()?.into()) } else { None };
+        Ok(Select { distinct, items, from, filter, group, having, qualify, order: vec![], limit: None, offset: 0 })
     }
 
     fn item(&mut self) -> Res<Item> {
@@ -1563,6 +1619,19 @@ impl Parser<'_> {
 
     /// `INTERVAL '3' MONTH` or `INTERVAL 3 MONTH` after `from +` or `from -`.
     fn interval(&mut self, pos: usize, from: Ast, sign: i64) -> Res<Ast> {
+        let (at, n, unit) = self.time()?;
+        let n = sign * i64::from(n);
+        let (months, days) = match unit.as_str() {
+            "YEAR" | "YEARS" => (12 * n, 0),
+            "MONTH" | "MONTHS" => (n, 0),
+            "DAY" | "DAYS" => (0, n),
+            _ => return unsupported(at, format!("INTERVAL in '{}'", clip(&unit))),
+        };
+        self.node(pos, Kind::Shift { from: from.into(), months, days })
+    }
+
+    /// The position of the unit, how many, and the unit in capitals.
+    fn time(&mut self) -> Res<(usize, i32, String)> {
         self.need_word("INTERVAL")?;
         let at = self.pos();
         let n = match self.tok() {
@@ -1572,20 +1641,13 @@ impl Parser<'_> {
         let Some(n) = n else { return unsupported(at, "INTERVAL with anything but a whole number and a unit") };
         self.advance();
         let at = self.pos();
-        let unit = self.ident("a unit of time")?;
-        let n = sign * i64::from(n);
-        let (months, days) = match unit.to_ascii_uppercase().as_str() {
-            "YEAR" | "YEARS" => (12 * n, 0),
-            "MONTH" | "MONTHS" => (n, 0),
-            "DAY" | "DAYS" => (0, n),
-            _ => return unsupported(at, format!("INTERVAL in '{}'", clip(&unit))),
-        };
+        let unit = self.ident("a unit of time")?.to_ascii_uppercase();
         // The number of digits, as in INTERVAL '90' DAY (3).
         if self.sym("(") {
             self.count("INTERVAL")?;
             self.need_sym(")")?;
         }
-        self.node(pos, Kind::Shift { from: from.into(), months, days })
+        Ok((at, n, unit))
     }
 
     fn product(&mut self) -> Res<Ast> {
@@ -1983,32 +2045,82 @@ impl Parser<'_> {
             let text = self.node(pos, Kind::Literal(Value::Utf8(v)))?;
             return self.node(pos, Kind::Cast(text.into(), ty));
         }
-        let own = match lower.as_str() {
-            "row_number" => Some(WindowFunc::RowNumber),
-            "rank" => Some(WindowFunc::Rank),
-            "dense_rank" => Some(WindowFunc::DenseRank),
-            "lag" => Some(WindowFunc::Lag(1)),
-            "lead" => Some(WindowFunc::Lead(1)),
-            _ => None,
+        if let Some(call) = self.own_window(pos, name, &lower)? {
+            return Ok(call);
+        }
+        self.aggregate(pos, name, &lower)
+    }
+
+    /// A function that only exists with OVER, once `name(` has been read.
+    fn own_window(&mut self, pos: usize, name: &str, lower: &str) -> Res<Option<Ast>> {
+        use WindowCall::{Framed, Own};
+        let mut func = match lower {
+            "row_number" => Own(WindowFunc::RowNumber),
+            "rank" => Own(WindowFunc::Rank),
+            "dense_rank" => Own(WindowFunc::DenseRank),
+            "percent_rank" => WindowCall::PercentRank,
+            "cume_dist" => WindowCall::CumeDist,
+            "ntile" => WindowCall::Ntile(1),
+            "lag" => Own(WindowFunc::Lag(1)),
+            "lead" => Own(WindowFunc::Lead(1)),
+            "first_value" => Framed(FrameFunc::First(false)),
+            "last_value" => Framed(FrameFunc::Last(false)),
+            "nth_value" => Framed(FrameFunc::Nth(1)),
+            _ => return Ok(None),
         };
-        if let Some(mut f) = own {
-            let mut arg = None;
-            if let WindowFunc::Lag(n) | WindowFunc::Lead(n) = &mut f {
+        let (mut arg, mut default) = (None, None);
+        match &mut func {
+            Own(WindowFunc::Lag(n) | WindowFunc::Lead(n)) => {
                 arg = Some(self.expr()?);
                 if self.sym(",") {
                     *n = self.count(name)?;
-                    if self.is_sym(",") {
-                        return unsupported(self.pos(), format!("{} with a default", clip(name)));
+                    if self.sym(",") {
+                        default = Some(self.expr()?);
                     }
                 }
             }
-            self.need_sym(")")?;
-            if !self.word("OVER") {
-                return syntax(pos, format!("{} needs OVER (...)", clip(name)));
+            Framed(f) => {
+                arg = Some(self.expr()?);
+                if let FrameFunc::Nth(n) = f {
+                    self.need_sym(",")?;
+                    *n = self.positive(name)?;
+                }
             }
-            return self.window(pos, WindowCall::Own(f), arg);
+            WindowCall::Ntile(n) => *n = self.positive(name)? as i64,
+            _ => {}
         }
-        self.aggregate(pos, name, &lower)
+        let mut skip = self.ignores_nulls(name, func)?;
+        self.need_sym(")")?;
+        skip |= self.ignores_nulls(name, func)?;
+        if let (true, Framed(FrameFunc::First(s) | FrameFunc::Last(s))) = (skip, &mut func) {
+            *s = true;
+        }
+        if !self.word("OVER") {
+            return syntax(pos, format!("{} needs OVER (...)", clip(name)));
+        }
+        let over = self.over()?;
+        self.node(pos, Kind::Window(Window { func, arg, default, over }.into())).map(Some)
+    }
+
+    fn positive(&mut self, name: &str) -> Res<u64> {
+        let pos = self.pos();
+        match self.count(name)? {
+            0 => semantic(pos, format!("{} needs a number from 1", clip(name))),
+            n => Ok(n),
+        }
+    }
+
+    /// `IGNORE NULLS`, or `RESPECT NULLS`, which is the default.
+    fn ignores_nulls(&mut self, name: &str, func: WindowCall) -> Res<bool> {
+        let pos = self.pos();
+        let ignore = self.word("IGNORE");
+        if ignore || self.word("RESPECT") {
+            self.need_word("NULLS")?;
+        }
+        if ignore && !matches!(func, WindowCall::Framed(FrameFunc::First(_) | FrameFunc::Last(_))) {
+            return unsupported(pos, format!("IGNORE NULLS in {}; only FIRST_VALUE and LAST_VALUE have it", clip(name)));
+        }
+        Ok(ignore)
     }
 
     /// `name(` has been read.
@@ -2107,7 +2219,10 @@ impl Parser<'_> {
         }
         if self.word("OVER") {
             return match func {
-                Func::Plain(_) | Func::Avg => self.window(pos, WindowCall::Aggregate(func), args.pop()),
+                Func::Plain(_) | Func::Avg => {
+                    let (func, over) = (WindowCall::Aggregate(func), self.over()?);
+                    self.node(pos, Kind::Window(Window { func, arg: args.pop(), default: None, over }.into()))
+                }
                 Func::Distinct(_) | Func::AvgDistinct => unsupported(pos, "DISTINCT in a window function; group in a subquery and join it"),
                 _ => unsupported(pos, format!("{} as a window function; group in a subquery and join it", clip(name))),
             };
@@ -2132,47 +2247,220 @@ impl Parser<'_> {
         Ok((part, power))
     }
 
-    /// After `OVER`.
-    fn window(&mut self, pos: usize, mut func: WindowCall, arg: Option<Ast>) -> Res<Ast> {
-        if !self.is_sym("(") {
-            return unsupported(self.pos(), "OVER with the name of a window");
+    /// What WINDOW defines further on in this SELECT, whose functions come first and are read first.
+    fn named_windows(&self) -> Vec<(String, usize)> {
+        let tok = |i: usize| self.tokens.get(i).map_or(&Tok::End, |t| &t.tok);
+        // The index behind the parentheses that open at `i`.
+        let behind = |mut i: usize| {
+            let mut depth = 0usize;
+            loop {
+                match tok(i) {
+                    Tok::Sym("(") => depth += 1,
+                    Tok::Sym(")") => depth = depth.saturating_sub(1),
+                    Tok::End => return i,
+                    _ => {}
+                }
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+        };
+        let is = |i: usize, w: &str| matches!(tok(i), Tok::Word(x) if x.eq_ignore_ascii_case(w));
+        let mut i = self.at;
+        while !is(i, "WINDOW") {
+            if matches!(tok(i), Tok::End | Tok::Sym(")" | ";")) || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| is(i, w)) {
+                return vec![];
+            }
+            i = behind(i);
         }
-        self.need_sym("(")?;
-        let (mut partition, mut order) = (Vec::new(), Vec::new());
-        if self.word("PARTITION") {
-            self.need_word("BY")?;
-            partition.push(self.expr()?);
-            while self.sym(",") {
-                partition.push(self.expr()?);
+        let mut found = Vec::new();
+        loop {
+            // Whatever is wrong here is reported when WINDOW is read.
+            let (Tok::Word(name) | Tok::Quoted(name)) = tok(i + 1) else { return found };
+            if !is(i + 2, "AS") || tok(i + 3) != &Tok::Sym("(") {
+                return found;
+            }
+            found.push((name.clone(), i + 3));
+            i = behind(i + 3);
+            if tok(i) != &Tok::Sym(",") {
+                return found;
             }
         }
-        if self.word("ORDER") {
+    }
+
+    /// `name AS (...), ...` after WINDOW. Each can build on those before it.
+    fn define_windows(&mut self) -> Res<()> {
+        let all = std::mem::take(&mut self.windows);
+        loop {
+            let pos = self.pos();
+            let name = self.ident("the name of a window")?;
+            if self.windows.iter().any(|w| w.0 == name) {
+                return semantic(pos, format!("window '{}' is defined twice", clip(&name)));
+            }
+            self.need_word("AS")?;
+            self.nested(Self::over_parentheses)?;
+            let Some((_, at)) = all.get(self.windows.len()) else { return self.unexpected("the end of WINDOW") };
+            self.windows.push((name, *at));
+            if !self.sym(",") {
+                return Ok(());
+            }
+        }
+    }
+
+    /// After `OVER`.
+    fn over(&mut self) -> Res<Over> {
+        if self.is_sym("(") {
+            return self.nested(Self::over_parentheses);
+        }
+        let pos = self.pos();
+        let name = self.ident("'(' or the name of a window")?;
+        self.named_window(pos, &name)
+    }
+
+    /// Reads again what defines a window, because each use needs the expressions for itself.
+    fn named_window(&mut self, pos: usize, name: &str) -> Res<Over> {
+        let Some(i) = self.windows.iter().position(|w| w.0 == name) else {
+            return semantic(pos, format!("unknown window '{}'", clip(name)));
+        };
+        let later = self.windows.split_off(i);
+        let back = std::mem::replace(&mut self.at, later[0].1);
+        let over = self.nested(Self::over_parentheses)?;
+        self.reread += self.at - later[0].1;
+        if self.reread > MAX_REREAD {
+            return too_large(pos, "the definitions of windows together are used too often");
+        }
+        self.at = back;
+        self.windows.extend(later);
+        Ok(over)
+    }
+
+    fn over_parentheses(&mut self) -> Res<Over> {
+        self.need_sym("(")?;
+        let pos = self.pos();
+        let words = ["PARTITION", "ROWS", "RANGE", "GROUPS", "EXCLUDE"];
+        let named = !words.iter().any(|w| self.is_word(w));
+        let base = if named { self.try_ident() } else { None };
+        let mut over = match &base {
+            Some(name) => self.named_window(pos, name)?,
+            None => Over::default(),
+        };
+        if over.frame.is_some() {
+            return semantic(pos, "a window with a frame cannot be extended; write OVER name without parentheses");
+        }
+        let at = self.pos();
+        if self.word("PARTITION") {
+            if base.is_some() {
+                return semantic(at, "PARTITION BY in a window that extends another");
+            }
             self.need_word("BY")?;
-            order.push(self.order()?);
+            over.partition.push(self.expr()?);
             while self.sym(",") {
-                order.push(self.order()?);
+                over.partition.push(self.expr()?);
             }
         }
         let at = self.pos();
-        let rows = self.word("ROWS");
-        if rows || self.word("RANGE") {
-            let between = self.word("BETWEEN");
-            let whole = self.word("UNBOUNDED") && self.word("PRECEDING")
-                && (!between || self.word("AND") && self.word("CURRENT") && self.word("ROW"));
-            if !whole {
-                return unsupported(at, "a window frame other than UNBOUNDED PRECEDING to CURRENT ROW");
+        if self.word("ORDER") {
+            if !over.order.is_empty() {
+                return semantic(at, "ORDER BY in a window that extends one with ORDER BY");
             }
-            if let (true, WindowCall::Aggregate(f)) = (rows, func) {
-                func = WindowCall::Running(f);
+            self.need_word("BY")?;
+            over.order.push(self.order()?);
+            while self.sym(",") {
+                over.order.push(self.order()?);
             }
-        } else if self.is_word("GROUPS") {
-            return unsupported(at, "GROUPS in a window");
         }
-        if self.is_word("EXCLUDE") {
-            return unsupported(self.pos(), "EXCLUDE in a window");
+        over.frame = self.frame()?;
+        if let Some(f) = over.frame {
+            let far = [f.from, f.to].iter().any(|e| matches!(e, Edge::Before(_) | Edge::After(_)));
+            if f.unit == FrameUnit::Groups && over.order.is_empty() {
+                return semantic(f.pos, "GROUPS needs ORDER BY in the window");
+            }
+            if f.unit == FrameUnit::Range && far && over.order.len() != 1 {
+                return semantic(f.pos, "RANGE with a distance needs exactly one expression in the ORDER BY of the window");
+            }
         }
         self.need_sym(")")?;
-        self.node(pos, Kind::Window(Window { func, arg, partition, order }.into()))
+        Ok(over)
+    }
+
+    /// `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW` and the like, if there is one.
+    fn frame(&mut self) -> Res<Option<Frame>> {
+        let pos = self.pos();
+        let units = [("ROWS", FrameUnit::Rows), ("RANGE", FrameUnit::Range), ("GROUPS", FrameUnit::Groups)];
+        let Some((_, unit)) = units.into_iter().find(|u| self.word(u.0)) else { return Ok(None) };
+        let between = self.word("BETWEEN");
+        let from = self.edge(unit)?;
+        let to = if between {
+            self.need_word("AND")?;
+            self.edge(unit)?
+        } else {
+            Edge::Current
+        };
+        let after = match (from, to) {
+            (Edge::Last, _) | (_, Edge::First) => true,
+            (Edge::After(_), to) => matches!(to, Edge::Current | Edge::Before(_)),
+            (Edge::Current, to) => matches!(to, Edge::Before(_)),
+            _ => false,
+        };
+        if after {
+            return semantic(pos, "the frame of a window ends before it begins");
+        }
+        if self.word("EXCLUDE") {
+            // The default.
+            if !(self.word("NO") && self.word("OTHERS")) {
+                return unsupported(pos, "EXCLUDE in a window");
+            }
+        }
+        Ok(Some(Frame { pos, unit, from, to }))
+    }
+
+    fn edge(&mut self, unit: FrameUnit) -> Res<Edge> {
+        if self.word("CURRENT") {
+            self.need_word("ROW")?;
+            return Ok(Edge::Current);
+        }
+        let pos = self.pos();
+        let far = if self.word("UNBOUNDED") {
+            None
+        } else if self.is_word("INTERVAL") {
+            let (at, n, name) = self.time()?;
+            let seconds = match name.as_str() {
+                "DAY" | "DAYS" => 86400,
+                "HOUR" | "HOURS" => 3600,
+                "MINUTE" | "MINUTES" => 60,
+                "SECOND" | "SECONDS" => 1,
+                _ => return unsupported(at, format!("INTERVAL in '{}' in the frame of a window; write days, hours, minutes or seconds", clip(&name))),
+            };
+            Some(Distance::Micros(i64::from(n) * seconds * 1_000_000))
+        } else if let Tok::Number(n) = self.tok() {
+            let (whole, places) = n.split_once('.').unwrap_or((n, ""));
+            let places = places.trim_end_matches('0');
+            let Ok(value) = format!("{whole}{places}").parse::<i64>() else {
+                return unsupported(pos, format!("a frame with the distance {}", clip(n)));
+            };
+            let scale = places.len() as u8;
+            self.advance();
+            Some(Distance::Number(value, scale))
+        } else {
+            return self.unexpected("UNBOUNDED, CURRENT ROW or a number");
+        };
+        if unit != FrameUnit::Range && !matches!(far, None | Some(Distance::Number(_, 0))) {
+            return semantic(pos, "ROWS and GROUPS need a whole number");
+        }
+        if matches!(far, Some(Distance::Number(n, _) | Distance::Micros(n)) if n < 0) {
+            return semantic(pos, "the distance in a frame must not be negative");
+        }
+        let before = self.word("PRECEDING");
+        if !before {
+            self.need_word("FOLLOWING")?;
+        }
+        Ok(match far {
+            None if before => Edge::First,
+            None => Edge::Last,
+            Some(d) if before => Edge::Before(d),
+            Some(d) => Edge::After(d),
+        })
     }
 
     /// The type after `CAST(a AS` or `a::`. Drivers write smaller integers behind their parameters. For single values

@@ -136,12 +136,25 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
             13 => {
                 let column = |r: &mut Rng| r.below(s.fields.len());
                 let partition: Vec<_> = (0..r.below(3)).map(|_| column(r)).collect();
-                let order = (0..r.below(3)).map(|_| SortKey { column: column(r), descending: r.chance(50), nulls_first: r.chance(50) }).collect();
+                let order: Vec<_> = (0..r.below(3)).map(|_| SortKey { column: column(r), descending: r.chance(50), nulls_first: r.chance(50) }).collect();
+                let by_i64 = matches!(&order[..], [k] if s.fields[k.column].ty == DataType::Int64);
                 let funcs = (0..1 + r.below(3)).map(|i| {
                     let c = column(r);
                     let f = r.pick(AggFunc::ALL);
                     let f = if f == AggFunc::Sum && matches!(s.fields[c].ty, DataType::Bool | DataType::Utf8) { AggFunc::Max } else { f };
-                    let (func, arg) = match r.below(8) {
+                    let edge = |r: &mut Rng, no: Edge| match r.pick(&[Edge::First, Edge::Last, Edge::Near(0), Edge::Near(-1), Edge::Near(2), Edge::Near(-3), Edge::Near(i64::MIN), Edge::Near(i64::MAX)]) {
+                        e if e == no => Edge::Near(1),
+                        e => e,
+                    };
+                    let mut frame = Frame { unit: r.pick(FrameUnit::ALL), from: edge(r, Edge::Last), to: edge(r, Edge::First) };
+                    if frame.unit == FrameUnit::Range && !by_i64 {
+                        frame.unit = FrameUnit::Groups;
+                    }
+                    let (func, arg) = match r.below(13) {
+                        8 => (WindowFunc::Framed(r.pick(&[FrameFunc::First(false), FrameFunc::First(true), FrameFunc::Last(false), FrameFunc::Last(true)]), frame), Some(c)),
+                        9 => (WindowFunc::Framed(FrameFunc::Nth(r.pick(&[1, 2, 5, u64::MAX])), frame), Some(c)),
+                        10 if r.chance(20) => (WindowFunc::Framed(FrameFunc::Aggregate(AggFunc::Count), frame), None),
+                        10..13 => (WindowFunc::Framed(FrameFunc::Aggregate(f), frame), Some(c)),
                         0 => (WindowFunc::RowNumber, None),
                         1 => (WindowFunc::Rank, None),
                         2 => (WindowFunc::DenseRank, None),
