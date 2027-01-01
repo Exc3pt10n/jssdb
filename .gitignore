@@ -3,3 +3,5 @@
 /crates/jssdb-platform/browser/node_modules
 /crates/jssdb-platform/browser/results
 /benchmarks/data
+/packaging/linux/probe/ergebnisse
+/packaging/linux/probe/jssdb-probe.json

@@ -660,6 +660,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             let made = back_up(Path::new(project), open(&dir)?.database(), Path::new(into))?;
             say(out, &format!("Gesichert und geprüft: {}", made.display()))
         }
+        ["staende"] => Err("Es fehlt der Ordner der Sicherung: jssdb app staende SICHERUNG. Er heißt ORDNER/PROJEKT-laufend".into()),
         ["staende", from] => {
             let from = Path::new(from);
             if !points::is_series(from) {

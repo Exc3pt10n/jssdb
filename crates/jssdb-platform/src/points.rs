@@ -197,7 +197,7 @@ struct Needs {
     pieces: HashSet<Sum>,
     /// The points that cannot be restored.
     broken: Vec<PathBuf>,
-    /// A list could not be read, so `pieces` is not all.
+    /// A list or all points could not be read, so `pieces` is not all.
     is_partial: bool,
 }
 
@@ -318,10 +318,12 @@ impl Pieces {
     fn examine(&mut self, series: &Path) -> Result<Needs, String> {
         let all = self.all()?;
         let is_there = |p: &Piece| all.get(&p.sum).is_some_and(|size| size.is_none_or(|s| s == u64::from(p.size)));
-        let mut needs = Needs { pieces: HashSet::new(), broken: Vec::new(), is_partial: false };
+        let points = points(series)?;
+        // Without any point, either there are no pieces yet, or the folder of the points is away for a moment.
+        let mut needs = Needs { pieces: HashSet::new(), broken: Vec::new(), is_partial: points.is_empty() };
         // Most points share most lists.
         let mut lists: HashMap<Sum, bool> = HashMap::new();
-        for (_, path) in points(series)? {
+        for (_, path) in points {
             let point = match Point::read(&path) {
                 Ok(p) => p,
                 Err(Unreadable::Damaged) => {
@@ -423,6 +425,20 @@ impl Pieces {
         }
         Ok(damaged)
     }
+}
+
+/// Tells the disks of this computer apart, and those of others from them.
+#[cfg(unix)]
+fn disk(p: &Path) -> Result<u64, String> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(p).map(|m| m.dev()).map_err(|e| failed(p, &e))
+}
+
+/// The letter of the drive, or the other computer and its share, also behind a letter that stands for it.
+#[cfg(not(unix))]
+fn disk(p: &Path) -> Result<std::ffi::OsString, String> {
+    let path = p.canonicalize().map_err(|e| failed(p, &e))?;
+    Ok(path.components().next().map(|c| c.as_os_str().to_ascii_uppercase()).unwrap_or_default())
 }
 
 /// What is in a folder, or `None` if there is no such folder.
@@ -576,16 +592,11 @@ impl Target {
         if !self.into.is_dir() {
             return Err(failed(&self.into, &"ist nicht erreichbar. Ist der andere Rechner an und der Ordner eingehängt?"));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let disk = |p: &Path| fs::metadata(p).map(|m| m.dev()).map_err(|e| failed(p, &e));
-            let far = disk(&self.into)?;
-            // Where a folder that waits for its mount can lie.
-            let here = ["/", "/var", "/home", "/tmp"].iter().map(Path::new).chain(self.first.as_deref());
-            if far == disk(&self.project)? || here.into_iter().any(|p| disk(p).is_ok_and(|d| d == far)) {
-                return Err(failed(&self.into, &"liegt auf einer Platte dieses Rechners. Ist der Ordner des anderen Rechners eingehängt?"));
-            }
+        let far = disk(&self.into)?;
+        // Where a folder that waits for its mount can lie.
+        let here = ["/", "/var", "/home", "/tmp"].iter().map(Path::new).chain(self.first.as_deref());
+        if far == disk(&self.project)? || here.into_iter().any(|p| disk(p).is_ok_and(|d| d == far)) {
+            return Err(failed(&self.into, &"liegt auf einer Platte dieses Rechners. Ist der Ordner des anderen Rechners eingehängt?"));
         }
         Ok(())
     }

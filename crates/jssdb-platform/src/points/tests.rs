@@ -268,12 +268,9 @@ fn a_far_folder_must_really_be_far() {
     let mut s = f.store();
     let mut far = |into: &Path| save(&mut Target::far(&f.0.join("p"), into, None), &mut s);
     assert!(far(&f.0.join("nirgends")).unwrap_err().contains("ist nicht erreichbar"));
-    #[cfg(unix)]
-    {
-        fs::create_dir(f.0.join("s")).unwrap();
-        assert!(far(&f.0.join("s")).unwrap_err().contains("liegt auf einer Platte dieses Rechners"));
-        assert!(entries(&f.0.join("s")).unwrap().unwrap().is_empty());
-    }
+    fs::create_dir(f.0.join("s")).unwrap();
+    assert!(far(&f.0.join("s")).unwrap_err().contains("liegt auf einer Platte dieses Rechners"));
+    assert!(entries(&f.0.join("s")).unwrap().unwrap().is_empty());
 }
 
 #[test]
@@ -376,6 +373,19 @@ fn pieces_that_vanish_are_noticed() {
     assert_eq!(left.len(), 1);
     create_private_dir(&f.0.join("neu")).unwrap();
     restore(&f.series(), None, &f.0.join("neu")).unwrap();
+}
+
+#[test]
+fn without_any_point_nothing_is_swept_away() {
+    let (f, mut s, mut t, _) = large("away");
+    let (folder, away, pieces) = (f.series().join(POINTS), f.series().join("weg"), f.pieces().len());
+    fs::rename(&folder, &away).unwrap();
+    t.swept = 0;
+    assert!(save(&mut t, &mut s).is_err());
+    assert!(f.pieces().len() >= pieces);
+    fs::rename(&away, &folder).unwrap();
+    save(&mut t, &mut s).unwrap();
+    comes_back(&f);
 }
 
 #[test]
