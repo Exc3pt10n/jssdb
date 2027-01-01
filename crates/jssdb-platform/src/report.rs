@@ -45,6 +45,10 @@ pub struct Pivot {
     formulas: Vec<String>,
     /// For each `Kennzahl` the decimal places that the model wants to be seen.
     decimals: Vec<Option<u8>>,
+    /// The `Kennzahlen` computed with decimal places that the model names.
+    exact: Vec<String>,
+    /// The line with all that `hoechstens` leaves out, if it is one like the others.
+    pub rest: Option<usize>,
     /// Whether the lines come from a structure.
     pub structure: bool,
 }
@@ -534,7 +538,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     } else {
         across.push(Value::Null);
     }
-    totals.columns(&fields[all..]);
+    totals.columns(&fields[all..], |a, b| p.together(&r.view.0, a, b));
     let count = fields.len() - all;
     let mut lines: Vec<Line> = Vec::new();
     for l in &result.rows {
@@ -605,10 +609,10 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     let mut out = Arranged { rows, totals: &totals, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new(), starts: Vec::new(), blocks: 0 };
     out.add(lines, 0, Place::default())?;
     let Arranged { mut lines, places, starts, .. } = out;
-    if let Some(rest) = rest_of && rows > 1 {
+    if let Some(rest) = &rest_of && rows > 1 {
         // One line is enough for what is left out.
         if r.subtotals {
-            lines.retain(|(k, _)| k.len() < 2 || k[0] != rest);
+            lines.retain(|(k, _)| k.len() < 2 || k[0] != *rest);
         } else if let Some((k, _)) = lines.last_mut() {
             k.truncate(1);
         }
@@ -653,7 +657,10 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
         let own = f.name.split(' ').next().unwrap_or(&f.name);
         p.view_measures(&r.view.0).into_iter().filter(|m| m.name == own && !formulas.contains(&f.name)).find_map(|m| m.places)
     }).collect();
+    let rest = rest_of.and_then(|rest| lines.iter().rposition(|(k, _)| k.len() == rows && k[0] == rest));
     Ok(Pivot {
+        rest,
+        exact: r.computed.iter().filter(|c| c.exact).map(|c| c.name.clone()).collect(),
         texts,
         rows: fields[..rows].to_vec(),
         column: r.column.as_ref().map(|_| fields[rows].clone()),
@@ -1044,6 +1051,12 @@ impl Pivot {
         let f = &self.measures[cell % self.measures.len()];
         let places = self.looks.get(line)?[cell / self.measures.len()].as_ref()?.places?;
         (!self.formulas.contains(&f.name)).then(|| Type::decimal(places).field(&f.name, true))
+    }
+
+    /// Whether the model says how many decimal places people see of a cell.
+    pub fn is_exact(&self, line: usize, cell: usize) -> bool {
+        let at = cell % self.measures.len();
+        self.field(line, cell).is_some() || self.decimals[at].is_some() || self.exact.contains(&self.measures[at].name)
     }
 
     /// The decimal places that people see, if they are not those of the type.

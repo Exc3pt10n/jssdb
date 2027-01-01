@@ -179,6 +179,8 @@ pub struct Totals {
     parts: Vec<Parts>,
     /// For each column of a line the place in `parts`.
     columns: Vec<Option<usize>>,
+    /// The columns that count something, each with those that come from the same rows.
+    counts: Vec<(usize, Vec<usize>)>,
     sets: RefCell<Vec<Vec<u32>>>,
 }
 
@@ -216,7 +218,7 @@ impl Totals {
             parts.push(Parts { name: name.to_string(), column, fold: total.fold, counted: total.over.is_none(), rows: found, levels, has_unit: unit.is_some(), unit_rows, unit_levels });
         }
         let sets = if parts.is_empty() { Vec::new() } else { (0..rows.len() as u32).map(|i| vec![i]).collect() };
-        Ok(Totals { parts, columns: Vec::new(), sets: RefCell::new(sets) })
+        Ok(Totals { parts, columns: Vec::new(), counts: Vec::new(), sets: RefCell::new(sets) })
     }
 
     /// Values with units that somebody planned, beside a figure with the unit of each row. There are
@@ -274,9 +276,12 @@ impl Totals {
         }
     }
 
-    /// Say which columns the cells of a line have, once these are known.
-    pub fn columns(&mut self, fields: &[Field]) {
+    /// Say which columns the cells of a line have, once these are known, and which `Kennzahlen` come
+    /// from the same rows.
+    pub fn columns(&mut self, fields: &[Field], together: impl Fn(&str, &str) -> bool) {
         self.columns = fields.iter().map(|f| self.parts.iter().position(|p| p.name == f.name)).collect();
+        let counts = (0..fields.len()).filter(|i| self.at(*i).is_some_and(|p| p.fold == Fold::Distinct));
+        self.counts = counts.map(|i| (i, (0..fields.len()).filter(|n| *n != i && together(&fields[i].name, &fields[*n].name)).collect())).collect();
     }
 
     fn at(&self, cell: usize) -> Option<&Parts> {
@@ -318,6 +323,12 @@ impl Totals {
         let mut out: Units = self.parts.iter().filter(|p| p.has_unit).map(|p| (p.name.clone(), Vec::new())).collect();
         for (keys, cells) in lines {
             out.iter_mut().for_each(|u| u.1.push(vec![Unit::Nothing; cells.len() / types.len()]));
+            // Where there are rows but none that counts, the count is 0 and not unknown.
+            let count = types.len();
+            let none: Vec<usize> = cells.chunks(count).enumerate().flat_map(|(n, c)| {
+                let none = self.counts.iter().filter(|(i, others)| c[*i] == Value::Null && others.iter().any(|o| c[*o] != Value::Null));
+                none.map(move |(i, _)| n * count + i)
+            }).collect();
             for (i, cell) in cells.iter_mut().enumerate() {
                 let (Some(p), Value::Int64(id)) = (self.at(i), &*cell) else { continue };
                 let more = places(fields[i % types.len()].meaning) - places(types[i % types.len()].meaning);
@@ -349,6 +360,7 @@ impl Totals {
                     _ => return Err(format!("für '{}' fehlt ein Wert", p.name)),
                 };
             }
+            none.into_iter().for_each(|i| cells[i] = Value::Int64(0));
         }
         Ok(out)
     }

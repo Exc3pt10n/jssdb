@@ -651,10 +651,10 @@ function redraw(box, work) {
   }));
 }
 
-/** A large number is read faster without its decimals. */
-function short(shown) {
+/** A large number is read faster without its decimals, unless the model asks for them. */
+function short(shown, exact) {
   const [value, unit] = [number(shown), unitOf(shown)];
-  return value === null || Math.abs(value) < 10_000 ? shown : `${plain.format(Math.round(value))}${unit ? ` ${unit}` : ""}`;
+  return exact || value === null || Math.abs(value) < 10_000 ? shown : `${plain.format(Math.round(value))}${unit ? ` ${unit}` : ""}`;
 }
 
 /** Several reports on one page. Each tile is asked for by itself, so one that fails or takes long does not hold up the others. */
@@ -688,7 +688,7 @@ function showOverview([page, , tiles, limits, today], chosen) {
         redraw(tile, () => {
           about.textContent = r.filter.join(" · ");
           if (!(total ? r.summen : r.daten).length) put(el("div", { className: "leise", textContent: now.length ? "Dazu gibt es keine Daten." : "Noch keine Daten." }));
-          else if (total) put(el("dl", {}, ...r.summen.map(([label, sum]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: short(sum) || "–", title: sum })))));
+          else if (total) put(el("dl", {}, ...r.summen.map(([label, sum, exact]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: short(sum, exact) || "–", title: sum })))));
           else put(kind === "tabelle" ? el("div", { className: "rahmen" }, tableOf(r)) : chart(kind, name, r, { open: drills(name, now, r), one: JSON.stringify([page, at]) }));
         });
       } catch (e) {
