@@ -8,6 +8,7 @@ use std::io::{self, Cursor, Read};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const SECTOR: usize = 512;
+const PAGE: usize = 4096;
 
 #[derive(Clone)]
 enum Change {
@@ -306,6 +307,14 @@ impl SimFile {
         };
         let f = &mut s.inodes[self.1];
         change(&mut f.seen, &c);
+        // Systems write whole pages.
+        let c = match c {
+            Change::Write(at, data) if !data.is_empty() => {
+                let (from, to) = (at / PAGE * PAGE, (at + data.len()).next_multiple_of(PAGE).min(f.seen.len()));
+                Change::Write(from, f.seen[from..to].to_vec())
+            }
+            c => c,
+        };
         f.unsynced.push(c);
         if fails { Err(failure()) } else { Ok(()) }
     }
@@ -333,15 +342,22 @@ impl DirFile for SimFile {
     fn set_len(&mut self, len: u64) -> io::Result<()> {
         self.change(Change::SetLen(len as usize))
     }
-    /// A failed sync writes nothing and forgets that anything was unwritten, so
+    /// A failed sync writes nothing or spoils the pages, and forgets that anything was unwritten, so
     /// the data stays visible until power is lost, even if a later sync succeeds.
     /// Some real systems do this.
     fn sync(&mut self) -> io::Result<()> {
         let mut s = self.0.state();
         let fails = s.step()?;
+        let spoils = fails && !s.crashed && s.rng.below(2) == 0;
         let f = &mut s.inodes[self.1];
         let unsynced = std::mem::take(&mut f.unsynced);
         if fails {
+            for c in unsynced.iter().filter(|_| spoils) {
+                if let Change::Write(at, data) = c {
+                    let n = f.durable.len();
+                    f.durable[(*at).min(n)..(at + data.len()).min(n)].fill(0x55);
+                }
+            }
             return Err(failure());
         }
         unsynced.iter().for_each(|c| change(&mut f.durable, c));

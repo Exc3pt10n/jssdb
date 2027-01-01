@@ -233,8 +233,11 @@ impl Log {
             out.file.set_len(out.end)?;
             // The last frame may never have been synced, or its sync may have
             // failed, after which some systems drop the pages from their list of
-            // unwritten ones. Writing it again puts it back on that list.
+            // unwritten ones. Writing it again puts it back on that list. The same goes
+            // for what stands before it in its block, which shares a page with it or which
+            // an `undo` that failed had written again.
             let last = scan.payloads.last().map_or(0, |p| p.start - HEAD);
+            let last = last - last % BLOCK as usize;
             out.file.write_at(last as u64, &log[last..scan.end])?;
             out.file.sync()?;
             // This one needs room, and a full disk must not keep anybody from reading.
