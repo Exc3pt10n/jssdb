@@ -89,6 +89,66 @@ pub fn year_before(p: &Project, name: &str, v: &Value) -> Option<Value> {
     if let Value::Int64(v) = v { v.checked_sub(step).map(Value::Int64) } else { None }
 }
 
+/// The months or quarters that stand in the columns of a planning, numbered one after the other.
+#[derive(Clone, Debug)]
+pub struct Steps {
+    unit: Unit,
+    derived: Derived,
+}
+
+impl Steps {
+    pub fn of(p: &Project, name: &str) -> Option<Steps> {
+        let (unit, begins, derived) = grain(p, name)?;
+        let part = match unit {
+            Unit::Month => Part::Month,
+            Unit::Quarter => Part::Quarter,
+            _ => return None,
+        };
+        let by_end = derived.is_some_and(|d| d.by_end && begins > 1);
+        Some(Steps { unit, derived: Derived { of: (String::new(), 0), part, begins, by_end } })
+    }
+
+    /// How many make a year.
+    pub fn cycle(&self) -> i64 {
+        12 / self.unit.months()
+    }
+
+    fn base(&self) -> i64 {
+        if self.unit == Unit::Month { 100 } else { 10 }
+    }
+
+    /// `None` for NULL and for what is no month, such as 202713.
+    pub fn number(&self, v: &Value) -> Option<i64> {
+        let Value::Int64(v) = *v else { return None };
+        let (year, part) = (v.div_euclid(self.base()), v.rem_euclid(self.base()));
+        ((1..=9999).contains(&year) && (1..=self.cycle()).contains(&part)).then(|| year * self.cycle() + part - 1)
+    }
+
+    pub fn value(&self, number: i64) -> Value {
+        Value::Int64(number.div_euclid(self.cycle()) * self.base() + number.rem_euclid(self.cycle()) + 1)
+    }
+
+    pub fn show(&self, number: i64) -> String {
+        if let Value::Int64(v) = self.value(number) { v.to_string() } else { String::new() }
+    }
+
+    pub fn parse(&self, text: &str) -> Option<i64> {
+        self.number(&Value::Int64(text.trim().parse().ok()?))
+    }
+
+    pub fn of_day(&self, day: i64) -> i64 {
+        self.derived.value(&Value::Int64(day), Meaning::Date).and_then(|v| self.number(&v)).unwrap_or(0)
+    }
+
+    /// Its first and last day.
+    pub fn days(&self, number: i64) -> Option<(i64, i64)> {
+        let (year, part) = (number.div_euclid(self.cycle()) - i64::from(self.derived.by_end), number.rem_euclid(self.cycle()));
+        // From January 1970 on, where the days begin.
+        let first = add_months(0, (year - 1970) * 12 + part * self.unit.months() + self.derived.begins - 1)?;
+        Some((first, add_months(first, self.unit.months())? - 1))
+    }
+}
+
 impl Period {
     /// `vor` or `letzte`.
     pub fn number(text: &str, least: i64) -> Option<i64> {
@@ -190,6 +250,25 @@ mod tests {
         let period = Period { of: (String::new(), 0), so_far, back, count };
         let (from, to) = period.days((unit, begins), parse_date(day).unwrap()).unwrap();
         format!("{} {}", format_date(from), format_date(to))
+    }
+
+    #[test]
+    fn steps_are_numbered_and_know_their_days() {
+        let steps = |part, begins, by_end| {
+            let unit = if part == Part::Month { Unit::Month } else { Unit::Quarter };
+            Steps { unit, derived: Derived { of: (String::new(), 0), part, begins, by_end } }
+        };
+        let named = [(steps(Part::Month, 1, false), "202712", "202801", "2028-01-01 2028-01-31"), (steps(Part::Quarter, 1, false), "20274", "20281", "2028-01-01 2028-03-31"),
+            (steps(Part::Quarter, 4, false), "20274", "20281", "2028-04-01 2028-06-30"), (steps(Part::Quarter, 4, true), "20274", "20281", "2027-04-01 2027-06-30")];
+        for (s, a, b, days) in named {
+            let n = s.parse(a).unwrap();
+            assert_eq!((s.show(n), s.show(n + 1)), (a.to_string(), b.to_string()));
+            let (first, last) = s.days(n + 1).unwrap();
+            assert_eq!(format!("{} {}", format_date(first), format_date(last)), days);
+            assert_eq!([first - 1, first, last, last + 1].map(|d| s.of_day(d) - n), [0, 1, 1, 2]);
+        }
+        let month = steps(Part::Month, 1, false);
+        assert_eq!((month.parse("202713"), month.parse("2027"), month.number(&Value::Null)), (None, None, None));
     }
 
     #[test]

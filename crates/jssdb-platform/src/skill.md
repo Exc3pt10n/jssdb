@@ -5,7 +5,7 @@ description: Datenmodell, Berichte und Dashboards dieses JSSDB-Projekts anlegen 
 <!-- Geschrieben von "jssdb app anleitung". Dieser Befehl ersetzt die Datei, eigene Regeln gehören nach .aica/regeln.md oder AGENTS.md. -->
 # Ein JSSDB-Projekt bearbeiten
 
-**Geht es um Planung, Planwerte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`).
+**Geht es um Planung, Planwerte, Prognosen, auffällige Werte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`).
 
 ## So gehst du vor
 
@@ -40,7 +40,7 @@ Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app st
 ## Dateien
 
 Jede Datei heißt wie das, was sie beschreibt. Namen bestehen aus Kleinbuchstaben ohne Umlaute, Ziffern und `_`.
-Typen: `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt`, `ja_nein`. Für Geld `dezimal`, nie `gleitkomma`. Nummern wie `0010` sind `text`. `nachkommastellen: 1` neben `typ` rundet nur die Anzeige. Kacheln mit `als: zahl` lassen ab 10.000 die Nachkommastellen weg. Will der Nutzer sie sehen, schreib `nachkommastellen: 2` an die Kennzahl.
+Typen: `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt`, `ja_nein`. Für Geld `dezimal`, nie `gleitkomma`. Nummern wie `0010` sind `text`. `nachkommastellen: 1` neben `typ` rundet nur die Anzeige. Kacheln mit `als: zahl` zeigen ab 10.000 nur dann Nachkommastellen, wenn die Kennzahl `nachkommastellen: 2` hat.
 
 **Merkmal:** wonach man Werte unterscheidet, einmal für alle Tabellen.
 
@@ -150,17 +150,7 @@ aus: umrechnungen/absatz.sql
 
 Kennzahlen werden summiert. Bei Beständen, Preisen, Temperaturen und Spitzenwerten ist das falsch, dort steht `zusammenfassen`: `durchschnitt`, `maximum` oder `minimum` über alle Zeilen, oder über ein Merkmal, etwa `{letzter: tag}` für einen Bestand und `{maximum: zeitpunkt}` für die Spitze einer Anlage aus mehreren Zählern. `{verschiedene: person}` zählt jede Person einmal, im SQL steht dann `1 AS personen`. Frag den Nutzer, wenn es nicht klar ist. Planen und `kumuliert` gehen damit nicht.
 
-Haben die Zeilen einer Kennzahl verschiedene Einheiten oder Währungen, dann steht dort `einheit: {merkmal: mengeneinheit}` mit dem Merkmal, das sie nennt, auch aus Stammdaten. Im Bericht steht dann `*`, wo sonst verschiedene Einheiten summiert würden. Umrechnen kann ein Bericht mit `umrechnung: {kurse: geld, in: EUR, zum: monat}`, wenn eine Datei sagt, wo die Kurse stehen. `zum` ist das Merkmal der Sicht, dessen Wert den Kurs bestimmt, vom selben Typ wie `ab`.
-
-```yaml
-kurse: geld                  # kurse/geld.yaml
-merkmal: waehrung            # die Einheit der Zeilen
-tabelle: kurse               # ein Bestand mit schluessel: [von, nach, ab]
-von: von                     # 1 von = kurs nach
-nach: nach
-faktor: kurs
-ab: ab                       # freiwillig: gilt ab hier
-```
+Haben die Zeilen einer Kennzahl verschiedene Einheiten oder Währungen, dann steht dort `einheit: {merkmal: mengeneinheit}` mit dem Merkmal, das sie nennt, auch aus Stammdaten. Im Bericht steht dann `*`, wo sonst verschiedene Einheiten summiert würden. Umrechnen mit Kursen: siehe `strukturen.md` in diesem Ordner.
 
 ```yaml
 # tabellen/produkte.yaml
@@ -187,6 +177,8 @@ SELECT produkt, produktname, produktgruppe FROM produkte_roh
 ```
 
 `COALESCE(x, 0)` ersetzt leere Werte, `a || '-' || b` verbindet Texte, Zahlen und Daten zu einem Text, `LPAD(nr, 4, '0')` füllt auf.
+
+Den häufigsten Wert je Gruppe gibt `MODE(text)`, etwa die übliche Beschreibung je Artikel, `ARG_MAX(text, datum)` den zum neuesten Datum. Dazu `MEDIAN(x)` und `SUM(x) FILTER (WHERE bedingung)`.
 
 Dauer zwischen zwei Zeitpunkten: `EXTRACT(EPOCH FROM ende - beginn) / 3600` in Stunden. `DATE_DIFF('day', beginn, ende)` zählt Kalendertage.
 
@@ -233,6 +225,7 @@ titel: Absatz nach Produkt   # freiwillig, auch bei Planungen
 aufriss: [produktname]       # freiwillig: danach dürfen Leser aufteilen und filtern
 filter:                      # freiwillig: gilt immer
   monat: {von: 202601, bis: 202712}   # oder eine Liste: region: [Nord, West]
+  # alle außer Nord: region: {ausser: [Nord]}. Nie alle anderen aufzählen, sonst fehlen neue
   # {zeitraum: monat} ist dieser Monat, {zeitraum: jahr, bis: stichtag} das laufende Jahr, mit vor: 1 das Vorjahr, {zeitraum: monat, letzte: 12} zwölf Monate
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
@@ -257,6 +250,8 @@ kacheln:
   - absatz_bericht           # sein Diagramm, sonst seine Tabelle
   - {bericht: absatz_bericht, als: tabelle}              # oder linien, saeulen, balken
 ```
+
+**Farben** (freiwillig): `aussehen.yaml` mit `farben: gruen`, `blau`, `violett`, `orange` oder `kontrast`, keine anderen. Hell oder dunkel folgt dem Gerät.
 
 **Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. `alle_sekunden: 10` holt dazwischen neue Zeilen für Tabellen mit `neu_ab`. Er wirkt nur, solange `jssdb app starten .` läuft.
 

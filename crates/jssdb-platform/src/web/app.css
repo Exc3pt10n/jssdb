@@ -17,6 +17,80 @@
   --r5: light-dark(#008a17, #0aac23);
   --r6: light-dark(#6a4ce2, #9887ef);
   --r7: light-dark(#ec4647, #eb6263);
+  /* States keep their colours, whatever a project chooses. */
+  --gut: light-dark(#008a17, #0aac23);
+  --warnung: light-dark(#f2a600, #d28e05);
+}
+/* What a project can choose in aussehen.yaml. Each has the contrast of texts and the distance of neighbouring series checked, in light and in dark. */
+:root[data-farben=gruen] {
+  --boden: light-dark(#f5f8f5, #131915);
+  --flaeche: light-dark(#ffffff, #1b231e);
+  --linie: light-dark(#dae3dc, #2f3b33);
+  --schrift: light-dark(#1b2a20, #e3ebe5);
+  --leise: light-dark(#57685c, #98a89d);
+  --akzent: light-dark(#0b6b2d, #62c67f);
+  --auswahl: light-dark(#e0f1e4, #1f3d2a);
+  --r0: light-dark(#008a17, #0aac23);
+  --r1: light-dark(#257de0, #338ced);
+  --r2: light-dark(#f47230, #e76624);
+  --r3: light-dark(#00b894, #00a888);
+  --r4: light-dark(#f2a600, #d28e05);
+  --r5: light-dark(#ee7fac, #e24d8b);
+  --r6: light-dark(#6a4ce2, #9887ef);
+  --r7: light-dark(#ec4647, #eb6263);
+}
+:root[data-farben=violett] {
+  --boden: light-dark(#f8f6fb, #18151e);
+  --flaeche: light-dark(#ffffff, #211d28);
+  --linie: light-dark(#e2dde9, #3a3444);
+  --schrift: light-dark(#261f33, #e9e5ef);
+  --leise: light-dark(#655d75, #a8a0b6);
+  --akzent: light-dark(#6636b8, #b79df5);
+  --auswahl: light-dark(#eee6fb, #372b52);
+  --r0: light-dark(#6a4ce2, #9887ef);
+  --r1: light-dark(#f47230, #e76624);
+  --r2: light-dark(#00b894, #00a888);
+  --r3: light-dark(#f2a600, #d28e05);
+  --r4: light-dark(#ee7fac, #e24d8b);
+  --r5: light-dark(#008a17, #0aac23);
+  --r6: light-dark(#257de0, #338ced);
+  --r7: light-dark(#ec4647, #eb6263);
+}
+:root[data-farben=orange] {
+  --boden: light-dark(#faf7f3, #1a1714);
+  --flaeche: light-dark(#ffffff, #24201c);
+  --linie: light-dark(#e8e0d6, #3e372f);
+  --schrift: light-dark(#2e241a, #eee8e1);
+  --leise: light-dark(#6e6152, #b0a596);
+  --akzent: light-dark(#a84300, #f5a05f);
+  --auswahl: light-dark(#fcebdc, #4a301c);
+  --r0: light-dark(#f47230, #e76624);
+  --r1: light-dark(#00b894, #00a888);
+  --r2: light-dark(#f2a600, #d28e05);
+  --r3: light-dark(#ee7fac, #e24d8b);
+  --r4: light-dark(#257de0, #338ced);
+  --r5: light-dark(#008a17, #0aac23);
+  --r6: light-dark(#6a4ce2, #9887ef);
+  --r7: light-dark(#ec4647, #eb6263);
+}
+:root[data-farben=kontrast] {
+  --boden: light-dark(#ffffff, #000000);
+  --flaeche: light-dark(#ffffff, #000000);
+  --linie: light-dark(#767676, #8a8a8a);
+  --gitter: light-dark(#d0d0d0, #444444);   /* values stand on the grid */
+  --schrift: light-dark(#000000, #ffffff);
+  --leise: light-dark(#333333, #dcdcdc);
+  --akzent: light-dark(#0044a8, #8cc4ff);
+  --auswahl: light-dark(#cfe2ff, #103a6b);
+  --fehler: light-dark(#a00000, #ffb0a8);
+  --r0: light-dark(#0059c8, #338ced);
+  --r1: light-dark(#8f6200, #e76624);
+  --r2: light-dark(#d6569a, #00a888);
+  --r3: light-dark(#e0600f, #d28e05);
+  --r4: light-dark(#7a5cf0, #e24d8b);
+  --r5: light-dark(#007514, #0aac23);
+  --r6: light-dark(#00a088, #9887ef);
+  --r7: light-dark(#b71c1c, #eb6263);
 }
 * { box-sizing: border-box; }
 body { margin: 0; display: flex; min-height: 100vh; background: var(--boden); color: var(--schrift);
@@ -121,7 +195,7 @@ figcaption { font-weight: 600; margin-bottom: 6px; }
 .r4 { --farbe: var(--r4); } .r5 { --farbe: var(--r5); } .r6 { --farbe: var(--r6); } .r7 { --farbe: var(--r7); }
 svg { display: block; font-size: 12px; font-variant-numeric: tabular-nums; }
 svg text { fill: var(--leise); }
-svg line { stroke: var(--linie); }
+svg line { stroke: var(--gitter, var(--linie)); }
 svg line.null, .zeiger line { stroke: var(--leise); }
 .zeiger rect { fill: var(--auswahl); }
 svg.offen { cursor: pointer; }
@@ -134,9 +208,9 @@ svg:focus:not(:focus-visible) { outline: 0; }
 #wert p { margin: 0 0 3px; }
 #wert .hilfe { margin: 5px 0 0; font-size: 12px; }
 #wert b { color: var(--schrift); font-variant-numeric: tabular-nums; }
-.kacheln { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 16px; align-items: start; }
+/* Rows of one pixel, so that `arrange` can put each tile right below another one. */
+.gruppe { display: grid; grid-auto-rows: 1px; column-gap: 16px; align-items: start; }
 .kachel { min-width: 0; background: var(--flaeche); border: 1px solid var(--linie); border-radius: 8px; padding: 14px 16px; }
-.kachel.ganz { grid-column: 1 / -1; }
 .kachel h3 { font-size: 15px; margin: 0; overflow-wrap: anywhere; }
 .kachel h3 a { color: inherit; text-decoration: none; }
 .kachel h3 a:hover { text-decoration: underline; }
@@ -148,6 +222,9 @@ svg:focus:not(:focus-visible) { outline: 0; }
 .kachel .fehler { color: var(--fehler); }
 .kachel .diagramme { border: 0; padding: 0; margin: 0; }
 .kachel .rahmen { max-height: 340px; }
+/* Many bars scroll, like a long table. Their axis stays in sight. */
+.kachel .flaeche { max-height: 540px; }
+.achse rect { fill: var(--flaeche); }
 dl { display: flex; flex-wrap: wrap; gap: 12px 32px; margin: 0; }
 dt { color: var(--leise); font-size: 13px; }
 dd { margin: 0; font-size: 28px; font-weight: 600; line-height: 1.25; }
@@ -199,14 +276,19 @@ progress { display: block; width: 100%; margin: 8px 0; accent-color: var(--akzen
 .lauf > summary::before { content: "▸"; color: var(--leise); }
 .lauf[open] > summary::before { content: "▾"; }
 .lauf > :not(summary) { margin: 0 14px 12px; max-width: calc(100% - 28px); }
-.stand::before { content: "●"; margin-right: 5px; color: var(--r5); }
-.stand.hinweis::before { content: "▲"; color: var(--r3); }
+.stand::before { content: "●"; margin-right: 5px; color: var(--gut); }
+.stand.hinweis::before { content: "▲"; color: var(--warnung); }
 .stand.fehler::before { content: "✖"; color: var(--fehler); }
 dialog { max-width: 460px; padding: 20px 24px; border: 1px solid var(--linie); border-radius: 10px; background: var(--flaeche); color: var(--schrift); }
 dialog::backdrop { background: rgb(0 0 0 / 40%); }
 dialog h2 { margin: 0 0 8px; font-size: 18px; }
 dialog label { display: flex; align-items: center; gap: 8px; padding: 5px 0; }
 dialog:has(.vorschau) { max-width: min(900px, calc(100vw - 32px)); }
+dialog:has(.prognose) { width: min(980px, calc(100vw - 32px)); max-width: none; }
+.prognose label.bis, .prognose .wahl label { display: inline-flex; margin-right: 16px; }
+.prognose .liste { max-height: 30vh; }
+.prognose tr.gewaehlt > * { background: var(--auswahl); }
+button.reihe_zeigen { border: 0; background: none; padding: 0; text-align: left; color: var(--akzent); }
 dialog td.links { text-align: left; }
 dialog .liste { max-height: 40vh; overflow: auto; }
 dialog h3 { margin: 16px 0 0; font-size: 15px; }

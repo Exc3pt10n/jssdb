@@ -1,0 +1,7 @@
+tabelle: verlauf_roh
+art: rohdaten
+datei: daten/verlauf.csv
+felder:
+  region: text
+  monat: ganzzahl
+  stueck: ganzzahl

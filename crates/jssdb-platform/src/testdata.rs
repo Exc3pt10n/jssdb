@@ -244,7 +244,7 @@ impl Usage {
         let lines = p.structures.values().flat_map(|s| s.limits());
         for (of, _, limit) in reports.chain(plannings).chain(tiles).chain(lines).chain(p.rates.values().flat_map(|r| &r.only)) {
             match limit {
-                Limit::Values(all) => self.named.extend(all.iter().map(|v| (meaning(p.base(of)), v.0.clone()))),
+                Limit::Values(all) | Limit::Except(all) => self.named.extend(all.iter().map(|v| (meaning(p.base(of)), v.0.clone()))),
                 Limit::Range(..) => drop(self.ranged.insert(p.base(of).into())),
                 Limit::Period(_) => {}
             }
