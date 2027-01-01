@@ -7,7 +7,7 @@ use crate::functions;
 use crate::http::{self, Hurried, attachment, Request, Response, list, text};
 use crate::locks::{LOCKS, Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
-use crate::model::{Chart, Input, Journal, Limit, Overview, Project, Report, Show, Sort};
+use crate::model::{COLOURS, Chart, Input, Journal, Limit, Overview, Project, Report, Show, Sort};
 use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread_by, take_back, trait_value as typed};
 use crate::spread::Basis;
 use crate::access::{EVERYTHING, Reach, Rights};
@@ -1513,7 +1513,7 @@ impl Web {
         let (mut cookie, mut headers) = (None, String::new());
         let (kind, body) = match (r.method.as_str(), r.path.as_str()) {
             // Without these nobody could sign in. They say nothing about the project.
-            ("GET", "/") => ("text/html", include_str!("web/index.html").into()),
+            ("GET", "/") => ("text/html", include_str!("web/index.html").replacen("<html ", &format!("<html data-farben=\"{}\" ", colours(&self.app().project)), 1)),
             ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
             ("GET", "/admin.js") => ("text/javascript", include_str!("web/admin.js").into()),
             ("GET", "/chart.js") => ("text/javascript", include_str!("web/chart.js").into()),
@@ -2349,7 +2349,8 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        "{{\"zustand\":\"{state}\",\"farben\":\"{}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        colours(p),
         text(&name),
         person.company,
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
@@ -2368,6 +2369,11 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
             areas("berichte", "bericht", p.reports.keys().filter(|n| rights.report(p, n) != Reach::Nothing).collect()),
             areas("planungen", "planung", p.plannings.keys().filter(|n| rights.planning(p, n) != Reach::Nothing).collect()),
         ].concat().join(","))
+}
+
+/// The colours that the project chose for its pages.
+fn colours(p: &Project) -> &'static str {
+    p.colours.unwrap_or(COLOURS[0])
 }
 
 fn label(p: &Project, f: &Field) -> String {

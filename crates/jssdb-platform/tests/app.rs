@@ -619,7 +619,7 @@ fn write_examples(text: &str, f: &Folder) -> usize {
 #[test]
 fn the_documented_example_works() {
     let f = Folder::new("docs");
-    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 11);
+    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 12);
     f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -1293,7 +1293,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let host = format!("Host: {addr}\r\n");
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
-    assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
+    assert!(ask("GET", "/", &host, "").contains("<html data-farben=\"blau\" lang=\"de\">"));
     assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","titel":"absatz_planung","versionen":["plan"],"szenarien":{},"aendern":true,"uebernehmen":true,"funktionen":[]}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
@@ -1882,6 +1882,12 @@ fn runs_are_written_down_and_start_by_themselves() {
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("zeitplan.yaml:1: 'alle_sekunden' muss"));
     f.write("p/zeitplan.yaml", "alle_minuten: 9\nalle_sekunden: 10\n");
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("zeitplan.yaml:2: 'alle_sekunden' lädt nur"));
+    for (text, message) in [("farben: pink", "Erlaubt sind: blau, gruen, violett, orange, kontrast"), ("farbe: blau", "unbekannte Angabe 'farbe'"), ("", "die Datei ist leer")] {
+        f.write("p/aussehen.yaml", format!("{text}\n"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains("aussehen.yaml:1: ") && e.contains(message), "{e}");
+    }
+    f.write("p/aussehen.yaml", "farben: orange\n");
     f.write("p/zeitplan.yaml", "alle_minuten: 1\n");
     f.ok(&["ausfuehren", "@p"]);
     f.write("p/daten/absatz.csv", "leer");

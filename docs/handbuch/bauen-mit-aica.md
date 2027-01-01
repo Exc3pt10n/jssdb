@@ -81,6 +81,13 @@ kacheln:
   - {bericht: ergebnis, als: tabelle, breite: ganz}
 ```
 
+Die Farben aller Seiten wählst du mit einer weiteren Datei, oder du sagst AICA „Nimm Grün als Farbe“. Zur Wahl stehen `blau` (wie ohne die Datei), `gruen`, `violett`, `orange` und `kontrast`. Ob die Seiten hell oder dunkel sind, bestimmt das Gerät des Lesers:
+
+```yaml
+# aussehen.yaml
+farben: gruen
+```
+
 ### 4. Prüfen, ansehen, laden
 
 ```console

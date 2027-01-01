@@ -166,6 +166,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `kurse/` | Which table converts currencies or units, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
+| `aussehen.yaml` | Which [colours](#colours) the pages have, optional |
 | `testdaten.yaml` | How data are disguised that developers [fetch from a server](#test-data-from-a-server), optional |
 | `zugang/` | Users with hashed passwords, the databases with theirs, and the log of [changes](#who-changed-what). Keeps itself out of Git |
 | `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
@@ -600,6 +601,17 @@ With `als: zahl` a [structure](#lines-of-your-own) in the `spalten` gives one nu
 Every report of an overview must have the `Merkmale` in `filter` among its `zeilen`, `spalten` or `aufriss`. Otherwise a tile would silently show other numbers than its neighbours. The choice is in the address, and a tile takes it along to its report.
 
 The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. The title of a tile leads to its report. Tiles leave out the decimals of sums from 10,000 on, and the pointer shows them in full. If the model names `nachkommastellen` for a figure, tiles always show that many. If a report needs more than two charts, its tile shows one at a time, with a list of the figures to choose from.
+
+Tiles share the width of the page: a tile with `breite: ganz` stands alone, and those between two of them get columns of at least 400 pixels. Each goes where the page is shortest, so a long tile leaves no gaps beside it. More than about 17 bars scroll within their tile, like a long table, and the axis stays in sight.
+
+### Colours
+
+```yaml
+# aussehen.yaml
+farben: gruen                # or blau, as without the file, violett, orange, kontrast
+```
+
+It holds for all pages and everybody, also for the page to sign in. Whether they are light or dark follows the device of the reader. There are only these, because each has been checked: texts have a contrast of at least 4.5 to 1 on every ground, and series that stand side by side in a chart differ for colour-blind people too, in light and in dark. `kontrast` has black on white, or white on black, and text of at least 6 to 1. The signs for states, such as a failed run, always keep their colours.
 
 ### Master data
 

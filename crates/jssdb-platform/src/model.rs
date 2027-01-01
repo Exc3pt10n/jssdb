@@ -905,6 +905,8 @@ pub struct Project {
     pub roles: BTreeMap<String, Role>,
     pub schedule: Option<Schedule>,
     pub test_data: TestRules,
+    /// The colours of the pages, one of `COLOURS`.
+    pub colours: Option<&'static str>,
     pub areas: BTreeMap<String, Area>,
     /// The area of each part that has one, by folder and name, with the line that says so.
     pub belongs: Belongs,
@@ -2106,6 +2108,11 @@ impl Project {
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
         p.test_data = read_test_rules(root, &mut problems)?;
+        p.colours = alone(root, LOOKS, &mut problems, |r| {
+            r.only(&["farben"]);
+            r.required("farben")?;
+            r.one_of("farben", &COLOURS.map(|c| (c, c)))
+        })?.flatten();
         p.belongs = belongs;
         crate::area::limit_roles(&mut p);
         crate::access::limit_roles(&mut p);
@@ -2129,6 +2136,11 @@ fn alone<T>(root: &Path, file: &str, problems: &mut Vec<Problem>, f: impl FnOnce
     };
     Ok(Some(f(&mut Reader { file: file.into(), entries, line, problems })))
 }
+
+/// How the pages of this project look.
+pub const LOOKS: &str = "aussehen.yaml";
+/// Each has its colours in `app.css`. The first one holds without a choice.
+pub const COLOURS: [&str; 5] = ["blau", "gruen", "violett", "orange", "kontrast"];
 
 pub const SCHEDULE: &str = "zeitplan.yaml";
 

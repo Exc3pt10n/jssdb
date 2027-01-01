@@ -136,6 +136,7 @@ async function start() {
 
 /** Everything around the page. */
 function showApp() {
+  document.documentElement.dataset.farben = app.farben;
   $("konto").hidden = !app.nutzer;
   $("passwort").hidden = app.firma;
   $("nutzer").textContent = app.nutzer ?? "";
@@ -660,6 +661,42 @@ function short(shown, exact) {
   return exact || value === null || Math.abs(value) < 10_000 ? shown : `${plain.format(Math.round(value))}${unit ? ` ${unit}` : ""}`;
 }
 
+/** The least width of a tile, and what is between two. */
+const [TILE, GAP] = [400, 16];
+
+/** How many columns `n` tiles get: as many as there is room for, or fewer if that leaves fewer places empty, but not a single one. */
+function columnsFor(width, n) {
+  const most = Math.max(1, Math.min(n, Math.floor((width + GAP) / (TILE + GAP))));
+  let best = most;
+  for (let k = most; k >= Math.max(2, most / 2); k -= 1) if (Math.ceil(n / k) * k - n < Math.ceil(n / best) * best - n) best = k;
+  return best;
+}
+
+/** Put the tiles of a group into columns, each where it is highest, so that a long one leaves no gaps beside it. */
+function arrange(group) {
+  const tiles = [...group.children];
+  let [count, at] = [0, []];
+  const place = () => {
+    if (!group.clientWidth) return;
+    const now = columnsFor(group.clientWidth, tiles.length);
+    // Once all of them have been drawn, none jumps to another column because a number has changed.
+    const fixed = now === count && performance.now() > group.ready + 1000;
+    if (now !== count) group.style.gridTemplateColumns = `repeat(${now}, minmax(0, 1fr))`;
+    count = now;
+    const ends = Array(count).fill(0);
+    tiles.forEach((tile, i) => {
+      // A few pixels are no reason to leave the order.
+      if (!fixed) at[i] = ends.findIndex((e) => e <= Math.min(...ends) + 40);
+      const height = Math.ceil(tile.offsetHeight) + GAP;
+      tile.style.gridArea = `${ends[at[i]] + 1} / ${at[i] + 1} / span ${height} / auto`;
+      ends[at[i]] += height;
+    });
+  };
+  group.ready = Infinity;
+  const watch = new ResizeObserver(place);
+  tiles.forEach((t) => watch.observe(t));
+}
+
 /** Several reports on one page. Each tile is asked for by itself, so one that fails or takes long does not hold up the others. */
 function showOverview([page, , tiles, limits, today], chosen) {
   const mine = turn;
@@ -670,7 +707,7 @@ function showOverview([page, , tiles, limits, today], chosen) {
   const date = today ? [dayField(day ?? today, (value) => { on = value ? [["stichtag", value]] : []; go(); })] : [];
   $("aktionen").replaceChildren(...date, ...limits.map(([of, label, kind, periods]) =>
     el("div", { className: "merkmal schmal" }, el("strong", { textContent: label }), filterBox(reports, of, label, kind, periods, filters, day, go))));
-  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide, own, only], at) => {
+  const all = tiles.map(([name, kind, wide, own, only], at) => {
     // The filters of this tile hold beside those of the page.
     const now = [...on, ...only, ...sent(filters)];
     const title = own ?? app.berichte.find(([n]) => n === name)?.[1] ?? name;
@@ -703,8 +740,20 @@ function showOverview([page, , tiles, limits, today], chosen) {
       }
     };
     parts.push(part);
-    renew(part);
-    return tile;
+    const shown = renew(part);
+    return { tile, wide, shown };
+  });
+  // A wide tile stands alone, those between two wide ones share the room.
+  const groups = [];
+  all.forEach((t, i) => {
+    if (i === 0 || t.wide || all[i - 1].wide) groups.push([]);
+    groups.at(-1).push(t);
+  });
+  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...groups.map((g) => {
+    const group = el("div", { className: "gruppe" }, ...g.map((t) => t.tile));
+    arrange(group);
+    Promise.allSettled(g.map((t) => t.shown)).then(() => { group.ready = performance.now(); });
+    return group;
   })));
 }
 
