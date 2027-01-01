@@ -123,6 +123,10 @@ def sign_in(p):
     tried = sum("stimmt nicht" in p.enter(f"erfunden{i}", wrong, "127.0.0.5")[1] for i in range(130))
     check("6.3.1 2.4.1", "one address cannot go through all names", tried <= 105, tried)
 
+    with ThreadPoolExecutor(200) as pool:
+        tried = sum("stimmt nicht" in a for a in pool.map(lambda i: p.enter(f"zugleich{i}", wrong, "127.0.0.6")[1], range(200)))
+    check("6.3.1 2.4.1", "nor with 200 sign-ins at the same time", tried <= 120, tried)
+
     status, headers, _ = p.ask("POST", "/api/anmelden", body={"name": "ben", "passwort": p.passwords["ben"]})
     sent = [v for k, v in headers if k == "Set-Cookie"]
     flags = all(v.startswith("__Host-") and "; Secure" in v and "; HttpOnly" in v and "; SameSite=Strict" in v and "; Path=/;" in v for v in sent)
@@ -305,6 +309,35 @@ def floods(p, s):
         [t.join() for t in threads]
         [c.close() for c in opened]
         check("2.4.1 15.2.2 13.1.2", f"others get in while one address opens connections that {what} (at most {max(t for _, t in seen):.1f} s)", all(c == 200 and t < 6 for c, t in seen), seen)
+    # Somebody sends a file slowly while strangers from everywhere take all places.
+    waiting = json.loads(p.ask("POST", "/api/hochladen?tabelle=umsatz_roh&name=umsatz_x.csv&groesse=2000000", s["bo"])[2])["lieferung"]
+    stop, opened = threading.Event(), []
+
+    def crowd(n):
+        while not stop.is_set():
+            try:
+                opened.append(p.connect(f"127.0.{20 + n}.{random.randrange(1, 250)}", encrypted=False, timeout=3))
+                if len(opened) > 2500:
+                    opened.pop(0).close()
+            except OSError:
+                time.sleep(0.01)
+    threads = [threading.Thread(target=crowd, args=(n,), daemon=True) for n in range(8)]
+    answer = b""
+    try:
+        with p.connect() as c:
+            c.sendall(f"POST /api/hochladen?lieferung={waiting}&ab=0 HTTP/1.1\r\nHost: {p.host}\r\nX-JSSDB: 1\r\nCookie: {s['bo']}\r\nContent-Length: 2000000\r\n\r\n".encode())
+            [t.start() for t in threads]
+            for _ in range(20):
+                c.sendall(b"x" * 100_000)
+                time.sleep(0.25)
+            answer = c.recv(1000)
+    except OSError as e:
+        answer = repr(e).encode()
+    stop.set()
+    [t.join() for t in threads]
+    [c.close() for c in opened]
+    check("2.4.1 15.2.2", "a file that takes 5 seconds arrives while strangers take all places", b" 200 " in answer[:20], answer[:80])
+    p.ask("POST", "/api/verwerfen", s["bo"], {"lieferung": waiting})
     for _ in range(50):
         if legit()[0] == 200:
             break

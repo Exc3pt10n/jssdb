@@ -980,7 +980,12 @@ impl Web {
     }
 
     fn exchange<S: Read + Write>(&self, visitor: &Arc<Visitor>, stream: &mut S, restart: impl Fn(&mut S)) {
-        let Ok(mut request) = http::read(&mut *stream, |r| self.is_ours(r) && self.person(r).is_ok_and(|p| r.path == LOAD || !p.token.is_empty())) else { return };
+        let Ok(mut request) = http::read(&mut *stream, |r| {
+            let person = self.is_ours(r).then(|| self.person(r).ok()).flatten();
+            // From here on nobody takes the place away, however long the rest needs.
+            person.iter().for_each(|_| visitor.is_known());
+            person.is_some_and(|p| r.path == LOAD || !p.token.is_empty())
+        }) else { return };
         request.visitor = Some(visitor.clone());
         // Reading tables can fail in the middle if a disk breaks. Whoever asks should be told.
         let answer = catch_unwind(AssertUnwindSafe(|| self.answer(&request)));

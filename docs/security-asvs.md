@@ -201,10 +201,10 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 7.1.1 | 2 | yes | [Sessions](security.md#sessions) |
 | 7.1.2 | 2 | yes | [Sessions](security.md#sessions): any number. |
 | 7.1.3 | 2 | yes | [Signing in with the account of the company](platform.md#signing-in-with-the-account-of-the-company) |
-| 7.2.1 | 1 | yes |  |
-| 7.2.2 | 1 | yes |  |
+| 7.2.1 | 1 | yes | Only the server looks them up, in its memory. |
+| 7.2.2 | 1 | yes | Made anew for every sign-in. There are no fixed keys for an interface. |
 | 7.2.3 | 1 | yes | 256 random bits. *Tested.* |
-| 7.2.4 | 1 | partly | Every sign-in gets a new session. *Tested.* One that the same browser had before stays valid until it ends, though the browser forgets it. |
+| 7.2.4 | 1 | partly | Every sign-in gets a new session and ends the one that the browser had. *Tested.* After a sign-in at a provider the old one stays valid until it ends, because the browser does not send it along on the way back. |
 | 7.3.1 | 2 | no | Gap, accepted. Open pages ask for news all the time and would never count as idle. The lock of the screen has to do it. |
 | 7.3.2 | 2 | yes | 12 hours. |
 | 7.4.1 | 1 | yes | *Tested.* |
@@ -240,7 +240,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 
 | | Level | | |
 |---|---|---|---|
-| 9.1.1 | 1 | yes |  |
+| 9.1.1 | 1 | yes | Before anything in an ID token is used. Others are not taken. |
 | 9.1.2 | 1 | yes | A fixed list without `none` and HMAC. |
 | 9.1.3 | 1 | yes | Keys only from the configured provider, over HTTPS. Those in a token are ignored. |
 | 9.2.1 | 1 | yes | `exp` and `nbf`, with a minute for clocks that differ. |
@@ -281,7 +281,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 10.5.1 | 2 | yes | Nonce. |
 | 10.5.2 | 2 | yes | `sub`, with Entra ID `oid`. |
 | 10.5.3 | 2 | yes | The issuer must be exactly the configured one. |
-| 10.5.4 | 2 | yes |  |
+| 10.5.4 | 2 | yes | `aud` must contain our client id, and `azp` must be it if there are several. |
 | 10.5.5 | 2 | n/a | No back-channel logout. |
 | 10.6.1 | 2 | n/a | JSSDB is no provider. |
 | 10.6.2 | 2 | n/a | JSSDB is no provider. |
@@ -299,9 +299,9 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 11.1.4 | 3 | partly | The list exists. Key exchange is hybrid with ML-KEM already; signatures follow the certificates of the company. |
 | 11.2.1 | 2 | yes | aws-lc, and argon2 of RustCrypto. Nothing of our own. |
 | 11.2.2 | 2 | partly | Hashes of passwords name their algorithm and parameters. The rest changes with a new version. |
-| 11.2.3 | 2 | yes |  |
+| 11.2.3 | 2 | yes | SHA-256, HMAC with 256 bits, AES from 128 bits, curves from 256 bits. Keys of certificates are up to whoever makes them. |
 | 11.2.4 | 3 | partly | MACs and password hashes are compared in constant time. Sessions are found in a hash map with a random key, by 256 random bits. |
-| 11.2.5 | 3 | yes |  |
+| 11.2.5 | 3 | yes | A failed check refuses, with the same message for every reason. Trouble with TLS ends the connection. |
 | 11.3.1 | 1 | yes | Only AES-GCM and ChaCha20-Poly1305, in TLS. *Tested.* |
 | 11.3.2 | 1 | yes | Only AES-GCM and ChaCha20-Poly1305, in TLS. *Tested.* |
 | 11.3.3 | 2 | yes | TLS. JSSDB encrypts no files, see 14.1.2. |
@@ -309,10 +309,10 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 11.3.5 | 3 | n/a | Only combined modes. |
 | 11.4.1 | 1 | yes | SHA-256. |
 | 11.4.2 | 2 | yes | Argon2id with 19 MiB and 2 rounds, as OWASP recommends. *Tested.* |
-| 11.4.3 | 2 | yes |  |
+| 11.4.3 | 2 | yes | SHA-256 or longer for HMAC, and for signatures of a provider. |
 | 11.4.4 | 2 | n/a | No keys from passwords. |
 | 11.5.1 | 2 | yes | From the operating system. |
-| 11.5.2 | 3 | yes |  |
+| 11.5.2 | 3 | yes | The one of the operating system is made for that. |
 | 11.6.1 | 2 | yes | Keys of certificates come from whoever runs JSSDB. |
 | 11.6.2 | 3 | yes | X25519MLKEM768, X25519 and the NIST curves. |
 | 11.7.1 | 3 | operator | Depends on the processor and the hoster. |
@@ -412,7 +412,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 16.1.1 | 2 | yes | [Logs](security.md#logs) |
 | 16.2.1 | 2 | partly | When, who and what. Not from where. |
 | 16.2.2 | 2 | yes | Microseconds in UTC. The clock is that of the server. |
-| 16.2.3 | 2 | yes |  |
+| 16.2.3 | 2 | yes | Only the two in [Logs](security.md#logs). |
 | 16.2.4 | 2 | yes | One JSON object per line. |
 | 16.2.5 | 2 | yes | *Tested.* |
 | 16.3.1 | 2 | no | **Gap.** Only the first sign-in with a company account. Planned. |

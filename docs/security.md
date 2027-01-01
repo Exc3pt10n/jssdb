@@ -35,11 +35,19 @@ There are three ways, and no others: a local user with a password, a person from
 | Counted for | Free | Then |
 |---|---|---|
 | a name at one address | 5 | wait 1 second, doubled every time, up to a minute |
-| a name from all addresses together | 50, with an Active Directory 5 | the same |
+| a name from all addresses together, only the first 5 of each | 50. One comes back every 18 seconds | the same |
+| a name from all addresses that have used up their 5 | 50 | the same. Holds only for these addresses |
+| a person in an Active Directory, from everywhere | 5 | the same |
 | an address, whatever names (strangers only) | 100 | the same, up to 4 seconds |
 | a browser that knows the person | 5 | the same, for this browser only |
 
-After 15 minutes without a wrong one all is forgotten. A browser knows who has signed in there in the last 180 days, up to five people. A cookie says so, which only this server can make (HMAC-SHA256). It replaces no password. For IPv6 an address is the network of 64 bits. **What remains:** with very many addresses, or from the address of the person, strangers can still make somebody wait in a browser that is new. With an Active Directory, five wrong passwords are enough for that.
+After 15 minutes without a wrong one all is forgotten. A browser knows who has signed in there in the last 180 days, up to five people. A cookie says so, which only this server can make (HMAC-SHA256). It replaces no password. For IPv6 an address is the network of 48 bits.
+
+**What remains:**
+
+- About ten addresses that never stop, or a single one that the person uses as well, can still make somebody wait in a browser that is new. A browser that knows the person gets in.
+- With an Active Directory, five wrong passwords are enough for that, and a stranger can go on for as long as they like. Otherwise they could make the directory lock the account.
+- Every sign-in makes a cookie with five tries of its own, and a new password does not end it. So whoever knew the old password can guess the new one a little faster. Deleting `zugang/geraete.schluessel` and starting again ends all of them.
 
 ## Sessions
 
@@ -146,9 +154,9 @@ cargo build --bin jssdb
 python3 crates/jssdb-platform/security/attack.py target/debug/jssdb
 ```
 
-On Linux. The program starts a platform with made-up data and a certificate of its own, attacks it for half a minute and deletes it. It tries 100 things: rights of every role, strange values in every field, forged requests, old encryption, full connections, guessing passwords. It also runs in every pull request that changes the platform.
+On Linux. The program starts a platform with made-up data and a certificate of its own, attacks it for half a minute and deletes it. It tries about 100 things: rights of every role, strange values in every field, forged requests, old encryption, full connections, guessing passwords. It also runs in every pull request that changes the platform.
 
-On its first run against the state of that morning 17 checks failed: strangers could keep a name locked, and make others wait up to 19 seconds by opening connections; exported CSV files could contain formulas; frequent passwords were accepted; unclear requests were accepted that a server in front might have read in another way; headers and prefixes of cookies were missing. All are fixed.
+On its first run against the state of that morning 17 checks failed: strangers could keep a name locked, and make others wait up to 19 seconds by opening connections; exported CSV files could contain formulas; frequent passwords were accepted; unclear requests were accepted that a server in front might have read in another way; headers and prefixes of cookies were missing. All are fixed. A second reader, also Claude, then found that one address could still keep somebody out of new browsers after an hour, that many sign-ins at once got past the limit of an address, and that a long upload could break while strangers took all places. These are fixed as well.
 
 ## For testers from outside
 

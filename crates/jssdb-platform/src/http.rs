@@ -156,7 +156,9 @@ pub fn read(stream: impl Read, known: impl Fn(&Request) -> bool) -> io::Result<R
     if let Some(length) = r.header("content-length") {
         // `parse` alone would take "+5" as well.
         let length = Some(length).filter(|l| l.bytes().all(|b| b.is_ascii_digit())).and_then(|l| l.parse::<usize>().ok()).ok_or(bad("bad length"))?;
-        if length > MAX_BODY && (length > MAX_MODEL || ![SHIP, LOAD, UPLOAD].contains(&r.path.as_str()) || !known(&r)) {
+        // Asked for every body, because people who are known are not sent away while they send it.
+        let known = length > 0 && known(&r);
+        if length > MAX_BODY && (length > MAX_MODEL || ![SHIP, LOAD, UPLOAD].contains(&r.path.as_str()) || !known) {
             return Err(bad("body too long"));
         }
         let mut body = vec![0; length];

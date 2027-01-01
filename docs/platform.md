@@ -1014,7 +1014,7 @@ hochladen: [absatz_roh]      # or alle: rohdaten for which the role may send fil
 - **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
 - **Ist-Werte übernehmen** and submitting need a role without `werte` that may change the planning. For `freigeben` and `sperren`, `ansehen` is enough.
 
-Passwords are stored as Argon2id hashes. A new one needs 12 characters and must not be one that many people have. After five wrong ones a name has to wait, up to a minute, but only [at the address they came from](security.md#signing-in), so that nobody can keep others out. A session ends after 12 hours, when the platform stops, and with a new password. People can also [sign in with the account of their company](#signing-in-with-the-account-of-the-company).
+Passwords are stored as Argon2id hashes. A new one needs 12 characters and must not be one that many people have. After five wrong ones a name has to wait, up to a minute, but only [at the address they came from](security.md#signing-in), so that a stranger cannot simply keep others out. A session ends after 12 hours, when the platform stops, and with a new password. People can also [sign in with the account of their company](#signing-in-with-the-account-of-the-company).
 
 This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the file `zugang/nutzer.yaml`.
 

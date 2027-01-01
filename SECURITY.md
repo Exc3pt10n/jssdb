@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-**Please do not open a public issue.** Write to [kontakt@jansesoft.de](mailto:kontakt@jansesoft.de) with "Security" in the subject, in German or English. If this repository shows the button [Report a vulnerability](https://github.com/Exc3pt10n/jssdb/security/advisories/new), you can use that instead.
+**Please do not open a public issue.** Write to [kontakt@jansesoft.de](mailto:kontakt@jansesoft.de) with "Security" in the subject, in German or English. Or use the form [Report a vulnerability](https://github.com/Exc3pt10n/jssdb/security/advisories/new) on GitHub, which only we can read.
 
 Helpful, but not required: the version or commit, how you started JSSDB, the steps, and what somebody can do with it. Please send no real data.
 

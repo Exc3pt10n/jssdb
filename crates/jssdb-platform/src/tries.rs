@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 /// Wrong passwords before the next try has to wait.
 pub const FREE: u32 = 5;
-/// The same for one name from all addresses together.
+/// The same for one name from all addresses together. Of each only the first `FREE` count, and as many as here come back
+/// in the time `FORGET`, so that it takes ten addresses that go on and on to keep new browsers out.
 const FREE_ANYWHERE: u32 = 50;
 /// The same for one address and all names together. Many people can share one.
 const FREE_ADDRESS: u32 = 100;
@@ -43,15 +44,13 @@ pub struct Counter {
     key: String,
     free: u32,
     longest: Duration,
+    /// Whether the free ones come back one by one, also while others go on.
+    leaks: bool,
 }
 
 impl Counter {
     fn new(key: String, free: u32) -> Counter {
-        Counter { key, free, longest: MAX_WAIT }
-    }
-    /// For somebody who has signed in already and types the old password.
-    pub fn own(name: &str) -> Counter {
-        Counter::new(format!("signed-in {name}"), FREE)
+        Counter { key, free, longest: MAX_WAIT, leaks: false }
     }
     /// For a person in the directory of the company, by whatever name.
     pub fn person(id: &str) -> Counter {
@@ -59,9 +58,32 @@ impl Counter {
     }
 }
 
+/// What a try for one name counts for.
+pub struct Limits {
+    own: Vec<Counter>,
+    /// For the name from everywhere: the first tries of an address, and those of addresses that have used them up.
+    /// If these counted as well, a single address could keep everybody else out by going on for hours.
+    name: Option<[Counter; 2]>,
+}
+
+impl Limits {
+    fn only(own: Vec<Counter>) -> Limits {
+        Limits { own, name: None }
+    }
+    /// For somebody who has signed in already and types the old password.
+    pub fn signed_in(name: &str) -> Limits {
+        Limits::only(vec![Counter::new(format!("signed-in {name}"), FREE)])
+    }
+    pub fn person(id: &str) -> Limits {
+        Limits::only(vec![Counter::person(id)])
+    }
+}
+
 struct Wrong {
     times: u32,
     last: Instant,
+    /// Up to when `times` has leaked.
+    leaked: Instant,
 }
 
 /// The wrong passwords of the last minutes.
@@ -73,24 +95,33 @@ impl Tries {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Fails if one of them has to wait. Otherwise the try counts as a wrong one until `right` or `undo`.
-    pub fn count(&self, counters: &[Counter]) -> Result<(), String> {
+    /// Fails if this try has to wait. Otherwise it counts as a wrong one for what is returned, until `right` or `undo`.
+    pub fn count(&self, limits: &Limits) -> Result<Vec<Counter>, String> {
+        self.count_at(limits, Instant::now())
+    }
+
+    fn count_at(&self, limits: &Limits, now: Instant) -> Result<Vec<Counter>, String> {
         let mut all = self.all();
-        all.retain(|_, t| t.last.elapsed() < FORGET);
-        waits(&all, counters)?;
-        for c in counters {
-            add(&mut all, c);
+        all.retain(|_, t| now.duration_since(t.last) < FORGET);
+        let mut counters = limits.own.clone();
+        if let Some([first, more]) = &limits.name {
+            let used_up = counters.iter().any(|c| all.get(&c.key).is_some_and(|t| t.times >= c.free));
+            counters.push(if used_up { more } else { first }.clone());
         }
-        Ok(())
+        waits(&mut all, &counters, now)?;
+        for c in &counters {
+            add(&mut all, c, now);
+        }
+        Ok(counters)
     }
 
     /// Fails if it has to wait, and counts nothing.
     pub fn check(&self, counter: &Counter) -> Result<(), String> {
-        waits(&self.all(), std::slice::from_ref(counter))
+        waits(&mut self.all(), std::slice::from_ref(counter), Instant::now())
     }
 
     pub fn wrong(&self, counter: &Counter) {
-        add(&mut self.all(), counter);
+        add(&mut self.all(), counter, Instant::now());
     }
 
     pub fn right(&self, counters: &[Counter]) {
@@ -111,38 +142,47 @@ impl Tries {
     }
 }
 
-fn waits(all: &HashMap<String, Wrong>, counters: &[Counter]) -> Result<(), String> {
+fn waits(all: &mut HashMap<String, Wrong>, counters: &[Counter], now: Instant) -> Result<(), String> {
     for c in counters {
-        let Some(t) = all.get(&c.key).filter(|t| t.times >= c.free) else { continue };
+        let Some(t) = all.get_mut(&c.key) else { continue };
+        if c.leaks {
+            let each = FORGET / c.free;
+            let gone = u32::try_from(now.duration_since(t.leaked).as_nanos() / each.as_nanos()).unwrap_or(u32::MAX);
+            t.leaked = if gone >= t.times { now } else { t.leaked + each * gone };
+            t.times = t.times.saturating_sub(gone);
+        }
+        if t.times < c.free {
+            continue;
+        }
         let wait = Duration::from_secs(1 << (t.times - c.free).min(6)).min(c.longest);
-        if t.last.elapsed() < wait {
+        if now.duration_since(t.last) < wait {
             return Err(format!("zu viele falsche Versuche. Warte {} Sekunden", wait.as_secs()));
         }
     }
     Ok(())
 }
 
-fn add(all: &mut HashMap<String, Wrong>, c: &Counter) {
+fn add(all: &mut HashMap<String, Wrong>, c: &Counter, now: Instant) {
     if all.len() >= MAX && !all.contains_key(&c.key) {
         // Refusing instead would let made-up names keep everybody out.
         let oldest = all.iter().min_by_key(|(_, t)| t.last).map(|(n, _)| n.clone());
         oldest.and_then(|n| all.remove(&n));
     }
-    let t = all.entry(c.key.clone()).or_insert(Wrong { times: 0, last: Instant::now() });
-    (t.times, t.last) = (t.times.saturating_add(1), Instant::now());
+    let t = all.entry(c.key.clone()).or_insert(Wrong { times: 0, last: now, leaked: now });
+    (t.times, t.last) = (t.times.saturating_add(1), now);
 }
 
-/// What counts as one address. With IPv6 a single computer can have as many as it wants in its network.
+/// What counts as one address. With IPv6 a single computer can have as many as it wants in its network, and whoever rents a server often gets 65,536 networks.
 pub fn network(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
-        IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() & !u128::from(u64::MAX))),
+        IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() & !(u128::MAX >> 48))),
         a => a,
     }
 }
 
 /// The counter of an address alone.
 pub fn of_address(from: &From) -> Counter {
-    Counter { key: format!("address {}", network(from.address)), free: FREE_ADDRESS, longest: MAX_WAIT_ADDRESS }
+    Counter { key: format!("address {}", network(from.address)), free: FREE_ADDRESS, longest: MAX_WAIT_ADDRESS, leaks: false }
 }
 
 /// Recognizes browsers in which somebody has signed in before.
@@ -181,21 +221,27 @@ impl Devices {
         Ok(std::iter::once(format!("{number}-{proof}")).chain(others).collect::<Vec<_>>().join("."))
     }
 
-    /// For which counters a wrong password of this name counts. `anywhere` is how many are free from all addresses together.
-    fn counters(&self, from: &From, name: &str, anywhere: u32) -> Vec<Counter> {
+    fn own(&self, from: &From, name: &str) -> (Vec<Counter>, bool) {
         match self.known(from.devices, name) {
-            Some(number) => vec![Counter::new(format!("device {number}"), FREE)],
-            None => vec![Counter::new(format!("from {} {name}", network(from.address)), FREE), Counter::new(format!("name {name}"), anywhere)],
+            Some(number) => (vec![Counter::new(format!("device {number}"), FREE)], true),
+            None => (vec![Counter::new(format!("from {} {name}", network(from.address)), FREE)], false),
         }
     }
 
-    pub fn local(&self, from: &From, name: &str) -> Vec<Counter> {
-        self.counters(from, name, FREE_ANYWHERE)
+    /// What a try counts for if the password is checked here.
+    pub fn local(&self, from: &From, name: &str) -> Limits {
+        let (own, known) = self.own(from, name);
+        let first = Counter { leaks: true, ..Counter::new(format!("name {name}"), FREE_ANYWHERE) };
+        Limits { own, name: (!known).then(|| [first, Counter::new(format!("more {name}"), FREE_ANYWHERE)]) }
     }
 
-    /// An Active Directory locks the whole account after some wrong passwords, so strangers get fewer.
-    pub fn directory(&self, from: &From, name: &str) -> Vec<Counter> {
-        self.counters(from, name, FREE)
+    /// An Active Directory locks the whole account after some wrong passwords, so strangers get fewer, and all of theirs count.
+    pub fn directory(&self, from: &From, name: &str) -> Limits {
+        let (mut own, known) = self.own(from, name);
+        if !known {
+            own.push(Counter::new(format!("name {name}"), FREE));
+        }
+        Limits::only(own)
     }
 
     pub fn is_known(&self, from: &From, name: &str) -> bool {
@@ -250,16 +296,45 @@ mod tests {
     #[test]
     fn one_network_is_one_address() {
         let of = |a: &str| network(a.parse().unwrap()).to_string();
-        assert_eq!([of("2001:db8:1:2:3::4"), of("::ffff:10.0.0.7"), of("10.0.0.7")], ["2001:db8:1:2::", "10.0.0.7", "10.0.0.7"]);
+        assert_eq!([of("2001:db8:1:2:3::4"), of("::ffff:10.0.0.7"), of("10.0.0.7")], ["2001:db8:1::", "10.0.0.7", "10.0.0.7"]);
     }
 
     #[test]
     fn the_oldest_is_forgotten() {
         let t = Tries::default();
         let old = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
-        t.all().extend((0..MAX).map(|i| (format!("x{i}"), Wrong { times: 1, last: old + Duration::from_millis(i as u64) })));
-        t.count(&[Counter::new("new".into(), FREE)]).unwrap();
+        t.all().extend((0..MAX).map(|i| (format!("x{i}"), Wrong { times: 1, last: old + Duration::from_millis(i as u64), leaked: old })));
+        t.count(&Limits::only(vec![Counter::new("new".into(), FREE)])).unwrap();
         let all = t.all();
         assert!(all.len() == MAX && !all.contains_key("x0") && all.contains_key("x1") && all.contains_key("new"));
+    }
+
+    /// Ten hours in which some addresses try the name of anna every ten seconds. How often, of all the times she looks in
+    /// from a new browser elsewhere, she has to wait, and how many passwords the others can try in an hour.
+    fn siege(addresses: u8) -> (usize, usize) {
+        let (t, d, begin) = (Tries::default(), Devices::new(), Instant::now());
+        let at = |i: u8| From { address: IpAddr::from([10, 0, 0, i]), devices: "" };
+        let (mut out, mut tried) = (0, 0);
+        for step in 0..3600u32 {
+            let now = begin + Duration::from_secs(10) * step;
+            tried += (1..=addresses).filter(|&i| t.count_at(&d.local(&at(i), "anna"), now).is_ok()).count();
+            if step % 30 == 29 {
+                match t.count_at(&d.local(&at(200), "anna"), now) {
+                    Ok(counted) => t.undo(&counted),
+                    Err(_) => out += 1,
+                }
+            }
+        }
+        (out, tried / 10)
+    }
+
+    #[test]
+    fn one_address_keeps_nobody_out_for_hours() {
+        for addresses in [1, 5] {
+            assert_eq!(siege(addresses).0, 0);
+        }
+        // However many they are, guessing stays slow.
+        let (_, tried) = siege(150);
+        assert!((50..400).contains(&tried), "{tried}");
     }
 }
