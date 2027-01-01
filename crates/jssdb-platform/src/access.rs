@@ -137,13 +137,19 @@ impl<'a> Rights<'a> {
         all.filter(|(limits, m)| !shows(m, limits)).map(|(_, m)| m.clone()).collect()
     }
 
-    /// What they may see of a planning.
+    /// What they may see of a planning. One that is turned off is closed to everybody.
     pub fn planning(&self, p: &Project, name: &str) -> Reach {
+        if p.plannings.get(name).is_some_and(|plan| plan.off) {
+            return Reach::Nothing;
+        }
         self.reach(|r| (r.plannings.has(name) || r.views.has(name)) && !p.hides_plan(r, name))
     }
 
     /// What they may change in a planning. They see at least that.
     pub fn change(&self, p: &Project, name: &str) -> Reach {
+        if p.plannings.get(name).is_some_and(|plan| plan.off) {
+            return Reach::Nothing;
+        }
         self.reach(|r| r.plannings.has(name) && !p.hides_plan(r, name))
     }
 
