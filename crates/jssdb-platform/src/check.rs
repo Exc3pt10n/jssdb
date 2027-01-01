@@ -1223,6 +1223,7 @@ impl Checker<'_> {
             if let Some((s, line)) = &plan.structure {
                 self.plan_structure(&file, plan, s, *line);
             }
+            self.foresight(&file, plan);
             for (t, line, limit) in &plan.filters {
                 if plan.traits.len() > 1 && plan.traits.last().is_some_and(|(last, _)| last == t) {
                     self.problem(&file, *line, format!("'{t}' steht in den Spalten. Die begrenzt 'zeigen', etwa zeigen: {{von: 202601, bis: 202712}}"));
@@ -1276,6 +1277,20 @@ impl Checker<'_> {
 }
 
 impl Checker<'_> {
+    /// Whether `prognose` has a time to look ahead in, and series that are there.
+    fn foresight(&mut self, file: &str, plan: &Planning) {
+        let (Some(f), Some(((time, _), rows))) = (&plan.foresight, plan.traits.split_last()) else { return };
+        if self.p.traits.contains_key(time) && crate::period::Steps::of(self.p, time).is_none() {
+            self.problem(file, f.line, format!("'prognose' braucht Monate oder Quartale als letztes Merkmal. Ist '{time}' ein Monat wie 202701, dann schreib in sein Merkmal: erlaubt: monate"));
+        }
+        for (t, line) in f.per.iter().flatten() {
+            if !rows.iter().any(|(r, _)| r == t) {
+                let hint = hint(t, rows.iter().map(|r| r.0.as_str()));
+                self.problem(file, *line, format!("'{t}' steht nicht in den Zeilen dieser Planung{hint}"));
+            }
+        }
+    }
+
     /// Whether each row of a form belongs to lines of the structure as a whole.
     fn plan_structure(&mut self, file: &str, plan: &Planning, name: &str, line: usize) {
         let p = self.p;

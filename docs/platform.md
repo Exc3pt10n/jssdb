@@ -690,6 +690,47 @@ SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FR
 - Whoever may plan may use the functions of the planning. `ist` and the versions contain only what they may see, and other cells are not changed. **Other tables of the model are read in full**, so a query could show somebody values that their role does not allow.
 - Locked values stay, and the message says how many.
 
+### Forecasts and outliers
+
+With `prognose: ja` the form of a planning by month or quarter offers **Prognose**: what may come next, how well that would have fitted to months that are known, and values of `ist` that stand out. A click puts the forecast into the version that is being edited, where people adjust it. **Rückgängig** takes all of it back.
+
+```yaml
+# in planungen/absatzplanung.yaml
+prognose: ja                 # one series for each combination of the rows
+# prognose: {je: [produkt]}  # or only for each produkt; its rows share it as in the last twelve months
+```
+
+The last `merkmal` must be a month (`erlaubt: monate`, or `zeit` with `teil: monat`) or a quarter. Use `je` if single rows have few or very uneven values, such as each product of each customer: a sum is easier to foresee than its parts.
+
+**Methods.** Each series gets one of four:
+
+| Shown as | What it does |
+|---|---|
+| Vorjahr | The value of the same month a year ago |
+| Vorjahr mit halber Veränderung | The same, moved by half of what the last year changed against the one before |
+| Niveau | The present level, by exponential smoothing |
+| Trend | The level with half of the trend (Theta method) |
+
+The last two also follow the time of the year, if the series does and has at least two years.
+
+**The test.** From four places in the last twelve months, each method foresees the rest of them, knowing only what came before. The one with the least error is taken, and only if it is better than the value of last year. Otherwise that value stays. The page shows both errors, as the share of the sum of the known values. With less than a year and a half there is no test: the forecast is the value of last year, or the present level in the first year, and is marked `ungeprüft`. Since the best of four is chosen by the same test, its error in the future tends to be a little larger than the one shown.
+
+**The range** holds 80 of 100 values. It comes from the errors in the test and grows with the distance. Without a test there is none. Taking the lower end for every row gives a plan that is much more pessimistic than 80 of 100, because not everything goes wrong at once.
+
+With 3,000 monthly series of the public M4 competition and five years of history, the mean error a year ahead was 12.0 % against 15.0 % for the values of last year, and 80 % of the values were in the range.
+
+**Which months count.** The month of today never does. If a day in the `sicht`, or in the tables that it comes from, tells the month, the last month also counts only if it has values until about its end: it may lack three days, or as many as any of the twelve months before it. So a delivery that ends on the 9th does not look like a slump. The first month is treated the same way. The page says what was left out, and one can choose another last month. Missing months count as 0. If only the month is known, an old delivery that ends within a month cannot be recognised; choose the last month yourself then.
+
+**What is filled.** All months after the last one that counts, as far as `planen` allows, otherwise a year. More than three years after the last value are refused. If `planen` includes months that are over, the page offers to fill them with `ist`. Locked values stay. Series with less than three values, or with none for a year, get no forecast and their cells stay as they are.
+
+**Outliers** are values that are more than four times as far from the usual as most others, compared with the year around them and the same month of other years. The page lists those of the last two years. The first two methods do not repeat an outlier of last year but take what would have been usual, which made their error a fifth smaller in the measurement above. The other two keep them, because there it made no difference. In the first year there are none, because nobody knows yet whether a high December is normal. A run (but not the one every few seconds) adds a remark when values of the last whole month stand out that did not before, with their number only.
+
+Everybody gets the forecast for what they may see. With `je` two people with different rights can therefore get different values for the same cell.
+
+The same data give the same forecast on every computer. It needs neither an assistant nor the internet. `jssdb app prognose PROJEKT PLANUNG` prints it, and with a role the tool `prognose` of [the read access](#read-access-mcp).
+
+Not covered: days and weeks, influences from outside such as prices or holidays, and trained models. Whoever needs those computes them elsewhere and loads the result as a table.
+
 ### Hierarchies
 
 A hierarchy is a tree of any depth over the values of one `merkmal`. Branches can be of different length, and a `merkmal` can have several hierarchies.

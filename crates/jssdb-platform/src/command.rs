@@ -8,6 +8,8 @@ use crate::check::{check, hints};
 use crate::model::{hint, Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
+use crate::outlook::{self, Source as Foreseen};
+use crate::planning::actual;
 use crate::report::as_text;
 use jssdb_types::time::parse_date;
 use crate::metrics::Secret;
@@ -83,6 +85,10 @@ jssdb app - Anwendungen aus Textdateien
                                                   es dauerte und wie frisch die Daten sind; mit TABELLE
                                                   nur zu dieser, auch ihre aussortierten Zeilen
   jssdb app bericht    PROJEKT NAME               einen Bericht zeigen, mit --stichtag 2027-01-31 für diesen Tag
+  jssdb app prognose   PROJEKT PLANUNG [--bis 202612]
+                                                  was für eine Planung mit 'prognose' zu erwarten ist, wie gut
+                                                  das an bekannten Monaten gepasst hätte, und auffällige Werte;
+                                                  mit --bis zählen Ist-Werte nur bis zu diesem Monat
   jssdb app starten    PROJEKT [--port N]         Berichte und Planung im Browser, nur auf diesem
                                                   Rechner, bis Strg+C (sonst Port 4080)
            [--adresse IP --zertifikat DATEI --schluessel DATEI]
@@ -205,7 +211,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
 pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
     let (mut sheet, mut source, mut area): (Option<String>, Option<String>, Option<String>) = (None, None, None);
-    let mut port = None;
+    let (mut port, mut until) = (None, None);
     let (mut anew, mut renew, mut delete, mut open_line, mut secret) = (false, false, false, false, false);
     let (mut on_day, mut table): (Option<String>, Option<String>) = (None, None);
     let mut deliveries: Vec<String> = Vec::new();
@@ -233,6 +239,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             "--ca" => &mut authority,
             "--ja" => &mut agreed,
             "--stichtag" => &mut on_day,
+            "--bis" => &mut until,
             "--sicherungen" => &mut into,
             "--zweite-sicherung" => &mut second,
             "--zeitpunkt" => &mut moment,
@@ -324,6 +331,9 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     }
     if (name.is_some() || sheet.is_some() || source.is_some()) && positional.first() != Some(&"vorschlag") {
         return Err("--name, --blatt und --quelle gehören nur zu 'vorschlag'".into());
+    }
+    if until.is_some() && positional.first() != Some(&"prognose") {
+        return Err("--bis gehört nur zu 'prognose'".into());
     }
     let connects = matches!(positional[..], ["quelle", _, _, _] | ["nachricht", _, _, _]);
     if (to.is_some() || from.is_some()) && !matches!(positional[..], ["nachricht", _, _, _]) || trial && !matches!(positional[..], ["nachricht", _, _] | ["protokoll", _]) {
@@ -590,6 +600,13 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             }
             let day = on_day.as_deref().map(|d| parse_date(d).ok_or_else(|| format!("'{d}' ist kein Tag wie 2027-01-31"))).transpose()?;
             say(out, as_text(&p, name, day, &Reach::All, open(&dir)?.database())?.trim_end())
+        }
+        ["prognose", project, name] => {
+            let p = checked(project)?;
+            let store = open(&existing(&database(project))?)?;
+            let actual = actual(&p, name, store.database())?;
+            let of = Foreseen { p: &p, name, actual: &actual, db: store.database() };
+            say(out, outlook::as_text(&of, until.as_deref(), &Reach::All)?.trim_end())
         }
         ["laeufe", project] => show_runs(&checked(project)?, open(&existing(&database(project))?)?.database(), None, out),
         ["laeufe", project, name] => show_runs(&checked(project)?, open(&existing(&database(project))?)?.database(), Some(name), out),

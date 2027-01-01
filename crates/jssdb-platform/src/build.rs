@@ -1393,6 +1393,7 @@ fn is_present(p: &Project, name: &str, t: &Table, db: &Database, bases: &Bases) 
 /// `progress` learns how far it is.
 pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> Result<Vec<Change>, String> {
     load_own(db)?;
+    let before = db;
     let (stored, mut db) = (read_bases(db), db.clone());
     let mut bases = stored.clone();
     let known_errors = read_errors(&db);
@@ -1518,6 +1519,16 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
                 changes.push(Change { table: journal, before: Some(0), after: 0, note: "Spalten geändert".into(), warnings: Vec::new(), work: Work::default(), what });
             }
             Some(_) => {}
+        }
+    }
+    // Whoever asks for new rows every few seconds does not wait for this.
+    for (name, plan) in p.plannings.iter().filter(|(_, plan)| plan.foresight.is_some() && load != Load::Quick) {
+        let v = &p.views[&plan.view.0];
+        let read = |t: &str| v.tables.iter().any(|(o, _)| o == t) || v.query.as_ref().is_some_and(|q| q.sql.1.contains(t));
+        let changed = changes.iter().position(|c| !c.is_nothing() && p.tables.contains_key(&c.table) && read(&c.table));
+        // It is only a remark, so what goes wrong with it is no reason to stop.
+        if let Some(at) = changed && let Ok(Some(m)) = crate::outlook::news(p, name, before, &db) {
+            changes[at].warnings.push(m);
         }
     }
     if moved {

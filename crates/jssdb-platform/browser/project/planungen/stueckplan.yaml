@@ -1,0 +1,9 @@
+planung: stueckplan
+titel: Stückplan
+basis: verlauf_sicht
+merkmale: [region, monat]
+kennzahl: stueck
+versionen: [plan]
+zeigen: {von: 202601, bis: 202712}
+planen: {von: 202701, bis: 202712}
+prognose: ja

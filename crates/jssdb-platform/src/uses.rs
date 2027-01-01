@@ -331,6 +331,7 @@ impl<'a> Uses<'a> {
             // The conditions of the structure are among the filters.
             l.structure.iter().for_each(|s| self.shown(view, s, &by, &file));
             l.filters.iter().for_each(|(t, line, _)| self.shown(view, &(t.clone(), *line), &by, &file));
+            l.foresight.iter().flat_map(|f| f.per.iter().flatten()).for_each(|t| self.shown(view, t, &by, &file));
             l.hierarchy.iter().for_each(|(h, line)| self.add(Part::new(What::Hierarchy, h), &by, &file, *line));
         }
         for (name, f) in &p.functions {

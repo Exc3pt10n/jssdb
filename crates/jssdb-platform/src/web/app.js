@@ -276,7 +276,7 @@ async function openPage() {
     at.part = {
       kind, name, box: $("inhalt"),
       // The page stays, so what the model says about the planning is taken over here.
-      take: (p) => Object.assign(at, { versions: p.versionen, scenarios: p.szenarien, change: p.aendern, copy: p.uebernehmen, functions: p.funktionen }),
+      take: (p) => Object.assign(at, { versions: p.versionen, scenarios: p.szenarien, change: p.aendern, copy: p.uebernehmen, functions: p.funktionen, forecast: p.prognose === true }),
       refresh: () => refreshMask(at, mine),
     };
     at.part.take(entry);
@@ -961,9 +961,10 @@ function showMask(at, m, unasked = false) {
     load.addEventListener("click", () => { pick.value = ""; pick.click(); });
     actions.push(load, pick);
   }
+  if (at.forecast) actions.push(forecastButton(at, writable));
   if (at.change && at.functions.length && !m.gesperrt) actions.push(functionList(at));
   const drafts = m.daten.some(([, cells]) => cells.some((c) => c[2]));
-  const possible = JSON.stringify([m.zeilen, m.spalte, m.vollstaendig, m.rueckgaengig, m.freigabe, m.sperren, m.gesperrt, m.spalten_gesperrt, m.spalten_fest, drafts, empty, at.versions, at.scenarios, at.change, at.copy, at.functions]);
+  const possible = JSON.stringify([m.zeilen, m.spalte, m.vollstaendig, m.rueckgaengig, m.freigabe, m.sperren, m.gesperrt, m.spalten_gesperrt, m.spalten_fest, drafts, empty, at.versions, at.scenarios, at.change, at.copy, at.functions, at.forecast]);
   if (!unasked) $("aktionen").replaceChildren(...actions);
   else if (possible !== at.possible) keepFields($("aktionen"), () => $("aktionen").replaceChildren(...actions));
   at.possible = possible;
