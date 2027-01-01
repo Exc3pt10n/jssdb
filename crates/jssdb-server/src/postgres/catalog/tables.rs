@@ -3,7 +3,8 @@
 
 use super::types::*;
 use super::Context;
-use jssdb_types::{Field, Value};
+use jssdb_jqir::Catalog;
+use jssdb_types::{Field, Value, View};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -129,6 +130,7 @@ pub fn rows(def: &'static Definition, c: &Context) -> Vec<Row> {
     let (user, database) = (text(c.user), text(c.database));
     // Tables of users with their numbers.
     let tables = || c.db.tables().map(|(name, t)| (name, c.tables[name], t));
+    let views = || c.views().iter().map(|(name, fields)| (name.as_str(), c.tables[name.as_str()], fields));
     let pid = || c.constants.iter().find(|(n, _)| *n == "pg_backend_pid").map_or(V::Null, |(_, v)| if let Value::Int64(i) = v { V::Int(*i) } else { V::Null });
     if def.schema == "information_schema" {
         match def.name {
@@ -147,6 +149,7 @@ pub fn rows(def: &'static Definition, c: &Context) -> Vec<Row> {
                     ]);
                 };
                 tables().for_each(|(name, _, _)| add("public", name, "BASE TABLE", c.writable));
+                c.db.views().for_each(|(name, _)| add("public", name, "VIEW", false));
                 DEFINITIONS.iter().for_each(|d| add(d.schema, d.name, if d.kind == "v" { "VIEW" } else { "BASE TABLE" }, false));
             }
             "columns" => {
@@ -187,10 +190,23 @@ pub fn rows(def: &'static Definition, c: &Context) -> Vec<Row> {
                         add("public", table, i + 1, &f.name, type_of(f), f.nullable, c.writable);
                     }
                 }
+                for (view, _, fields) in views() {
+                    fields.iter().enumerate().for_each(|(i, f)| add("public", view, i + 1, &f.name, type_of(f), true, false));
+                }
                 for d in DEFINITIONS.iter() {
                     for (i, (name, ty)) in d.columns.iter().enumerate() {
                         add(d.schema, d.name, i + 1, name, (*ty, -1), !d.not_null[i], false);
                     }
+                }
+            }
+            "views" => {
+                for (name, v) in c.db.views() {
+                    r.add([
+                        ("table_catalog", database.clone()), ("table_schema", text("public")), ("table_name", text(name)),
+                        ("view_definition", text(definition(v))), ("check_option", text("NONE")), ("is_updatable", yes(false)),
+                        ("is_insertable_into", yes(false)), ("is_trigger_updatable", yes(false)), ("is_trigger_deletable", yes(false)),
+                        ("is_trigger_insertable_into", yes(false)),
+                    ]);
                 }
             }
             _ => {}
@@ -213,6 +229,7 @@ pub fn rows(def: &'static Definition, c: &Context) -> Vec<Row> {
                 ]);
             };
             tables().for_each(|(name, oid, t)| add(oid, name, PUBLIC, "r", t.schema().fields.len(), t.rows() as f64));
+            views().for_each(|(name, oid, fields)| add(oid, name, PUBLIC, "v", fields.len(), -1.0));
             for d in DEFINITIONS.iter() {
                 add(d.oid.into(), d.name, schema_number(d.schema), d.kind, d.columns.len(), -1.0);
             }
@@ -229,6 +246,9 @@ pub fn rows(def: &'static Definition, c: &Context) -> Vec<Row> {
             };
             for (_, oid, t) in tables() {
                 t.schema().fields.iter().enumerate().for_each(|(i, f)| add(oid, i + 1, &f.name, type_of(f), !f.nullable));
+            }
+            for (_, oid, fields) in views() {
+                fields.iter().enumerate().for_each(|(i, f)| add(oid, i + 1, &f.name, type_of(f), false));
             }
             for d in DEFINITIONS.iter() {
                 d.columns.iter().enumerate().for_each(|(i, (name, ty))| add(d.oid.into(), i + 1, name, (*ty, -1), d.not_null[i]));
@@ -289,6 +309,9 @@ pub fn rows(def: &'static Definition, c: &Context) -> Vec<Row> {
             DEFINITIONS.iter().filter(|d| d.kind == "r").for_each(|d| add(d.schema, d.name));
         }
         "pg_views" => {
+            for (name, v) in c.db.views() {
+                r.add([("schemaname", text("public")), ("viewname", text(name)), ("viewowner", user.clone()), ("definition", text(definition(v)))]);
+            }
             for d in DEFINITIONS.iter().filter(|d| d.kind == "v") {
                 r.add([("schemaname", text(d.schema)), ("viewname", text(d.name)), ("viewowner", user.clone())]);
             }
@@ -368,5 +391,16 @@ pub fn table_size(oid: i64, c: &Context) -> Option<i64> {
     if schema != "public" {
         return Some(0);
     }
-    c.db.table(name).map(|t| t.columns().iter().map(|c| c.heap_bytes() as i64).sum())
+    c.db.table(name).map_or(Some(0), |t| Some(t.columns().iter().map(|c| c.heap_bytes() as i64).sum()))
+}
+
+/// The query of a view, as clients show it.
+fn definition(v: &View) -> String {
+    format!(" {};", v.sql)
+}
+
+/// That of the view with this number.
+pub fn view_definition(oid: i64, c: &Context) -> Option<String> {
+    let (schema, name) = table_name(oid, c)?;
+    c.db.view(name).filter(|_| schema == "public").map(definition)
 }

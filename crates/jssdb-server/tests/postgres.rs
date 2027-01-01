@@ -703,3 +703,37 @@ fn savepoints() {
     let last = (0..2000).map(|_| c.sql("SAVEPOINT a").remove(0)).find(|l| l != "SAVEPOINT").unwrap();
     assert!(last.starts_with("ERROR 54000"), "{last}");
 }
+
+/// What programs read about a view. The wording and the kinds are those of PostgreSQL 16.
+#[test]
+fn views() {
+    let s = start("views", Options::default());
+    let mut c = Client::new(&s);
+    for (sql, tag) in [
+        ("CREATE VIEW v (a, b) AS SELECT k, p FROM t;", "CREATE VIEW"),
+        ("CREATE OR REPLACE VIEW w AS SELECT a FROM v WHERE a > 1", "CREATE VIEW"),
+        ("DROP VIEW IF EXISTS nope", "DROP VIEW"),
+    ] {
+        assert_eq!(c.sql(sql)[0], tag, "{sql}");
+    }
+    for (sql, want) in [
+        ("SELECT relname, relkind, relnatts, relhasrules FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1", &["t|r|6|f", "v|v|2|t", "w|v|1|t"][..]),
+        ("SELECT viewname, definition FROM pg_views WHERE schemaname = 'public' ORDER BY 1", &["v| SELECT k, p FROM t;", "w| SELECT a FROM v WHERE a > 1;"]),
+        ("SELECT pg_get_viewdef('v'::regclass)", &[" SELECT k, p FROM t;"]),
+        ("SELECT tablename FROM pg_tables WHERE schemaname = 'public'", &["t"]),
+        ("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1", &["t|BASE TABLE", "v|VIEW", "w|VIEW"]),
+        ("SELECT column_name, ordinal_position FROM information_schema.columns WHERE table_name = 'v' ORDER BY 2", &["a|1", "b|2"]),
+        ("SELECT table_name FROM information_schema.views WHERE table_schema = 'public' ORDER BY 1", &["v", "w"]),
+        ("SELECT count(*) FROM w", &["2"]),
+    ] {
+        let r = c.sql(sql);
+        let want: Vec<_> = want.iter().map(|w| format!("row {w}")).collect();
+        assert!(r.len() == want.len() + 3 && r[1..=want.len()] == want, "{sql}\n{r:?}");
+    }
+    for (sql, state) in [("DROP VIEW t", "42809"), ("DROP TABLE t", "2BP01"), ("DROP VIEW nope", "42P01"), ("CREATE VIEW v AS SELECT k FROM t", "42P07")] {
+        let r = c.sql(sql);
+        assert!(r[0].starts_with(&format!("ERROR {state}")), "{sql}\n{r:?}");
+    }
+    assert_eq!(c.sql("DROP TABLE t CASCADE")[0], "DROP TABLE");
+    assert_eq!(c.sql("SELECT count(*) FROM pg_views WHERE schemaname = 'public'")[1], "row 0");
+}

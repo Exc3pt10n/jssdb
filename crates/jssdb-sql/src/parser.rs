@@ -2,7 +2,7 @@ use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
 use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, MAX_DEPTH, MAX_PAD, MAX_REGEXES, TextFn, WindowFunc};
 use crate::types::{Step, Type, Unit};
-use jssdb_types::{DataType, Meaning, Value};
+use jssdb_types::{DataType, Meaning, Value, View};
 use crate::params::{Inferred, Params};
 use crate::Environment;
 use std::rc::Rc;
@@ -42,7 +42,7 @@ pub struct Select {
 
 impl Select {
     /// `SELECT * FROM input`.
-    fn all_of(input: Input, pos: usize) -> Select {
+    pub fn all_of(input: Input, pos: usize) -> Select {
         let from = Source { input, name: None, columns: vec![], pos, on: None, join: Join::Inner };
         let items = vec![Item::Star { table: None, pos }];
         Select { distinct: false, items, from: vec![from], filter: None, group: vec![], having: None, order: vec![], limit: None, offset: 0 }
@@ -271,22 +271,35 @@ pub enum InsertFrom {
     Select(usize, Box<Select>),
 }
 
-/// `CREATE TABLE` or `DROP TABLE`.
+/// `CREATE` or `DROP` of a table or view.
 #[derive(Debug)]
 pub struct Define {
-    pub table: String,
+    pub name: String,
     pub pos: usize,
     pub action: Action,
 }
 
 #[derive(Debug)]
 pub enum Action {
-    /// With `IF EXISTS`?
-    Drop(bool),
+    Drop { kind: Of, if_exists: bool, cascade: bool },
     Create(IfExists, Content),
+    /// The query is the text from the position on.
+    View(IfExists, usize, View),
 }
 
-/// What `CREATE TABLE` does if there is such a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Of {
+    Table,
+    View,
+}
+
+impl Of {
+    pub fn word(self) -> &'static str {
+        if self == Of::Table { "table" } else { "view" }
+    }
+}
+
+/// What `CREATE` does if there is such a table or view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IfExists {
     Fail,
@@ -373,10 +386,25 @@ struct Parser<'a> {
     definitions: Vec<Definition>,
     /// For each definition after WITH RECURSIVE, how often it reads itself.
     recursions: Vec<usize>,
+    /// The number of the first of them.
+    first_recursion: usize,
+}
+
+/// A SELECT that stands alone, such as that of a view, and how deeply it nests. Its recursive definitions get
+/// numbers from `first_recursion` on, so that they are not taken for those of another text.
+pub fn parse_select(sql: &str, tokens: Vec<Token>, first_recursion: usize) -> Res<(Select, usize)> {
+    let env = Environment::default();
+    let mut p = Parser::new(sql, tokens, &env, Params::Known(&[]));
+    p.first_recursion = first_recursion;
+    let s = p.select()?;
+    if *p.tok() != Tok::End {
+        return p.unexpected("end of query");
+    }
+    Ok((s, p.deepest))
 }
 
 pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -> Res<Statement> {
-    let mut p = Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![] };
+    let mut p = Parser::new(sql, tokens, env, params);
     let s = if p.word("DELETE") {
         p.need_word("FROM")?;
         Statement::Edit(p.edit(false)?)
@@ -390,7 +418,7 @@ pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -
     } else if p.word("COPY") {
         Statement::Copy(p.copy()?)
     } else if p.word("DROP") {
-        Statement::Define(p.drop_table()?)
+        Statement::Define(p.drop()?)
     } else if p.word("BEGIN") {
         let _ = p.word("TRANSACTION") || p.word("WORK");
         Statement::Begin { read_only: p.modes()? }
@@ -416,6 +444,12 @@ pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -
         return p.unexpected("end of query");
     }
     Ok(s)
+}
+
+impl<'a> Parser<'a> {
+    fn new(sql: &'a str, tokens: Vec<Token>, env: &'a Environment<'a>, params: Params<'a>) -> Parser<'a> {
+        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0 }
+    }
 }
 
 impl Parser<'_> {
@@ -635,10 +669,10 @@ impl Parser<'_> {
         Ok(Insert { table, pos, columns, from })
     }
 
-    /// The name of a table to create or drop.
-    fn defined_name(&mut self) -> Res<(usize, String)> {
+    /// The name of a table or view to create or drop.
+    fn defined_name(&mut self, kind: Of) -> Res<(usize, String)> {
         let pos = self.pos();
-        let table = self.ident("a table name")?;
+        let table = self.ident(if kind == Of::Table { "a table name" } else { "a name for the view" })?;
         if self.is_sym(".") {
             return unsupported(pos, "schema-qualified table names");
         }
@@ -653,7 +687,7 @@ impl Parser<'_> {
             self.need_word("REPLACE")?;
             exists = IfExists::Replace;
         }
-        self.need_table("CREATE")?;
+        let kind = self.kind("CREATE")?;
         if self.word("IF") {
             self.need_word("NOT")?;
             self.need_word("EXISTS")?;
@@ -662,11 +696,14 @@ impl Parser<'_> {
             }
             exists = IfExists::Keep;
         }
-        let (pos, table) = self.defined_name()?;
+        let (pos, name) = self.defined_name(kind)?;
+        if kind == Of::View {
+            return self.view(pos, name, exists);
+        }
         let content = if self.word("AS") {
             if self.word("FROM") {
                 let file = self.file()?;
-                return Ok(Define { table, pos, action: Action::Create(exists, Content::File(file)) });
+                return Ok(Define { name, pos, action: Action::Create(exists, Content::File(file)) });
             }
             if !self.at_select() && !self.is_sym("(") {
                 return self.unexpected("SELECT");
@@ -684,7 +721,23 @@ impl Parser<'_> {
             }
             Content::Columns(columns)
         };
-        Ok(Define { table, pos, action: Action::Create(exists, content) })
+        Ok(Define { name, pos, action: Action::Create(exists, content) })
+    }
+
+    /// What follows `CREATE VIEW name`.
+    fn view(&mut self, pos: usize, name: String, exists: IfExists) -> Res<Define> {
+        let columns = self.column_names()?;
+        self.need_word("AS")?;
+        if !self.at_select() && !self.is_sym("(") {
+            return self.unexpected("SELECT");
+        }
+        let at = self.pos();
+        self.select()?;
+        if self.is_word("WITH") {
+            return unsupported(self.pos(), "WITH CHECK OPTION or WITH NO DATA in CREATE VIEW");
+        }
+        let sql = self.sql[at..self.tokens[self.at - 1].end].into();
+        Ok(Define { name, pos, action: Action::View(exists, at, View { sql, columns }) })
     }
 
     /// What follows `COPY`.
@@ -692,7 +745,7 @@ impl Parser<'_> {
         if self.is_sym("(") {
             return unsupported(self.pos(), "COPY of a query");
         }
-        let (pos, table) = self.defined_name()?;
+        let (pos, table) = self.defined_name(Of::Table)?;
         if self.is_sym("(") {
             return unsupported(self.pos(), "a list of columns in COPY; the file names them");
         }
@@ -800,30 +853,35 @@ impl Parser<'_> {
         Ok((pos, name, ty, nullable.unwrap_or(true)))
     }
 
-    fn need_table(&mut self, statement: &str) -> Res<()> {
-        let known = ["TEMP", "TEMPORARY", "VIEW", "INDEX", "UNIQUE", "SCHEMA", "DATABASE", "SEQUENCE", "TYPE", "MATERIALIZED"];
+    fn kind(&mut self, statement: &str) -> Res<Of> {
+        let known = ["TEMP", "TEMPORARY", "INDEX", "UNIQUE", "SCHEMA", "DATABASE", "SEQUENCE", "TYPE", "MATERIALIZED"];
         if let Some(w) = known.into_iter().find(|w| self.is_word(w)) {
             return unsupported(self.pos(), format!("{statement} {w}"));
         }
-        self.need_word("TABLE")
+        if self.word("VIEW") {
+            return Ok(Of::View);
+        }
+        self.need_word("TABLE")?;
+        Ok(Of::Table)
     }
 
     /// What follows `DROP`.
-    fn drop_table(&mut self) -> Res<Define> {
-        self.need_table("DROP")?;
+    fn drop(&mut self) -> Res<Define> {
+        let kind = self.kind("DROP")?;
         let mut if_exists = false;
         if self.word("IF") {
             self.need_word("EXISTS")?;
             if_exists = true;
         }
-        let (pos, table) = self.defined_name()?;
+        let (pos, name) = self.defined_name(kind)?;
         if self.is_sym(",") {
-            return unsupported(self.pos(), "several tables in one DROP");
+            return unsupported(self.pos(), "several names in one DROP");
         }
-        if let Some(w) = ["CASCADE", "RESTRICT"].into_iter().find(|w| self.is_word(w)) {
-            return unsupported(self.pos(), format!("{w} in DROP TABLE"));
+        let cascade = self.word("CASCADE");
+        if !cascade {
+            self.word("RESTRICT");
         }
-        Ok(Define { table, pos, action: Action::Drop(if_exists) })
+        Ok(Define { name, pos, action: Action::Drop { kind, if_exists, cascade } })
     }
 
     /// `(value, ...)`.
@@ -877,7 +935,7 @@ impl Parser<'_> {
         self.need_sym("(")?;
         // Its depth counts where it is used.
         let before = std::mem::replace(&mut self.deepest, self.depth);
-        let number = self.recursions.len();
+        let number = self.first_recursion + self.recursions.len();
         if recursive {
             self.recursions.push(0);
             self.definitions.push(Definition { name: name.clone(), columns: columns.clone(), select: Err(number), height: 0 });
@@ -887,7 +945,7 @@ impl Parser<'_> {
         self.need_sym(")")?;
         if recursive {
             self.definitions.pop();
-            if self.recursions[number] > 0 {
+            if self.recursions[number - self.first_recursion] > 0 {
                 select = self.recursive(pos, number, &columns, select)?;
             }
         }
@@ -903,7 +961,7 @@ impl Parser<'_> {
             return unsupported(pos, "a recursive definition that is not SELECT ... UNION [ALL] SELECT ... without ORDER BY and LIMIT");
         };
         let step = parts.pop().expect("two or more parts");
-        if self.recursions[number] != 1 || reads(&step) != 1 {
+        if self.recursions[number - self.first_recursion] != 1 || reads(&step) != 1 {
             return unsupported(pos, "a recursive definition that reads itself anywhere but once in FROM of its last part");
         }
         if step.from.iter().any(|f| f.join != Join::Inner) {
@@ -1123,7 +1181,7 @@ impl Parser<'_> {
                     let input = match &d.select {
                         Ok(s) => Input::Subquery(s.clone()),
                         Err(number) => {
-                            self.recursions[*number] += 1;
+                            self.recursions[*number - self.first_recursion] += 1;
                             Input::Working(*number)
                         }
                     };

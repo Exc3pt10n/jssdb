@@ -362,6 +362,15 @@ impl Schema {
     }
 }
 
+/// A query with a name, which can be read like a table. It is stored as text and compiled anew wherever it is used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct View {
+    /// One `SELECT`.
+    pub sql: String,
+    /// New names for its first columns.
+    pub columns: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// Malformed serialized input.
@@ -375,6 +384,8 @@ pub enum Error {
     DivisionByZero,
     /// A text that is not the number or date it was to be read as.
     Unreadable(String),
+    /// The statement is fine, but what the database holds does not allow it.
+    Refused(String),
     /// A configured resource limit was hit.
     ResourceLimit(String),
     /// The caller stopped the query.
@@ -391,7 +402,7 @@ impl fmt::Display for Error {
             Error::Storage(m) => write!(f, "storage error: {m}"),
             Error::Overflow => f.write_str("integer overflow"),
             Error::DivisionByZero => f.write_str("integer division by zero"),
-            Error::Unreadable(m) => f.write_str(m),
+            Error::Unreadable(m) | Error::Refused(m) => f.write_str(m),
             Error::ResourceLimit(m) => write!(f, "resource limit exceeded: {m}"),
             Error::Cancelled => f.write_str("the query was cancelled"),
             Error::DeadlineExceeded => f.write_str("the query exceeded its time limit"),

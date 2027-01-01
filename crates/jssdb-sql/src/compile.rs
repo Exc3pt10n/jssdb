@@ -1,10 +1,12 @@
-use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column};
+use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, JoinKind, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, JoinKind, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
+use crate::lexer::lex;
 use crate::params::Inferred;
 use crate::types::{Step, Type, Unit};
-use jssdb_types::{Reading, Rounding, Value, decimal, time};
+use jssdb_types::{Reading, Rounding, Value, View, decimal, time};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 /// Bounds total work, including re-binding and the copies BETWEEN and IN make,
 /// so that a short query cannot expand exponentially.
@@ -15,8 +17,13 @@ const LATE: usize = 1 << 32;
 /// From here on, columns stand for the results of window functions.
 const WINDOW: usize = 1 << 33;
 
+/// `SELECT *` from a table or view.
+pub fn compile_all(name: &str, catalog: &dyn Catalog) -> Res<Query> {
+    compile(&Select::all_of(Input::Table(name.into()), 0), catalog)
+}
+
 pub fn compile(select: &Select, catalog: &dyn Catalog) -> Res<Query> {
-    let mut c = Compiler { catalog, work: 0, values: HashMap::new(), recursions: vec![], computed: HashMap::new() };
+    let mut c = Compiler::new(catalog);
     let r = c.select(select, None)?;
     let meanings = r.columns.iter().map(|(_, t)| t.meaning()).collect();
     Ok(Query { plan: c.plan(r.node), hidden: r.hidden, meanings })
@@ -24,7 +31,7 @@ pub fn compile(select: &Select, catalog: &dyn Catalog) -> Res<Query> {
 
 /// A query whose first columns have the given types, for a table that gets its rows. Its order stays.
 pub fn compile_rows(at: usize, select: &Select, types: &[Type], catalog: &dyn Catalog) -> Res<Plan> {
-    let mut c = Compiler { catalog, work: 0, values: HashMap::new(), recursions: vec![], computed: HashMap::new() };
+    let mut c = Compiler::new(catalog);
     let r = c.part(select, None, true)?;
     let n = r.columns.len();
     if n != types.len() {
@@ -61,7 +68,7 @@ pub fn compile_rows(at: usize, select: &Select, types: &[Type], catalog: &dyn Ca
 
 /// Constant expressions of the given types, each with its size.
 pub fn compile_values(rows: &[(usize, Vec<Ast>)], types: &[Type], catalog: &dyn Catalog) -> Res<Vec<Vec<(Expr, usize)>>> {
-    let mut c = Compiler { catalog, work: 0, values: HashMap::new(), recursions: vec![], computed: HashMap::new() };
+    let mut c = Compiler::new(catalog);
     let scope = Scope { tables: vec![], columns: vec![], parent: None };
     let mut out = Vec::new();
     for (at, row) in rows {
@@ -103,6 +110,19 @@ struct Scope<'p> {
     columns: Vec<Column>,
     /// Of the query around a subquery, whose rows the subquery's WHERE may refer to.
     parent: Option<&'p Scope<'p>>,
+}
+
+/// Give the first columns new names.
+fn rename(pos: usize, rel: &mut Relation, names: &[String]) -> Res<()> {
+    if names.len() > rel.columns.len() {
+        return semantic(pos, format!("more column names than the {} columns", rel.columns.len()));
+    }
+    rel.columns.iter_mut().zip(names).for_each(|((n, _), new)| n.clone_from(new));
+    let mut seen = HashSet::new();
+    if let Some((n, _)) = rel.columns.iter().find(|(n, _)| !names.is_empty() && !seen.insert(n)) {
+        return semantic(pos, format!("column name '{}' is used twice", clip(n)));
+    }
+    Ok(())
 }
 
 /// A plan under construction, with its column names.
@@ -184,6 +204,10 @@ struct Compiler<'a> {
     recursions: Vec<Recursion>,
     /// Table and columns of recursive definitions, by number.
     computed: HashMap<usize, (String, Vec<(String, Type)>)>,
+    /// The queries of the views read so far, and how deeply they nest.
+    views: HashMap<String, Rc<(Select, usize)>>,
+    /// The views being compiled, each read by the one before it.
+    open_views: Vec<String>,
 }
 
 /// The cost of copying a plan.
@@ -509,6 +533,15 @@ impl Scope<'_> {
                 }
                 semantic(at, format!("unknown column {}", show(table, name)))
             }
+        }
+    }
+}
+
+impl<'a> Compiler<'a> {
+    fn new(catalog: &'a dyn Catalog) -> Compiler<'a> {
+        Compiler {
+            catalog, work: 0, values: HashMap::new(), recursions: vec![], computed: HashMap::new(),
+            views: HashMap::new(), open_views: vec![],
         }
     }
 }
@@ -895,6 +928,34 @@ impl Compiler<'_> {
         Ok(Node::Project { exprs: names.zip(from).collect(), input: joined.expect("two or more parts").into() })
     }
 
+    /// The rows of a view. What is wrong with it is reported where it is used.
+    fn view(&mut self, pos: usize, name: &str, view: &View) -> Res<Relation> {
+        if self.open_views.iter().any(|v| v == name) {
+            return semantic(pos, format!("the view '{}' reads itself", clip(name)));
+        }
+        let within = |(_, kind, m): crate::Failure| (pos, kind, format!("view '{}': {m}", clip(name)));
+        let parsed = match self.views.get(name) {
+            Some(p) => p.clone(),
+            None => {
+                self.spend(pos, view.sql.len() / 16)?;
+                // No text has so many definitions.
+                let first = (self.views.len() + 1) << 32;
+                let parsed = Rc::new(lex(&view.sql).and_then(|t| parse_select(&view.sql, t, first)).map_err(within)?);
+                self.views.insert(name.into(), parsed.clone());
+                parsed
+            }
+        };
+        self.open_views.push(name.into());
+        // Counted as if all were one text.
+        if self.open_views.iter().map(|v| 1 + self.views[v].1).sum::<usize>() > MAX_DEPTH {
+            return too_large(pos, format!("views that nest deeper than {MAX_DEPTH} levels"));
+        }
+        let mut rel = self.select(&parsed.0, None).map_err(within)?;
+        self.open_views.pop();
+        rename(pos, &mut rel, &view.columns).map_err(within)?;
+        Ok(rel)
+    }
+
     /// Compile a source and add its columns to the scope.
     fn open(&mut self, src: &Source, scope: &mut Scope) -> Res<Relation> {
         let source = scope.tables.len();
@@ -910,24 +971,20 @@ impl Compiler<'_> {
             Input::Recursive(r) => self.recursion(src.pos, r)?,
             Input::Working(number) => self.computed(*number),
             Input::Table(t) => {
-                let Some(schema) = self.catalog.table_schema(t) else {
+                if let Some(schema) = self.catalog.table_schema(t) {
+                    let columns = schema.fields.iter().map(|f| (f.name.clone(), Type::of(f.ty, f.meaning))).collect();
+                    nullable = schema.fields.iter().map(|f| f.nullable).collect();
+                    // The columns are filled in by `place`.
+                    Relation { node: build::scan(t, &[]), columns, hidden: 0, untyped: vec![] }
+                } else if let Some(v) = self.catalog.view(t) {
+                    self.view(src.pos, t, v)?
+                } else {
                     return semantic(src.pos, format!("unknown table '{}'", clip(t)));
-                };
-                let columns = schema.fields.iter().map(|f| (f.name.clone(), Type::of(f.ty, f.meaning))).collect();
-                nullable = schema.fields.iter().map(|f| f.nullable).collect();
-                // The columns are filled in by `place`.
-                Relation { node: build::scan(t, &[]), columns, hidden: 0, untyped: vec![] }
+                }
             }
         };
         self.spend(src.pos, rel.columns.len())?;
-        if src.columns.len() > rel.columns.len() {
-            return semantic(src.pos, format!("more column names than the {} columns", rel.columns.len()));
-        }
-        rel.columns.iter_mut().zip(&src.columns).for_each(|((n, _), new)| n.clone_from(new));
-        let mut seen = HashSet::new();
-        if let Some((n, _)) = rel.columns.iter().find(|(n, _)| !src.columns.is_empty() && !seen.insert(n)) {
-            return semantic(src.pos, format!("column name '{}' is used twice", clip(n)));
-        }
+        rename(src.pos, &mut rel, &src.columns)?;
         scope.tables.push(src.name.clone());
         scope.columns.extend(rel.columns.iter().enumerate().map(|(i, (name, ty))| Column {
             source,

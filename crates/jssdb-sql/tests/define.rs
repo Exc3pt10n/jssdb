@@ -4,12 +4,12 @@ mod common;
 use common::{db, defined, table_rows};
 use jssdb_execution::{Backend, Limits, VectorOptions, execute};
 use jssdb_sql::{Defined, ErrorKind, Statement, compile, compile_statement};
-use jssdb_storage::{ColumnData, Database, Table, load_csv};
+use jssdb_storage::{ColumnData, Database, Object, Table, load_csv};
 use jssdb_types::Value;
 
 fn table(sql: &str) -> Table {
     match defined(&db(), sql).unwrap_or_else(|e| panic!("{sql}\n{e}")).1 {
-        Defined::Created(t) | Defined::Replaced(t) => t,
+        Defined::Created(Object::Table(t)) | Defined::Replaced(Object::Table(t)) => t,
         d => panic!("{sql}\n{d:?}"),
     }
 }
@@ -55,7 +55,7 @@ fn repeated_text_is_encoded_as_when_a_file_is_imported() {
     let mut d = Database::default();
     let lines: String = (0..500).map(|i| format!("{i},{},text number {i}\n", ["north", "south"][i % 2])).collect();
     d.insert("s", load_csv(&format!("i:i64,g:utf8,t:utf8\n{lines}")).unwrap());
-    let Defined::Created(t) = defined(&d, "CREATE TABLE new AS SELECT g, t FROM s").unwrap().1 else { panic!() };
+    let Defined::Created(Object::Table(t)) = defined(&d, "CREATE TABLE new AS SELECT g, t FROM s").unwrap().1 else { panic!() };
     let encoded: Vec<_> = t.columns().iter().map(|c| matches!(c.data(), ColumnData::Dictionary { .. })).collect();
     assert_eq!(encoded, [true, false]);
 }
@@ -66,7 +66,7 @@ fn tables_that_exist_and_that_do_not() {
         let (name, d) = defined(&db(), sql).unwrap();
         let d = match d {
             Defined::Unchanged => "unchanged".to_string(),
-            Defined::Dropped => "dropped".into(),
+            Defined::Dropped(_) => "dropped".into(),
             Defined::Created(t) => format!("created with {}", t.rows()),
             Defined::Replaced(t) => format!("replaced with {}", t.rows()),
         };
@@ -119,13 +119,12 @@ fn what_is_refused() {
         ("CREATE TABLE new (a BIGINT) AS SELECT id FROM t", Unsupported, "both columns and AS"),
         ("CREATE TABLE a.new (a BIGINT)", Unsupported, "schema-qualified"),
         ("CREATE TEMP TABLE new (a BIGINT)", Unsupported, "CREATE TEMP"),
-        ("CREATE VIEW new AS SELECT id FROM t", Unsupported, "CREATE VIEW"),
+        ("CREATE INDEX new ON t (id)", Unsupported, "CREATE INDEX"),
         ("DROP t", Syntax, "expected TABLE"),
         ("DROP TABLE", Syntax, "a table name"),
         ("DROP TABLE IF NOT EXISTS t", Syntax, "expected EXISTS"),
         ("DROP TABLE new", Semantic, "unknown table 'new'"),
-        ("DROP TABLE t, u", Unsupported, "several tables"),
-        ("DROP TABLE t CASCADE", Unsupported, "CASCADE"),
+        ("DROP TABLE t, u", Unsupported, "several names"),
         ("DROP INDEX i", Unsupported, "DROP INDEX"),
     ] {
         let e = compile_statement(sql, &db()).expect_err(sql);

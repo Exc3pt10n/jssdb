@@ -12,7 +12,7 @@ pub use text::{parse, print};
 pub use textfn::{Like, MAX_PAD, MAX_REGEXES, Replace, Slots, TextFn, lower, pad, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
-use jssdb_types::{DataType, Meaning, Reading, Rounding, Schema, Value};
+use jssdb_types::{DataType, Meaning, Reading, Rounding, Schema, Value, View};
 
 pub const JQIR_VERSION: u32 = 1;
 /// Hard limits applied to untrusted input before anything is executed.
@@ -23,6 +23,10 @@ pub const MAX_NODES: usize = 10_000;
 /// Resolves table names to logical schemas.
 pub trait Catalog {
     fn table_schema(&self, name: &str) -> Option<&Schema>;
+    /// The view of this name. Only what makes plans needs to know: a plan reads the tables behind it. No table has the same name.
+    fn view(&self, _name: &str) -> Option<&View> {
+        None
+    }
     /// No sum over some of the rows of an i64 column is larger, whatever its sign. `None` if
     /// unknown. It must hold for the very table that the plan runs on.
     fn largest_sum(&self, _table: &str, _column: usize) -> Option<u128> {

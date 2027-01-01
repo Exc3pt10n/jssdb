@@ -1047,7 +1047,7 @@ fn clean(p: &Project, dir: &Path, g: &Gone, user: &str) -> Result<(), String> {
         }
         Ok(())
     })?;
-    for old in [dir.join(jssdb_persist::KEPT_VERSION_1), p.root.join(crate::upload::FOLDER)] {
+    for old in jssdb_persist::KEPT_VERSIONS.map(|v| dir.join(v)).into_iter().chain([p.root.join(crate::upload::FOLDER)]) {
         match std::fs::remove_dir_all(&old) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {}", old.display(), e.reason())),
             _ => {}

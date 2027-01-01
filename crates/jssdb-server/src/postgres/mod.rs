@@ -13,7 +13,7 @@ use command::{Command, classify, split};
 use jssdb_execution::{Backend, QueryResult, VectorOptions};
 use jssdb_jqir::{Catalog, validate};
 use jssdb_sql::{Environment, ONE_ROW, ParamType, Query, Statement};
-use jssdb_types::{Cancel, DataType, Field, Schema, Value};
+use jssdb_types::{Cancel, DataType, Field, Schema, Value, View};
 use settings::Settings;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -403,6 +403,9 @@ impl Catalog for Tables<'_> {
         }
         self.db.table_schema(name)
     }
+    fn view(&self, name: &str) -> Option<&View> {
+        self.db.view(name)
+    }
     fn largest_sum(&self, table: &str, column: usize) -> Option<u128> {
         self.db.largest_sum(table, column)
     }
@@ -791,8 +794,8 @@ impl Connection<'_> {
                 Answer::Changed { rows, done: "updated" } => Ok(Outcome::Tag(format!("UPDATE {rows}"))),
                 Answer::Changed { rows, done: "loaded" } => Ok(Outcome::Tag(format!("COPY {rows}"))),
                 Answer::Changed { .. } => {
-                    let drops = matches!(&statement, Statement::Define(d) if d.drops());
-                    Ok(Outcome::Tag(if drops { "DROP TABLE" } else { "CREATE TABLE" }.into()))
+                    let tag = if let Statement::Define(d) = &statement { d.tag() } else { "CREATE TABLE" };
+                    Ok(Outcome::Tag(tag.into()))
                 }
                 Answer::Rows(_) => fail("XX000", "a change returned rows"),
             };

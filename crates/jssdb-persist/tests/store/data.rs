@@ -1,8 +1,9 @@
 //! Random tables and histories, and an exact textual form of a database.
 
 use jssdb_persist::{Change, Checkpoint, Result, Store};
-use jssdb_storage::{Column, ColumnData, Database, Table};
-use jssdb_types::{DataType, Field, Meaning, Value};
+use jssdb_jqir::Catalog;
+use jssdb_storage::{Column, ColumnData, Database, Object, Table};
+use jssdb_types::{DataType, Field, Meaning, Value, View};
 use std::fmt::Write;
 use std::ops::Range;
 
@@ -102,6 +103,7 @@ pub fn content(db: &Database) -> String {
 
 fn write_down(db: &Database, representation: bool) -> String {
     let mut s = String::new();
+    db.views().for_each(|(name, v)| writeln!(s, "{name:?} {v:?}").unwrap());
     for (name, t) in db.tables() {
         writeln!(s, "{name:?} {:?} {}", t.schema(), t.rows()).unwrap();
         for c in t.columns() {
@@ -135,11 +137,11 @@ pub enum Op {
     Append(&'static str, Table),
     ReplaceRows(&'static str, Vec<Range<usize>>, Table),
     /// Several tables at once.
-    Switch(Vec<(&'static str, Option<Table>)>),
+    Switch(Vec<(&'static str, Option<Object>)>),
     /// Changes of several tables at once.
     Commit(Vec<(&'static str, Vec<Range<usize>>, Table)>),
     /// Changes of some tables together with switching others.
-    Both(Vec<(&'static str, Vec<Range<usize>>, Table)>, Vec<(&'static str, Option<Table>)>),
+    Both(Vec<(&'static str, Vec<Range<usize>>, Table)>, Vec<(&'static str, Option<Object>)>),
     Checkpoint,
     /// The steps of a checkpoint, with other operations in between.
     Begin,
@@ -189,6 +191,12 @@ fn change(r: &mut Rng, name: &'static str, t: &Table, max_rows: usize) -> (&'sta
     (name, gone, Table::from_rows(fields.clone(), &rows(r, &fields, new)).unwrap())
 }
 
+/// The store does not look at the text.
+fn view(r: &mut Rng) -> Object {
+    let columns = (0..r.below(3)).map(|i| format!("column {i}")).collect();
+    Object::View(View { sql: format!("SELECT {} FROM ä", r.below(1000)), columns })
+}
+
 /// A valid next operation for a database in state `db`.
 pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
     let name = r.pick(&["a", "b", "c"]);
@@ -196,12 +204,14 @@ pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
         (_, 0) => Op::Checkpoint,
         (_, 5) => {
             let (mut changes, mut switches) = (Vec::new(), Vec::new());
-            for name in ["a", "b", "c"] {
+            for name in ["a", "b", "c", "v"] {
                 match (db.table(name), r.below(6)) {
+                    (_, 4) => switches.push((name, Some(view(r)))),
                     (_, 0) => {}
                     (Some(t), 1 | 2) => changes.push(change(r, name, t, max_rows)),
+                    (None, 3) if db.view(name).is_some() => switches.push((name, None)),
                     (Some(_), 3) => switches.push((name, None)),
-                    _ => switches.push((name, Some(table(r, max_rows)))),
+                    _ => switches.push((name, Some(table(r, max_rows).into()))),
                 }
             }
             if changes.is_empty() { Op::Switch(switches) } else { Op::Both(changes, switches) }
@@ -210,6 +220,7 @@ pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
             let tables = ["c", "a", "b"].into_iter().filter_map(|n| Some((n, db.table(n)?)));
             Op::Commit(tables.map(|(n, t)| change(r, n, t, max_rows)).collect())
         }
+        (None, _) if db.view(name).is_some() => Op::Replace(name, table(r, max_rows)),
         (None, _) => Op::Create(name, table(r, max_rows)),
         (Some(_), 1) => Op::Drop(name),
         (Some(_), 2) => Op::Replace(name, table(r, max_rows)),
@@ -241,7 +252,7 @@ impl Op {
             Op::Drop(n) => s.drop_table(n),
             Op::Append(n, t) => s.append(n, &t),
             Op::ReplaceRows(n, gone, t) => s.replace_rows(n, &gone, &t),
-            Op::Switch(c) => s.switch_tables(c.into_iter().map(switch).collect()),
+            Op::Switch(c) => s.commit_with(&[], c.into_iter().map(switch).collect()),
             Op::Commit(changes) => s.commit(&changes.into_iter().map(change).collect::<Vec<_>>()),
             Op::Both(changes, switches) => {
                 let changes: Vec<_> = changes.into_iter().map(change).collect();
@@ -283,10 +294,7 @@ impl Op {
                 table.remove(&gone).unwrap();
                 table.append(&t).unwrap();
             }
-            Op::Switch(changes) => changes.into_iter().for_each(|(n, t)| match t {
-                Some(t) => db.insert(n, t),
-                None => drop(db.remove(n)),
-            }),
+            Op::Switch(changes) => changes.into_iter().for_each(|(n, o)| db.put(n, o)),
             Op::Checkpoint | Op::Begin | Op::Write | Op::Finish => {}
         }
     }

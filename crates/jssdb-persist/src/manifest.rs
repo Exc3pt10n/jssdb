@@ -9,13 +9,18 @@ use crate::piece::write_packed;
 use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log};
 use jssdb_storage::Table;
-use jssdb_types::{DataType, Field, Meaning, Schema, decimal};
+use jssdb_types::{DataType, Field, Meaning, Schema, View, decimal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 
 /// Of a manifest that describes compressed columns.
 const VERSION_PACKED: u32 = 2;
+/// Of a manifest with sections behind the tables. It is only used if there is something to say in them, so that other
+/// databases can still be read by the builds that do not know it.
+const VERSION_SECTIONS: u32 = 3;
+/// A section with the views: their number, and for each its name, its text and the names of its columns.
+const VIEWS: u8 = 1;
 const MAGIC: &[u8; 8] = b"JSSDBMAN";
 /// Marks the table id of a log entry that removes rows. Builds from before there were such
 /// entries take it for an unknown table and refuse the log.
@@ -70,6 +75,8 @@ pub(crate) struct Manifest {
     pub next_id: u64,
     pub log: u64,
     pub tables: BTreeMap<String, Entry>,
+    /// None has the name of a table.
+    pub views: BTreeMap<String, View>,
 }
 
 pub(crate) fn table_file(id: u64) -> String {
@@ -180,9 +187,18 @@ impl Manifest {
         self.tables.values().flat_map(|t| &t.layouts).any(|l| l.packed.is_some())
     }
 
+    /// The lowest format version that can hold this.
+    pub fn version(&self) -> u32 {
+        match self.is_packed() {
+            _ if !self.views.is_empty() => VERSION_SECTIONS,
+            true => VERSION_PACKED,
+            false => VERSION,
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut b = MAGIC.to_vec();
-        b.extend((if self.is_packed() { VERSION_PACKED } else { VERSION }).to_le_bytes());
+        b.extend(self.version().to_le_bytes());
         for n in [self.next_id, self.log, self.tables.len() as u64] {
             b.extend(n.to_le_bytes());
         }
@@ -199,8 +215,40 @@ impl Manifest {
                 l.put(&mut b);
             }
         }
+        if self.version() >= VERSION_SECTIONS {
+            let sections = [(VIEWS, self.views_section())];
+            b.extend((sections.len() as u64).to_le_bytes());
+            for (kind, content) in sections {
+                b.push(kind);
+                b.extend((content.len() as u64).to_le_bytes());
+                b.extend(content);
+            }
+        }
         b.extend(crc32c(&b).to_le_bytes());
         b
+    }
+
+    fn views_section(&self) -> Vec<u8> {
+        let mut b = (self.views.len() as u64).to_le_bytes().to_vec();
+        for (name, v) in &self.views {
+            put_string(&mut b, name);
+            put_string(&mut b, &v.sql);
+            b.extend((v.columns.len() as u64).to_le_bytes());
+            v.columns.iter().for_each(|c| put_string(&mut b, c));
+        }
+        b
+    }
+
+    fn read_views(b: &mut Bytes, tables: &BTreeMap<String, Entry>) -> Result<BTreeMap<String, View>> {
+        let mut views = BTreeMap::new();
+        for _ in 0..b.u64()? {
+            let (name, sql, n) = (b.string()?, b.string()?, b.u64()?);
+            let columns = (0..n).map(|_| b.string()).collect::<Result<_>>()?;
+            if tables.contains_key(&name) || views.insert(name, View { sql, columns }).is_some() {
+                return corrupt("duplicate view");
+            }
+        }
+        Ok(views)
     }
 
     fn decode(bytes: &[u8]) -> Result<Manifest> {
@@ -209,7 +257,7 @@ impl Manifest {
             return corrupt("not a manifest");
         }
         let version = b.u32()?;
-        if version != VERSION && version != VERSION_PACKED {
+        if !(VERSION..=VERSION_SECTIONS).contains(&version) {
             return Err(Error::Version(version));
         }
         let Some((body, crc)) = b.0.split_last_chunk() else { return corrupt("too short") };
@@ -233,17 +281,31 @@ impl Manifest {
                     return corrupt("invalid nullable flag");
                 }
                 fields.push(Field::new(name, ty, nullable == 1).meaning(meaning));
-                layouts.push(Layout::get(&mut b, ty, version == VERSION_PACKED)?);
+                layouts.push(Layout::get(&mut b, ty, version >= VERSION_PACKED)?);
             }
             let entry = Entry { id, schema: Schema::new(fields), rows, layouts, blocks };
             if !ids.insert(id) || tables.insert(name, entry).is_some() {
                 return corrupt("duplicate table");
             }
         }
+        let mut views = BTreeMap::new();
+        if version >= VERSION_SECTIONS {
+            for _ in 0..b.u64()? {
+                let (kind, len) = (b.u8()?, b.u64()?);
+                let mut section = Bytes(b.take(len)?);
+                match kind {
+                    VIEWS => views = Manifest::read_views(&mut section, &tables)?,
+                    _ => return corrupt("unknown section"),
+                }
+                if !section.0.is_empty() {
+                    return corrupt("a section has a wrong size");
+                }
+            }
+        }
         if !b.0.is_empty() || ids.last().is_some_and(|id| *id >= next_id) {
             return corrupt("inconsistent");
         }
-        Ok(Manifest { next_id, log, tables })
+        Ok(Manifest { next_id, log, tables, views })
     }
 
     pub fn read(dir: &dyn Dir) -> Result<Manifest> {

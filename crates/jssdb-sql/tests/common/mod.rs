@@ -3,7 +3,7 @@
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::{ValidatedPlan, validate};
 use jssdb_sql::{Content, Defined, Replacement, SqlError, Statement, compile, compile_statement};
-use jssdb_storage::{Database, Room, Table, load_csv};
+use jssdb_storage::{Database, Object, Room, Table, load_csv};
 use jssdb_types::{Cancel, DataType::*, Field, Result, Value};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -101,7 +101,7 @@ pub fn defined(d: &Database, sql: &str) -> Result<(String, Defined)> {
     let on = |b| c.prepare(d, |p, d| execute(p, d, b, Limits::default()).map(|r| r.rows));
     // Without an order the rows may come in any.
     let show = |r: &Result<Defined>| match r {
-        Ok(Defined::Created(t) | Defined::Replaced(t)) => {
+        Ok(Defined::Created(Object::Table(t)) | Defined::Replaced(Object::Table(t))) => {
             let mut rows = table_rows(t);
             rows.sort_by(|a, b| jssdb_execution::row_cmp(a, b));
             format!("{:?} {rows:?}", t.schema())
@@ -114,7 +114,7 @@ pub fn defined(d: &Database, sql: &str) -> Result<(String, Defined)> {
         let got = c.prepare(d, |p, d| columns(p, d, VectorOptions::default(), bytes));
         assert_eq!(show(&first), show(&got), "{sql}, as columns");
     }
-    first.map(|r| (c.table.clone(), r))
+    first.map(|r| (c.name.clone(), r))
 }
 
 pub fn table_rows(t: &Table) -> Vec<Vec<Value>> {
