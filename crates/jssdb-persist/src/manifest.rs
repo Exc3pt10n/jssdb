@@ -180,7 +180,7 @@ impl Manifest {
         self.tables.values().flat_map(|t| &t.layouts).any(|l| l.packed.is_some())
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut b = MAGIC.to_vec();
         b.extend((if self.is_packed() { VERSION_PACKED } else { VERSION }).to_le_bytes());
         for n in [self.next_id, self.log, self.tables.len() as u64] {

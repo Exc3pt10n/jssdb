@@ -9,7 +9,8 @@ use crate::model::{Chart, Input, Journal, Limit, Overview, Project, Report, Show
 use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread_by, take_back, trait_value as typed};
 use crate::spread::Basis;
 use crate::access::{EVERYTHING, Reach, Rights};
-use crate::backup::{back_up, backups, forget_old, made};
+use crate::backup::{back_up, backups, failed_store, forget_old, made};
+use crate::points::Target;
 use crate::build::{Change, Load, MAX_LOG, checksum, compute, is_log_long, load_own};
 use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_of, last_quick, last_whole, next_due, now, past, reason, show_time, user, whole};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
@@ -38,10 +39,10 @@ use jssdb_storage::Database;
 use jssdb_types::{DataType, Field, Meaning, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// Each open page asks every few seconds, and an overview for all its tiles at once. Most systems let
@@ -74,14 +75,21 @@ const LOOK_AT_LOG: Duration = Duration::from_millis(500);
 pub struct Options {
     /// Encrypt connections.
     pub tls: Option<Tls>,
-    /// Make a backup every day in this folder.
+    /// Make a backup every day in this folder, and save there every few minutes what has changed.
     pub backups: Option<PathBuf>,
+    /// The latter also in this folder of another computer.
+    pub second_backup: Option<PathBuf>,
 }
 
 /// From one backup to the next, in microseconds.
 const BACKUP_EVERY: i64 = 24 * 60 * 60 * 1_000_000;
 /// After a failed backup, until the next try.
 const BACKUP_AGAIN: i64 = 60 * 60 * 1_000_000;
+/// From the beginning of one point to that of the next. If everything is lost, the last complete one is so old, plus the time
+/// that the next one took. So at most 15 minutes are missing as long as a point is written within 5.
+const POINT_EVERY: Duration = Duration::from_micros(crate::points::ROUND as u64);
+/// After a failed one. The network may be back soon.
+const POINT_AGAIN: Duration = Duration::from_secs(60);
 
 struct App {
     project: Project,
@@ -170,6 +178,8 @@ struct Web {
     backups: Option<PathBuf>,
     /// When the last backup was tried, and what went wrong.
     backup: Mutex<Option<(i64, Result<(), String>)>>,
+    /// The same for what is saved every few minutes: here, and on the other computer. The time is that of the last good one.
+    points: Mutex<[Option<(i64, Result<(), String>)>; 2]>,
     connections: AtomicUsize,
     /// Reports as they were sent, for everybody else who asks for the same.
     answers: Answers,
@@ -203,7 +213,7 @@ pub const FOR_OTHERS: &str = "für andere Rechner braucht es ein Zertifikat (--z
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
     jssdb_hardware::return_large_memory();
     let addr = listener.local_addr()?;
-    let Options { tls, backups } = options;
+    let Options { tls, backups, second_backup } = options;
     let start = now();
     let mut store = store;
     store.verify_in_background(|e| eprintln!("Die Datenbank ist beschädigt: {e}. Siehe 'jssdb check'"));
@@ -221,7 +231,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let sessions = Sessions::new().map_err(invalid)?;
     let gate = Gate::new(std::thread::available_parallelism().map_or(2, usize::from));
     let uploads = Uploads::of(&root);
-    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), points: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -235,6 +245,12 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     std::thread::Builder::new().spawn(move || folder.keep_folding())?;
     let keeper = web.clone();
     std::thread::Builder::new().spawn(move || keeper.keep_backups())?;
+    // Each on a thread of its own: a network drive that hangs must not keep the other from being written.
+    for (into, is_far) in [(web.backups.clone(), false), (second_backup, true)] {
+        let Some(into) = into else { continue };
+        let keeper = web.clone();
+        std::thread::Builder::new().spawn(move || keeper.keep_points(&into, is_far))?;
+    }
     // By itself Rust lets 128 wait. With more at once, Linux 6.18 lost the first bytes of some requests.
     let _ = socket2::SockRef::from(listener).listen(WAITING);
     for stream in listener.incoming() {
@@ -513,16 +529,57 @@ impl Web {
         }
     }
 
+    /// Save every few minutes what has changed.
+    fn keep_points(&self, into: &Path, is_far: bool) {
+        let root = self.app().project.root.clone();
+        let mut target = Target::new(&root, into, is_far);
+        loop {
+            let (begin, at) = (Instant::now(), now());
+            let done = catch_unwind(AssertUnwindSafe(|| {
+                // Also during a run: that may take long, and people go on planning.
+                target.save(&mut |has| self.app().store.snapshot(has).map_err(failed_store))
+            }));
+            let done = done.unwrap_or_else(|_| {
+                target = Target::new(&root, into, is_far);
+                Err("Absturz".into())
+            });
+            let (is_saved, problem) = match done {
+                Ok(s) => (true, s.problem),
+                Err(e) => (false, Some(e)),
+            };
+            if let Some(e) = &problem {
+                eprintln!("{} fehlgeschlagen: {e}", if is_far { "Zweite Sicherung" } else { "Laufende Sicherung" });
+            }
+            let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
+            let last = points[usize::from(is_far)].as_ref().map_or(0, |p| p.0);
+            points[usize::from(is_far)] = Some((if is_saved { at } else { last }, problem.map_or(Ok(()), Err)));
+            drop(points);
+            let wait = if is_saved { POINT_EVERY } else { POINT_AGAIN };
+            std::thread::sleep(wait.saturating_sub(begin.elapsed()).max(Duration::from_secs(1)));
+        }
+    }
+
     fn backup(&self) -> MutexGuard<'_, Option<(i64, Result<(), String>)>> {
         self.backup.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// For the page: when the last backup was made, or what went wrong. Only for those who may load.
+    /// For the page: until when everything is saved, or what went wrong. Only for those who may load.
     fn backup_json(&self) -> String {
-        match &*self.backup() {
-            None => "null".into(),
-            Some((at, done)) => list([text(&show_time(*at)), text(done.as_ref().err().map_or("", String::as_str))]),
+        let daily = self.backup().clone();
+        let [near, far] = self.points.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let latest = [&daily, &near].into_iter().flatten().filter(|(_, done)| done.is_ok()).map(|(at, _)| *at).max();
+        let all = [("", daily), ("", near), ("zweites Ziel: ", far.clone())];
+        let wrong: Vec<String> = all.into_iter().filter_map(|(what, b)| Some(format!("{what}{}", b?.1.err()?))).collect();
+        // What only one of two computers has is not as safe as somebody thinks who set up two.
+        let at = match far {
+            Some((at, _)) if latest.is_some() => latest.min(Some(at)),
+            Some((at, _)) => Some(at),
+            None => latest,
+        };
+        if at.is_none() && wrong.is_empty() {
+            return "null".into();
         }
+        list([text(&show_time(at.unwrap_or(0))), text(&wrong.join(" · "))])
     }
 
     /// Tell people when data do not come as planned.

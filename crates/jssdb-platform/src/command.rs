@@ -1,6 +1,8 @@
 //! `jssdb app`: what a person or an assistant does with a project.
 
-use crate::backup::{DATABASE, back_up, copy};
+use crate::backup::back_up;
+use crate::points;
+use crate::restoring::{no_backup, rehearse, restore};
 use crate::build::{Change, Load, compute, is_log_long};
 use crate::check::{check, hints};
 use crate::model::{hint, Kind, Project, is_name};
@@ -9,7 +11,7 @@ use crate::assistant::Assistant;
 use crate::report::as_text;
 use jssdb_types::time::parse_date;
 use crate::tls::Tls;
-use crate::users::{User, Users, guarded, hash, new_password, refuse_foreign, user_name};
+use crate::users::{User, Users, hash, new_password, refuse_foreign, user_name};
 use crate::runs::{Run, now, past, reason, show_time, user};
 use crate::notify::{self, Ways};
 use crate::post::{self, Mail, check_webhook};
@@ -81,7 +83,10 @@ jssdb app - Anwendungen aus Textdateien
            [--adresse IP --zertifikat DATEI --schluessel DATEI]
                                                   verschlüsselt und auch für andere Rechner; dafür
                                                   muss es Nutzer geben. 0.0.0.0 steht für alle Adressen
-           [--sicherungen ORDNER]                 jeden Tag dort sichern, die letzten 14 bleiben
+           [--sicherungen ORDNER]                 jeden Tag dort ganz sichern, die letzten 14 bleiben, und
+                                                  alle 10 Minuten, was sich geändert hat
+           [--zweite-sicherung ORDNER]            dasselbe alle 10 Minuten auch dort, in einem eingehängten
+                                                  Ordner eines anderen Rechners
   jssdb app hochladen  https://SERVER:PORT TABELLE DATEI --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   eine neue Datei mit Daten an einen Server schicken, erst
                                                   nur zeigen, was sie ändern würde
@@ -93,7 +98,14 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app testdaten  PROJEKT [--loeschen]       zeigen, welche Tabellen Testdaten sind; mit --loeschen
                                                   laden sie wieder aus ihren eigenen Quellen
   jssdb app sichern    PROJEKT ORDNER             jetzt eine Sicherung in diesem Ordner anlegen
-  jssdb app wiederherstellen SICHERUNG PROJEKT    aus einer Sicherung ein neues Projekt machen
+  jssdb app staende    SICHERUNG                  zeigen, welche Zeitpunkte sich aus einer laufenden
+                                                  Sicherung (ORDNER/PROJEKT-laufend) zurückholen lassen
+  jssdb app wiederherstellen SICHERUNG PROJEKT [--zeitpunkt \"2027-01-31 10:15\"]
+                                                  aus einer Sicherung ein neues Projekt machen, aus einer
+                                                  laufenden mit dem letzten Stand oder dem vom Zeitpunkt
+  jssdb app probe      SICHERUNG ORDNER [--zeitpunkt ...]
+                                                  dasselbe nur zur Probe: in ORDNER zurückholen, prüfen, alle
+                                                  Berichte rechnen und wieder löschen
   jssdb app einrichten PROJEKT                    zeigen, was auf diesem Rechner noch fehlt, etwa nach dem
                                                   Wiederherstellen: Quellen, Nachrichten, Geheimnisse
   jssdb app nutzer     PROJEKT                    zeigen, wer sich anmelden darf
@@ -159,6 +171,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let mut deliveries: Vec<String> = Vec::new();
     let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
+    let (mut second, mut moment): (Option<String>, Option<String>) = (None, None);
     let (mut to, mut from, mut trial, mut guided) = (None, None, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -176,6 +189,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             "--ja" => &mut agreed,
             "--stichtag" => &mut on_day,
             "--sicherungen" => &mut into,
+            "--zweite-sicherung" => &mut second,
+            "--zeitpunkt" => &mut moment,
             "--adresse" => &mut address,
             "--zertifikat" => &mut certificate,
             "--schluessel" => &mut key,
@@ -249,8 +264,11 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if load != Load::All && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
         return Err("--neu und --tabelle gehören nur zu 'vorschau' und 'ausfuehren'".into());
     }
-    if [&port, &address, &certificate, &key, &into].iter().any(|o| o.is_some()) && positional.first() != Some(&"starten") {
-        return Err("--port, --adresse, --zertifikat, --schluessel und --sicherungen gehören nur zu 'starten'".into());
+    if moment.is_some() && !matches!(positional.first(), Some(&"wiederherstellen" | &"probe")) {
+        return Err("--zeitpunkt gehört nur zu 'wiederherstellen' und 'probe'".into());
+    }
+    if [&port, &address, &certificate, &key, &into, &second].iter().any(|o| o.is_some()) && positional.first() != Some(&"starten") {
+        return Err("--port, --adresse, --zertifikat, --schluessel, --sicherungen und --zweite-sicherung gehören nur zu 'starten'".into());
     }
     if roles.is_some() && !matches!(positional[..], ["nutzer", _, _] | ["mcp", _]) {
         return Err("--rollen gehört nur zu 'nutzer PROJEKT NAME' und 'mcp PROJEKT'".into());
@@ -280,7 +298,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     // The others only read files that are no secrets.
     let folders = match positional[..] {
         [] | ["pruefen" | "ausliefern" | "hochladen", ..] => &[][..],
-        ["sichern" | "wiederherstellen", ..] => &positional[1..],
+        ["sichern" | "wiederherstellen" | "probe", ..] => &positional[1..],
         _ => &positional[1..positional.len().min(2)],
     };
     folders.iter().map(Path::new).chain(data.as_deref().map(Path::new)).try_for_each(refuse_foreign)?;
@@ -533,12 +551,21 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             let made = back_up(Path::new(project), open(&dir)?.database(), Path::new(into))?;
             say(out, &format!("Gesichert und geprüft: {}", made.display()))
         }
+        ["staende", from] => {
+            let from = Path::new(from);
+            if !points::is_series(from) {
+                return Err(if from.join("datenbank").is_dir() { format!("{} ist die Sicherung eines einzigen Zeitpunkts", from.display()) } else { no_backup(from) });
+            }
+            let all = points::list(from)?;
+            for (time, size) in &all {
+                say(out, &format!("{}  {}", show_time(*time), size.map_or("beschädigt".into(), crate::upload::show_size)))?;
+            }
+            say(out, &format!("{} Stände. Jeder gilt, bis der nächste kommt. Hat sich nichts geändert, entsteht kein neuer", all.len()))
+        }
+        ["probe", from, room] => rehearse(Path::new(from), moment.as_deref(), Path::new(room), out),
         ["wiederherstellen", from, to] => {
-            let dir = existing(&Path::new(from).join(DATABASE))?;
-            copy(Path::new(from), open(&dir)?.database(), None, Path::new(to))?;
-            let access = Path::new(to).join("zugang");
-            guarded(&access, || protocol::note(&access, &user(), "daten", &format!("Wiederhergestellt aus der Sicherung {from}")))?;
-            say(out, &format!("Wiederhergestellt und geprüft: {to}"))?;
+            let state = restore(Path::new(from), moment.as_deref(), Path::new(to), &user())?;
+            say(out, &format!("Wiederhergestellt und geprüft: {to}, {state}"))?;
             // A model with mistakes is restored too, and then only they matter.
             match read(Path::new(to)).and_then(|p| setup::missing(&p)) {
                 Ok(all) if all.is_empty() => {}
@@ -579,7 +606,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 say(out, "Hier ist noch kein Modell. Es kommt mit: jssdb app ausliefern")?;
             }
             out.flush().map_err(|e| e.to_string())?;
-            serve(&listener, p, s, Options { tls, backups: into.map(PathBuf::from) }).map_err(|e| e.to_string())
+            serve(&listener, p, s, Options { tls, backups: into.map(PathBuf::from), second_backup: second.map(PathBuf::from) }).map_err(|e| e.to_string())
         }
         _ => Err(format!("so geht der Befehl nicht\n\n{USAGE}")),
     }
@@ -594,7 +621,7 @@ fn existing(dir: &Path) -> Result<PathBuf, String> {
     if dir.is_dir() { Ok(dir.into()) } else { Err(format!("{} gibt es nicht", dir.display())) }
 }
 
-fn open(dir: &Path) -> Result<Store, String> {
+pub fn open(dir: &Path) -> Result<Store, String> {
     let store = Store::open(dir).map_err(|e| format!("Datenbank {}: {e}", dir.display()))?;
     // Tools that go back to an earlier state of a project, such as the undo of AICA, leave out what
     // Git ignores. Otherwise they would take entries out of the database, or damage it.
