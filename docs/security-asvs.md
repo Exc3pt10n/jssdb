@@ -6,8 +6,8 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 |---|---|---|---|---|---|
 | Level 1 | 57 | 5 | 0 | 1 | 7 |
 | Level 2 | 100 | 17 | 10 | 2 | 54 |
-| Level 3 | 39 | 11 | 14 | 2 | 26 |
-| **All 345** | 196 | 33 | 24 | 5 | 87 |
+| Level 3 | 39 | 12 | 13 | 2 | 26 |
+| **All 345** | 196 | 34 | 23 | 5 | 87 |
 
 - **yes**: done. *Tested* means that [attack.py](../crates/jssdb-platform/security/attack.py) tries it, in every pull request that changes the platform. All else comes from reading the code.
 - **partly**, **no**: the text says what is missing. What matters most is in [Known gaps](security.md#known-gaps).
@@ -171,7 +171,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 6.3.8 | 3 | yes | Same text and status, and about the same time. *Tested.* After many wrong tries a name has to wait whether it exists or not. |
 | 6.4.1 | 1 | partly | 100 random bits, shown once. It does not have to be changed and does not expire. An administrator who should not know it asks the person to change it. |
 | 6.4.2 | 1 | yes | There are none. |
-| 6.4.3 | 2 | yes | Only an administrator of the server can, with `--neues-passwort`. |
+| 6.4.3 | 2 | yes | An administrator can, in the browser or with `--neues-passwort`. The new one is random, and nobody is asked questions. |
 | 6.4.4 | 2 | n/a | No second factor. |
 | 6.4.5 | 3 | n/a | Nothing expires. |
 | 6.4.6 | 3 | partly | The new one is random, but the administrator sees it. See 6.4.1. |
@@ -214,7 +214,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 7.4.5 | 2 | partly | `--neues-passwort` or `--loeschen` for one, a restart for all. There is no list of sessions. |
 | 7.5.1 | 2 | yes | *Tested.* |
 | 7.5.2 | 2 | no | Gap. People can end their other sessions only with a new password. |
-| 7.5.3 | 3 | no | Shipping asks for the password, since it has no session. Approving and loading do not. |
+| 7.5.3 | 3 | partly | Changing users asks for the password every time, and so does shipping, which has no session. Approving and loading do not. *Tested.* |
 | 7.6.1 | 2 | yes | The provider is asked every `pruefung_minuten`. |
 | 7.6.2 | 2 | yes | Only after a click. |
 
@@ -234,7 +234,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 8.3.2 | 3 | partly | Local users at once *Tested.*, those of a company after `pruefung_minuten`. A changed file of a role counts from the next run on. |
 | 8.3.3 | 3 | yes | Rows and figures are limited by the rights of the person who asks. Sources are read with their own account, by runs and not for a person. |
 | 8.4.1 | 2 | n/a | One project, one company. |
-| 8.4.2 | 3 | operator | Administration is on the command line of the server. Protect its SSH. |
+| 8.4.2 | 3 | operator | In the browser an administrator can change users, with the password again each time. Everything else is on the command line of the server. Protect its SSH, and let only your network reach the page. |
 
 ## 9 Self-contained Tokens
 

@@ -1,5 +1,7 @@
 //! Reports and planning forms in a browser.
 
+mod admin;
+
 use crate::answers::Answers;
 use crate::functions;
 use crate::http::{self, Hurried, attachment, Request, Response, list, text};
@@ -205,6 +207,7 @@ struct Web {
     closed: AtomicBool,
     tls: Option<Tls>,
     backups: Option<PathBuf>,
+    second_backup: Option<PathBuf>,
     /// When the last backup was tried, and what went wrong.
     backup: Mutex<Tried>,
     /// The same for what is saved every few minutes: here, and on the other computer. The time is that of the last good one.
@@ -283,7 +286,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
         [CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW].iter().for_each(|c| watch.expect(*c, ANY_TIME));
     }
     watch::expect_rooms(&watch, &folders);
-    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -1337,6 +1340,7 @@ impl Web {
             // Without these nobody could sign in. They say nothing about the project.
             ("GET", "/") => ("text/html", include_str!("web/index.html").into()),
             ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
+            ("GET", "/admin.js") => ("text/javascript", include_str!("web/admin.js").into()),
             ("GET", "/chart.js") => ("text/javascript", include_str!("web/chart.js").into()),
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
             ("POST", "/api/anmelden") => {
@@ -1394,6 +1398,8 @@ impl Web {
                 let headers = attachment(&format!("{}.xlsx", value("name")?));
                 return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers });
             }
+            // Before the tables are asked for, because it also shows what is wrong with them.
+            (_, path) if path.starts_with(admin::PATH) => ("application/json", self.administration(r)?),
             _ => {
                 let person = self.person(r)?;
                 load_own(self.app().store.database()).map_err(|e| ("500 Internal Server Error", e))?;
@@ -1601,6 +1607,7 @@ impl Web {
                         "planung" => planning_reach(&app.project, v, person, app.store.database()).ok().map(|_| planning_state(&app, v, person)),
                         "laeufe" => Rights::of(&app.project, &person.roles, &person.name, app.store.database()).load().then(|| self.runs_state(&app, person)),
                         "hochladen" => Some(uploads_state(&app, person)),
+                        "verwaltung" => person.roles.iter().any(|r| r == EVERYTHING).then(|| self.administration_state()),
                         _ => return None,
                     };
                     Some(state.map_or("null".into(), |s| text(&s)))

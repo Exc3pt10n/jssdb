@@ -212,3 +212,32 @@ dialog .liste { max-height: 40vh; overflow: auto; }
 dialog h3 { margin: 16px 0 0; font-size: 15px; }
 dialog .fehler { color: var(--fehler); }
 dialog .knoepfe { display: flex; gap: 8px; margin-top: 16px; }
+.reiter { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--linie); width: 100%; margin-bottom: 8px; }
+#aktionen .reiter a { padding: 6px 12px; border-radius: 6px 6px 0 0; color: inherit; text-decoration: none; }
+#aktionen .reiter a:hover { background: var(--flaeche); }
+#aktionen .reiter a[aria-current] { box-shadow: inset 0 -2px var(--akzent); font-weight: 600; }
+.verwaltung p { max-width: 50em; }
+.verwaltung pre { overflow-x: auto; padding: 10px 14px; border: 1px solid var(--linie); border-radius: 8px; background: var(--flaeche); font-size: 13px; }
+.verwaltung .lage.ok { border-color: var(--linie); }
+.verwaltung .lage.fehler { border-color: var(--fehler); color: inherit; }
+.verwaltung .fakten { margin: 0 0 16px; }
+.verwaltung .fakten dd { font-size: 16px; }
+.verwaltung .rahmen { margin-bottom: 12px; }
+.verwaltung .text { white-space: pre-line; }
+.stand.offen::before { content: "○"; color: var(--leise); }
+.knopfreihe { display: flex; gap: 6px; }
+@media (max-width: 700px) {
+  .knopfreihe { flex-direction: column; }
+  .laeufe.verwaltung .text { min-width: 7em; }
+  .verwaltung th, .verwaltung td { padding: 6px 8px; }
+}
+meter { width: 130px; }
+form.verwalten { display: grid; gap: 10px; }
+form.verwalten p { margin: 0; }
+form.verwalten .knoepfe { margin-top: 4px; }
+dialog form.verwalten label.feldname { display: grid; gap: 4px; }
+form.verwalten input:not([type=checkbox]) { font: inherit; padding: 7px 10px; border: 1px solid var(--linie); border-radius: 6px; background: var(--flaeche); color: inherit; }
+form.verwalten fieldset { border: 1px solid var(--linie); border-radius: 6px; max-height: 40vh; overflow: auto; margin: 0; }
+form.verwalten fieldset label { align-items: baseline; }
+form.verwalten fieldset label .leise { display: block; font-size: 13px; }
+.neues_passwort { display: block; padding: 12px; border: 1px solid var(--linie); border-radius: 6px; background: var(--boden); font: 18px ui-monospace, Consolas, monospace; text-align: center; user-select: all; }

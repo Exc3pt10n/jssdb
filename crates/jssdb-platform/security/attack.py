@@ -157,9 +157,9 @@ def sign_in(p):
 
 
 READ = ["/api/app", "/api/zustand?bericht=regionen", "/api/bericht?name=regionen", "/api/gesamt?name=regionen", "/api/werte?name=regionen&merkmal=region", "/api/export?name=regionen&format=csv",
-        "/api/planung?name=umsatzplan&version=plan", "/api/vorlage?name=umsatzplan&version=plan", "/api/protokoll", "/api/laeufe", "/api/aussortiert.xlsx?tabelle=umsatz_roh", "/api/lieferungen", "/metrics", "/api/gibtesnicht"]
+        "/api/planung?name=umsatzplan&version=plan", "/api/vorlage?name=umsatzplan&version=plan", "/api/protokoll", "/api/laeufe", "/api/aussortiert.xlsx?tabelle=umsatz_roh", "/api/lieferungen", "/api/verwaltung/zustand", "/api/verwaltung/nutzer", "/api/verwaltung/sicherungen", "/api/verwaltung/staende", "/metrics", "/api/gibtesnicht"]
 CHANGE = ["/api/planung", "/api/rueckgaengig", "/api/sperren", "/api/kommentar", "/api/freigabe", "/api/uebernehmen", "/api/funktion", "/api/einlesen", "/api/veroeffentlichen", "/api/verwerfen",
-          "/api/ausfuehren", "/api/ausliefern", "/api/stand", "/api/hochladen", "/api/lieferung", "/api/testdaten", "/api/passwort"]
+          "/api/ausfuehren", "/api/ausliefern", "/api/stand", "/api/hochladen", "/api/lieferung", "/api/testdaten", "/api/passwort", "/api/verwaltung/nutzer"]
 
 
 def rights(p, s):
@@ -171,12 +171,21 @@ def rights(p, s):
         ("nora", "change a planning that she may only see", "POST", "/api/planung", full), ("lea", "change what she approves", "POST", "/api/planung", full),
         ("bo", "see a planning", "GET", "/api/planung?name=umsatzplan&version=plan", ""), ("bo", "see a report", "GET", "/api/bericht?name=regionen", ""),
         ("bo", "save a report", "GET", "/api/export?name=regionen&format=csv", ""), ("anna", "see the log", "GET", "/api/protokoll", ""), ("anna", "see the numbers of the platform", "GET", "/metrics", ""), ("nora", "see them", "GET", "/metrics", ""), ("anna", "see load runs", "GET", "/api/laeufe", ""),
-        ("anna", "see rows that were set aside", "GET", "/api/aussortiert.xlsx?tabelle=umsatz_roh", ""), ("anna", "load", "POST", "/api/ausfuehren", ""), ("anna", "ship a model", "POST", "/api/ausliefern", ""), ("anna", "see what can be released", "POST", "/api/stand", ""),
+        ("anna", "see rows that were set aside", "GET", "/api/aussortiert.xlsx?tabelle=umsatz_roh", ""), ("lea", "see the administration", "GET", "/api/verwaltung/nutzer", ""), ("anna", "see the state of the server", "GET", "/api/verwaltung/zustand", ""),
+        ("anna", "make herself an administrator", "POST", "/api/verwaltung/nutzer", {"aktion": "rollen", "name": "anna", "rolle": "alles", "vorher": "planer", "passwort": p.passwords["anna"]}), ("anna", "load", "POST", "/api/ausfuehren", ""), ("anna", "ship a model", "POST", "/api/ausliefern", ""), ("anna", "see what can be released", "POST", "/api/stand", ""),
         ("anna", "fetch test data", "POST", "/api/testdaten", ""), ("anna", "approve", "POST", "/api/freigabe", {**cell, "schritt": "freigegeben", "bemerkung": ""}), ("anna", "lock", "POST", "/api/sperren", {**cell, "sperren": "ja"}),
         ("bo", "send a file for another table", "POST", "/api/hochladen?tabelle=produkte_roh&name=produkte.csv&groesse=5", ""), ("bo", "send a file to any place", "POST", "/api/hochladen?ziel=rollen/x.yaml&groesse=5", ""),
     ]:
         status, _, answer = p.ask(method, path, s[name], body)
         check("8.2.1 8.2.2", f"{name} cannot {what}", status in (400, 403) and b"zustand" not in answer, (status, answer))
+
+    new = {"aktion": "anlegen", "name": "mallory", "rolle": "alles"}
+    for what, more in [("without a password", {}), ("with a wrong one", {"passwort": "nicht geraten"}), ("with that of somebody else", {"passwort": p.passwords["anna"]})]:
+        status, _, answer = p.ask("POST", "/api/verwaltung/nutzer", s["adam"], {**new, **more})
+        check("7.5.3", f"a session of an administrator alone makes no user, {what}", status == 400, (status, answer))
+    status, _, answer = p.ask("POST", "/api/verwaltung/nutzer", s["adam"], {**new, "passwort": p.passwords["adam"]}, X_JSSDB=None)
+    check("3.5.1", "nor does another page, even with the password", status == 403, (status, answer))
+    check("7.5.3", "and there is none", b"mallory" not in p.ask("GET", "/api/verwaltung/nutzer", s["adam"])[2])
 
     everything = "".join(p.ask("GET", x, s["nora"])[2].decode("utf-8", "replace") for x in [
         "/api/bericht?name=produkte_bericht", "/api/bericht?name=regionen", "/api/werte?name=regionen&merkmal=region", "/api/export?name=regionen&format=csv", "/api/planung?name=umsatzplan&version=plan",

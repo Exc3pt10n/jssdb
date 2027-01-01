@@ -82,6 +82,17 @@ struct Past {
     lines: Vec<Value>,
 }
 
+/// A model that was shipped here or released here.
+pub struct Event {
+    pub time: i64,
+    pub user: String,
+    pub version: String,
+    /// Only this one.
+    pub area: Option<String>,
+    /// When a shipped one was released on the server before.
+    pub released: Option<i64>,
+}
+
 /// Why a model may be shipped to this server.
 pub struct Admitted {
     /// For the preview and the protocol.
@@ -242,6 +253,20 @@ impl Transport {
 
     pub fn may_release(&self, user: &str) -> bool {
         self.settings().is_ok_and(|s| s.releasers.iter().any(|r| *r == user.to_lowercase()))
+    }
+
+    /// Who may release what runs here, and whether also what they have shipped themselves.
+    pub fn releasers(&self) -> Result<(Vec<String>, bool), String> {
+        self.settings().map(|s| (s.releasers, s.own))
+    }
+
+    /// What was shipped here since there are settings, and what was released here, each the latest first.
+    pub fn history(&self) -> Result<(Vec<Event>, Vec<Event>), String> {
+        let past = self.past()?;
+        let of = |kind: &str| past.lines.iter().rev().filter(|l| text(l, "art") == kind).map(|l| Event {
+            time: time(l, "zeit"), user: text(l, "nutzer").into(), version: text(l, "stand").into(), area: area(l).map(String::from), released: l["freigegeben"].as_i64(),
+        }).collect();
+        Ok((of("lieferung"), of("freigabe")))
     }
 
     /// Whether there are releases without the key for them, as after a backup was restored.

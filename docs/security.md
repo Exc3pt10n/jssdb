@@ -57,6 +57,8 @@ After 15 minutes without a wrong one all is forgotten. A browser knows who has s
 - **No end after idle time,** because open pages ask for news all the time. Let computers lock their screens.
 - Everybody can have any number of sessions. There is no list of them. `jssdb app nutzer PROJECT NAME --neues-passwort` ends all of a person.
 
+**Managing users in the browser** needs the password again for each change, so a session alone is not enough. [The rules](platform.md#the-administration-in-the-browser) keep one administrator, and keep one person from becoming two where models are released. Secrets, certificates, releasers and restoring stay on the command line.
+
 ## Browsers
 
 Needed are TLS 1.2, cookies with `SameSite` and `__Host-`, and Content Security Policy, as all current browsers have. Without TLS 1.2 or `__Host-` cookies nobody can sign in. A browser that does not know the policy shows the page all the same; then only the page itself protects against scripts in data, by never treating data as HTML.
