@@ -221,6 +221,8 @@ fn typed(text: &str, ty: Type) -> Option<Value> {
             Value::Int64(t) => Some(Value::Int64(t.div_euclid(86_400_000_000))),
             _ => None,
         },
+        // No model has them.
+        Meaning::Long(_) => None,
         // JSON knows numbers like 1e3 and 5.0.
         Meaning::Plain | Meaning::Decimal(_) => {
             let n: f64 = text.trim().parse().ok().filter(|n: &f64| n.is_finite() && text.contains(['e', 'E', '.']))?;

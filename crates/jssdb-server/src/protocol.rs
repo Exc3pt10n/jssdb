@@ -3,7 +3,7 @@
 //! escaped, so data never contains a raw tab or line break.
 
 use jssdb_execution::QueryResult;
-use jssdb_types::Value;
+use jssdb_types::{Meaning, Value};
 use std::io::{self, ErrorKind, Read, Write};
 
 pub enum Language {
@@ -123,7 +123,8 @@ pub fn write_result(out: &mut impl Write, r: &QueryResult) -> io::Result<()> {
             match v {
                 // Distinct from the text `\N`, which is written `\\N`.
                 Value::Null => out.write_all(b"\\N")?,
-                Value::Utf8(s) => write_escaped(out, s)?,
+                // A long decimal is stored as a text, too.
+                Value::Utf8(s) if f.meaning == Meaning::Plain => write_escaped(out, s)?,
                 v => out.write_all(f.show(v).as_bytes())?,
             }
         }

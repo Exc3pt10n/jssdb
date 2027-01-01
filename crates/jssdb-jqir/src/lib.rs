@@ -3,12 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod binary;
+mod longfn;
 mod text;
 mod textfn;
 mod validate;
 
 pub use binary::{decode, encode};
 pub use text::{parse, print};
+pub use longfn::LongFn;
 pub use textfn::{Like, MAX_PAD, MAX_REGEXES, Replace, Slots, TextFn, lower, pad, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
@@ -202,6 +204,8 @@ pub enum Expr {
     DatePart(DatePart, Box<Expr>),
     /// Between timestamps in UTC and what clocks in a place show then. Cannot fail.
     Zone(ZoneFn, Box<Expr>),
+    /// With decimals of more than 18 digits.
+    Long(LongFn, Vec<Expr>),
     /// One text after the other, NULL if one of them is. Cannot fail, except for want of memory.
     Concat(Box<Expr>, Box<Expr>),
     /// As `jssdb_types::to_text`. Only an i64 has another meaning than `Plain`. Cannot fail.
@@ -229,13 +233,14 @@ impl PartialEq for Expr {
             (Text(f, a), Text(g, b)) => f == g && a == b,
             (DatePart(p, a), DatePart(q, b)) => p == q && a == b,
             (Zone(z, a), Zone(y, b)) => z == y && a == b,
+            (Long(f, a), Long(g, b)) => f == g && a == b,
             (ToText(m, a), ToText(n, b)) => m == n && a == b,
             (FromText(r, a), FromText(q, b)) => r == q && a == b,
             (Round(m, a), Round(n, b)) => m == n && a == b,
             // Every kind is above, so these are different ones.
             (
                 Column(_) | Literal(..) | Arith(..) | Compare(..) | And(..) | Or(..) | Not(_) | IsNull(_) | ToF64(_) | If(..)
-                | Text(..) | DatePart(..) | Zone(..) | Concat(..) | ToText(..) | FromText(..) | Round(..),
+                | Text(..) | DatePart(..) | Zone(..) | Long(..) | Concat(..) | ToText(..) | FromText(..) | Round(..),
                 _,
             ) => false,
         }
@@ -380,6 +385,7 @@ pub mod build {
     pub fn to_text(m: Meaning, a: Expr) -> Expr { Expr::ToText(m, a.into()) }
     pub fn from_text(r: Reading, a: Expr) -> Expr { Expr::FromText(r, a.into()) }
     pub fn round(r: Rounding, a: Expr) -> Expr { Expr::Round(r, a.into()) }
+    pub fn long(f: LongFn, args: Vec<Expr>) -> Expr { Expr::Long(f, args) }
     pub fn zone(z: ZoneFn, a: Expr) -> Expr { Expr::Zone(z, a.into()) }
     pub fn date_part(p: DatePart, a: Expr) -> Expr { Expr::DatePart(p, a.into()) }
     pub fn text_fn(f: TextFn, a: Expr) -> Expr { Expr::Text(f, a.into()) }

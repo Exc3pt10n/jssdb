@@ -215,6 +215,7 @@ impl Writer {
                     Meaning::Timestamp => self.0.push(2),
                     Meaning::Instant => self.0.push(4),
                     Meaning::Decimal(scale) => self.0.extend([3, *scale]),
+                    Meaning::Long(scale) => self.0.extend([5, *scale]),
                 }
                 self.expr(a);
             }
@@ -222,6 +223,11 @@ impl Writer {
                 self.0.extend([31, z.to_utc.into()]);
                 self.text(z.zone.name());
                 self.expr(a);
+            }
+            Expr::Long(f, args) => {
+                self.0.extend([38, f.kind()]);
+                self.0.extend(f.number());
+                args.iter().for_each(|a| self.expr(a));
             }
             Expr::Round(r, a) => {
                 self.0.push(30);
@@ -243,6 +249,7 @@ impl Writer {
                     (_, Meaning::Timestamp) => self.0.push(2),
                     (_, Meaning::Instant) => self.0.push(6),
                     (_, Meaning::Decimal(scale)) => self.0.extend([3, scale]),
+                    (_, Meaning::Long(scale)) => self.0.extend([7, scale]),
                 }
                 self.expr(a);
             }
@@ -500,9 +507,17 @@ impl Reader<'_> {
                 2 => Meaning::Timestamp,
                 3 => Meaning::Decimal(self.byte()?),
                 4 => Meaning::Instant,
+                5 => Meaning::Long(self.byte()?),
                 _ => return err("unknown meaning"),
             };
             return Ok(Expr::ToText(meaning, self.expr(depth + 1)?.into()));
+        }
+        if tag == 38 {
+            let kind = self.byte()?;
+            let number = LongFn::of(kind, None).is_none().then(|| self.byte()).transpose()?;
+            let Some(f) = LongFn::of(kind, number) else { return err("unknown function of a long decimal") };
+            let args = f.inputs().iter().map(|_| self.expr(depth + 1)).collect::<Result<_>>()?;
+            return Ok(Expr::Long(f, args));
         }
         if tag == 31 {
             let to_utc = self.flag()?;
@@ -529,6 +544,7 @@ impl Reader<'_> {
                 4 => (DataType::Bool, Meaning::Plain),
                 5 => (DataType::Float64, Meaning::Plain),
                 6 => (DataType::Int64, Meaning::Instant),
+                7 => (DataType::Utf8, Meaning::Long(self.byte()?)),
                 _ => return err("unknown type of a text"),
             };
             return Ok(Expr::FromText(Reading { ty, meaning, strict }, self.expr(depth + 1)?.into()));

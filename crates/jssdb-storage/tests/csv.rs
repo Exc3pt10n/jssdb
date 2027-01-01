@@ -228,7 +228,8 @@ fn errors_name_the_record() {
     assert_eq!(error(b"a:day\n"), "1: unknown type 'day'");
     assert_eq!(error(b"a:date\n2013-02-29\n"), "2: '2013-02-29' is not date");
     assert_eq!(error(b"a:timestamp\n2013-02-28 24:00\n"), "2: '2013-02-28 24:00' is not timestamp");
-    assert_eq!(error(b"\"a:decimal(19,2)\"\n"), "1: unknown type 'decimal(19,2)'");
+    assert_eq!(error(b"\"a:decimal(39,2)\"\n"), "1: unknown type 'decimal(39,2)'");
+    assert_eq!(error(b"\"a:decimal(19,2)\"\n1.255\n"), "2: '1.255' is not decimal(38,2)");
     assert_eq!(error(b"\"a:decimal(9,2)\"\n1.255\n"), "2: '1.255' is not decimal(18,2)");
     assert_eq!(error(b"a:utf8\xff\n1\n"), "1: not valid UTF-8");
     assert_eq!(error(b"a:utf8\nx\n\xff\n"), "3: not valid UTF-8");

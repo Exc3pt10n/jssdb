@@ -1,8 +1,8 @@
 # Known limitations
 
 **Data and queries**
-- Types are bool, i64, f64, utf8, date, timestamp, timestamptz and decimal with up to 18 digits, whose sums and
-  products must fit as well. Times with a time zone are always shown in UTC, and months can only be added to constant dates.
+- Types are bool, i64, f64, utf8, date, timestamp, timestamptz and decimal with up to 38 digits. Sums and products of those
+  with up to 18 digits must fit into 18 digits as well, unless a `CAST` makes them longer. [Longer ones](sql.md#rules) are slower. Models of the platform have at most 18 digits. Times with a time zone are always shown in UTC, and months can only be added to constant dates.
 - The [SQL subset](sql.md) is what the platform and common tools needed, not the whole language.
 - `DELETE`, `UPDATE` and `MERGE` change one table each. Each statement
   [rewrites the table in memory](storage-design.md#removing-rows), about 60 ms for 10M rows of four columns, and logs updated
@@ -12,7 +12,7 @@
 - `INSERT` and `CREATE TABLE ... AS` hold new rows in memory as single values. If these exceed the memory limit, the query runs once more and
   its rows go [to a temporary file](execution-engine.md#results-as-tables). Only the vectorized backend can do that. For much data, [`COPY`](sql.md#copy) with a CSV or Parquet file is faster. The types of a CSV file are never guessed, so its header or an existing table has to say them.
 - [Parquet files](storage-design.md#loading-parquet) are loaded, not queried in place. Nested values, times of day, UUIDs and
-  decimals with more than 18 digits are refused. So are some columns of unsigned 32-bit integers in files that DuckDB wrote with
+  decimals with more than 38 digits are refused. So are some columns of unsigned 32-bit integers in files that DuckDB wrote with
   `PARQUET_VERSION v2`, because the decoder does not accept how they are stored.
 
 **Durability**

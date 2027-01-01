@@ -336,6 +336,13 @@ impl Checker<'_> {
                 (DataType::Int64, n) => (DataType::Int64, n),
                 (t, _) => return bad(format!("{} needs i64, found {t}", p.name())),
             },
+            Expr::Long(f, args) => {
+                let found = args.iter().map(&mut sub).collect::<Result<Vec<_>>>()?;
+                if !found.iter().map(|(t, _)| t).eq(f.inputs()) {
+                    return bad(format!("{} needs other operands", f.name()));
+                }
+                (f.output(), found.iter().any(|(_, n)| *n))
+            }
             Expr::Zone(_, a) => match sub(a)? {
                 (DataType::Int64, n) => (DataType::Int64, n),
                 (t, _) => return bad(format!("a time zone needs i64, found {t}")),
@@ -345,6 +352,8 @@ impl Checker<'_> {
                 ((ta, _), (tb, _)) => return bad(format!("concat needs utf8 operands, found {ta} and {tb}")),
             },
             Expr::ToText(m, a) => match sub(a)? {
+                (DataType::Utf8, n) if matches!(m, Meaning::Long(s) if *s <= jssdb_types::long::MAX_DIGITS) => (DataType::Utf8, n),
+                _ if matches!(m, Meaning::Long(_)) => return bad("long-to-text needs utf8 and at most 38 places"),
                 (DataType::Utf8, _) => return bad("to-text of a text"),
                 (t, _) if t != DataType::Int64 && *m != Meaning::Plain => {
                     return bad(format!("{} needs i64, found {t}", m.type_name(DataType::Int64)));
@@ -353,6 +362,8 @@ impl Checker<'_> {
                 (_, n) => (DataType::Utf8, n),
             },
             Expr::FromText(r, a) => match sub(a)? {
+                (DataType::Utf8, n) if r.ty == DataType::Utf8 && matches!(r.meaning, Meaning::Long(s) if s <= jssdb_types::long::MAX_DIGITS) => (r.ty, n || !r.strict),
+                _ if matches!(r.meaning, Meaning::Long(_)) => return bad("text-to-long needs utf8 and at most 38 places"),
                 _ if r.ty == DataType::Utf8 || (r.ty != DataType::Int64 && r.meaning != Meaning::Plain) => {
                     return bad("a text is read as a bool, i64 or f64");
                 }

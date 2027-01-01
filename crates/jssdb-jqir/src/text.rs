@@ -339,6 +339,19 @@ fn expr(s: &Sexp) -> Result<Expr> {
             _ => {}
         }
     }
+    if let Some(f) = LongFn::parse(head) {
+        let n = f.inputs().len();
+        let (operands, rest) = args.split_at(n.min(args.len()));
+        let number = match rest {
+            [] => None,
+            [n] => Some(n.number()?),
+            _ => return err(format!("too many operands of {head}")),
+        };
+        return match LongFn::of(f.kind(), number) {
+            Some(f) if operands.len() == n => Ok(Expr::Long(f, operands.iter().map(expr).collect::<Result<_>>()?)),
+            _ => err(format!("wrong operands of {head}")),
+        };
+    }
     Ok(match (head, args) {
         ("not", [a]) => Expr::Not(expr(a)?.into()),
         ("is-null", [a]) => Expr::IsNull(expr(a)?.into()),
@@ -356,6 +369,11 @@ fn expr(s: &Sexp) -> Result<Expr> {
             None => return err("unknown time zone"),
         },
         ("decimal-to-text", [a, scale]) => build::to_text(Meaning::Decimal(scale.number()?), expr(a)?),
+        ("long-to-text", [a, scale]) => build::to_text(Meaning::Long(scale.number()?), expr(a)?),
+        ("text-to-long" | "try-text-to-long", [a, scale]) => {
+            let meaning = Meaning::Long(scale.number()?);
+            build::from_text(Reading { ty: DataType::Utf8, meaning, strict: !head.starts_with("try-") }, expr(a)?)
+        }
         ("text-to-decimal" | "try-text-to-decimal", [a, scale]) => {
             let meaning = Meaning::Decimal(scale.number()?);
             build::from_text(Reading { ty: DataType::Int64, meaning, strict: !head.starts_with("try") }, expr(a)?)
@@ -433,6 +451,10 @@ fn show(e: &Expr) -> String {
         Expr::IsNull(a) => format!("(is-null {})", show(a)),
         Expr::ToF64(a) => format!("(to-f64 {})", show(a)),
         Expr::DatePart(p, a) => format!("({} {})", p.name(), show(a)),
+        Expr::Long(f, args) => {
+            let parts = args.iter().map(show).chain(f.number().map(|n| n.to_string()));
+            format!("({} {})", f.name(), parts.collect::<Vec<_>>().join(" "))
+        }
         Expr::Zone(z, a) => format!("({} {} {})", if z.to_utc { "to-utc" } else { "from-utc" }, show(a), quote(z.zone.name())),
         Expr::If(c, a, b) => format!("(if {} {} {})", show(c), show(a), show(b)),
         Expr::Concat(a, b) => format!("(concat {} {})", show(a), show(b)),
@@ -442,6 +464,7 @@ fn show(e: &Expr) -> String {
             Meaning::Timestamp => format!("(timestamp-to-text {})", show(a)),
             Meaning::Instant => format!("(timestamptz-to-text {})", show(a)),
             Meaning::Decimal(scale) => format!("(decimal-to-text {} {scale})", show(a)),
+            Meaning::Long(scale) => format!("(long-to-text {} {scale})", show(a)),
         },
         Expr::Round(r, a) => match r {
             Rounding::Places(places) => format!("(round {} {places})", show(a)),
@@ -457,6 +480,7 @@ fn show(e: &Expr) -> String {
                 Meaning::Timestamp => format!("({attempt}text-to-timestamp {})", show(a)),
                 Meaning::Instant => format!("({attempt}text-to-timestamptz {})", show(a)),
                 Meaning::Decimal(scale) => format!("({attempt}text-to-decimal {} {scale})", show(a)),
+                Meaning::Long(scale) => format!("({attempt}text-to-long {} {scale})", show(a)),
             }
         }
         Expr::Text(f, a) => match f {

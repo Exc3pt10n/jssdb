@@ -18,7 +18,7 @@ use crate::workers::spread;
 use crate::memory::{Held, Memory, heap, reserve, row_bytes};
 use crate::{kernels as k, sort_rows};
 use jssdb_jqir::{
-    AggFunc, Aggregate, ArithOp, CmpOp, DatePart, Expr, JoinKind, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
+    AggFunc, Aggregate, ArithOp, CmpOp, DatePart, Expr, JoinKind, LongFn, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
     node_width,
 };
 use jssdb_storage::{Chunk as StoredChunk, Part, Plain, Room, Spool};
@@ -463,6 +463,10 @@ impl<'a> Eval<'_, 'a> {
                 };
                 Vector { data, valid: a.valid }
             }
+            Expr::Long(f, args) => {
+                let args = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>>>()?;
+                self.long(*f, &args)?
+            }
             Expr::If(c, a, b) => {
                 let c = self.eval(c)?;
                 let yes = active(self.bools(&c), &c.valid);
@@ -564,9 +568,23 @@ impl<'a> Eval<'_, 'a> {
 
     /// Only rows in use are read: another one may hold anything.
     fn read(&self, r: Reading, a: &Vector<'a>) -> Result<Vector<'a>> {
-        let some = active(self.sel, &a.valid);
+        self.collect(r.ty, &active(self.sel, &a.valid), |i| r.read(a.data.text(i)))
+    }
+
+    fn long(&self, f: LongFn, args: &[Vector<'a>]) -> Result<Vector<'a>> {
+        let valid = args.iter().fold(None, |all, a| both_valid(all, a.valid.clone()));
+        let mut row = Vec::new();
+        self.collect(f.output(), &active(self.sel, &valid), |i| {
+            row.clear();
+            row.extend(args.iter().map(|a| a.value(i)));
+            f.apply(&row)
+        })
+    }
+
+    /// The values of `get` for the rows in `some`, which gives NULL for the others.
+    fn collect(&self, ty: DataType, some: &[u64], mut get: impl FnMut(usize) -> Result<Value>) -> Result<Vector<'a>> {
         let mut failed = None;
-        let one = |i| match get_bit(&some, i).then(|| r.read(a.data.text(i))) {
+        let one = |i| match get_bit(some, i).then(|| get(i)) {
             Some(Ok(v)) => v,
             Some(Err(e)) => {
                 failed.get_or_insert(e);
@@ -583,12 +601,14 @@ impl<'a> Eval<'_, 'a> {
             values.iter().enumerate().filter(|(_, v)| f(v)).for_each(|(i, _)| out[i / 64] |= 1 << (i % 64));
             out
         };
-        let data = match r.ty {
+        let valid = Some(bits(&|v| !v.is_null()).into());
+        let data = match ty {
             DataType::Bool => Data::Bool(bits(&|v| *v == Value::Bool(true)).into()),
             DataType::Float64 => Data::F64(values.iter().map(|v| if let Value::Float64(x) = v { *x } else { 0.0 }).collect()),
-            _ => Data::I64(values.iter().map(|v| if let Value::Int64(x) = v { *x } else { 0 }).collect()),
+            DataType::Int64 => Data::I64(values.iter().map(|v| if let Value::Int64(x) = v { *x } else { 0 }).collect()),
+            DataType::Utf8 => Data::Str(values.into_iter().map(|v| if let Value::Utf8(s) = v { s.into() } else { "".into() }).collect()),
         };
-        Ok(Vector { data, valid: Some(bits(&|v| !v.is_null()).into()) })
+        Ok(Vector { data, valid })
     }
 
     /// Row by row `a` where the bit in `yes` is set, else `b`.
@@ -1128,7 +1148,7 @@ fn zones_may_match(zones: &Zones, covered: std::ops::Range<usize>, op: CmpOp, v:
 fn infallible(e: &Expr) -> bool {
     match e {
         Expr::Column(_) | Expr::Literal(..) => true,
-        Expr::Arith(..) => false,
+        Expr::Arith(..) | Expr::Long(..) => false,
         Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => infallible(a) && infallible(b),
         Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) => infallible(a),
         Expr::FromText(r, a) => !r.strict && infallible(a),
@@ -1380,6 +1400,7 @@ fn mark(e: &Expr, used: &mut [bool]) {
         }
         Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => mark(a, used),
         Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| mark(e, used)),
+        Expr::Long(_, args) => args.iter().for_each(|e| mark(e, used)),
     }
 }
 

@@ -258,7 +258,7 @@ fn types_and_their_limits() {
     no("required int64 a (TIMESTAMP(MILLIS,false))", i64s(&[i64::MAX]), 1, &plain, "outside 0001-01-01");
     no("required int64 a (TIMESTAMP(NANOS,false))", i64s(&[1]), 1, &plain, "1 nanoseconds");
     no("required binary a (DECIMAL(18,1))", text(&[0, 0x80, 0, 0, 0, 0, 0, 0, 0]), 1, &plain, "18 digits");
-    no("required binary a (DECIMAL(18,1))", text(b""), 1, &plain, "empty decimal");
+    no("required binary a (DECIMAL(18,1))", text(b""), 1, &plain, "the decimal is empty");
     no("required binary a (UTF8)", text(b"\xff"), 1, &plain, "row 1: not valid UTF-8");
     no("required binary a (JSON)", text(b"{}"), 1, &plain, "json");
     no("required binary a", text(b"x"), 1, &plain, "binary");
@@ -266,7 +266,12 @@ fn types_and_their_limits() {
     no("required int64 a (TIME(MICROS,false))", i64s(&[1]), 1, &plain, "times of day");
     no("required int64 a (TIME_MICROS)", i64s(&[1]), 1, &plain, "times of day");
     no("required fixed_len_byte_array(16) a (UUID)", Cells::Fixed(vec![Some(vec![1; 16])]), 1, &plain, "uuid");
-    no("required fixed_len_byte_array(16) a (DECIMAL(38,2))", Cells::Fixed(vec![Some(vec![0; 16])]), 1, &plain, "decimal(38,2)");
+    let long = |v: i128| Cells::Fixed(vec![Some(v.to_be_bytes().to_vec())]);
+    let nines = 10i128.pow(38) - 1;
+    ok("required fixed_len_byte_array(16) a (DECIMAL(38,2))", long(-nines), &plain, "decimal(38,2)", &["-999999999999999999999999999999999999.99"]);
+    ok("required fixed_len_byte_array(16) a (DECIMAL(20,0))", long(1 << 64), &plain, "decimal(38,0)", &["18446744073709551616"]);
+    no("required fixed_len_byte_array(16) a (DECIMAL(38,2))", long(nines + 1), 1, &plain, "more than 38 digits");
+    no("required fixed_len_byte_array(17) a (DECIMAL(39,2))", Cells::Fixed(vec![Some(vec![0; 17])]), 1, &plain, "more than 38 digits");
     no("required fixed_len_byte_array(3) a", Cells::Fixed(vec![Some(vec![0; 3])]), 1, &plain, "fixed length");
     no("required double a", Cells::F64(vec![Some(1.0)]), 1, &read_as("a", "date"), "wanted");
     no("required int64 a (TIMESTAMP(NANOS,false))", i64s(&[1000]), 1, &read_as("a", "date"), "wanted");

@@ -66,7 +66,7 @@ LIMIT n [OFFSET m]
 - Frames: `ROWS`, `RANGE` or `GROUPS`, then `BETWEEN a AND b` or only `a`, each being `UNBOUNDED PRECEDING`, `2 PRECEDING`, `CURRENT ROW`, `2 FOLLOWING`
   or `UNBOUNDED FOLLOWING`; for `RANGE` over dates and timestamps `INTERVAL '7' DAY PRECEDING`, also in `HOUR`, `MINUTE` and `SECOND`.
 - `WINDOW w AS (...)` after `HAVING` for `OVER w` and `OVER (w ROWS ...)`, and behind it `QUALIFY condition`, which filters by window functions.
-- `ROUND(x, places)`; for i64 and decimals it is the same as `CAST(x AS DECIMAL(18, places))`.
+- `ROUND(x, places)`; for i64 and decimals it is the same as `CAST(x AS DECIMAL(18, places))`, and with more than 18 digits as `DECIMAL(38, places)`.
   A division of decimals directly inside of either, such as `ROUND(amount * part / total, 2)`, is computed on integers and exact.
 - `SQRT(x)`, NaN for a negative number.
 - `a || b` joins texts and converts other types as `CAST(x AS VARCHAR)` does. It is NULL if one part is, and binds weaker than `+`, stronger than comparisons.
@@ -320,7 +320,7 @@ names. An output without an alias is named after its column or, for an expressio
 source text. A repeated name `x` becomes `x_1`, `x_2` and so on, as in DuckDB.
 
 **Numbers.** A literal with a point or an exponent is f64, unless it meets a decimal; DuckDB makes `0.1` a decimal.
-An integer literal outside the i64 range is an error. Where i64 meets f64, in arithmetic,
+One with more digits than an f64 keeps, or an integer outside the i64 range, is a [decimal with up to 38 digits](#rules). Where i64 meets f64, in arithmetic,
 a comparison, `BETWEEN`, `IN` or a join key, the i64 side is converted with `to-f64`,
 which rounds beyond 2^53. Literals are converted at compile time. `IN` converts for each
 list element separately. No other types mix.
@@ -328,10 +328,20 @@ list element separately. No other types mix.
 **Decimals** are i64 columns too, with a note in the schema that says how many decimal places the last digits of the
 integer are, from 0 to 18. `DECIMAL(15,2)` and `DECIMAL(9,2)` are the same type: the digits before the
 point are limited only by the i64 range. `+`, `-` and comparisons use the larger number of places, a product has
-the places of both operands together, and more than 18 are an error. What leaves the i64 range is an
+the places of both operands together. What leaves the i64 range is an
 integer overflow, in a sum too; DuckDB has 38 digits. A quotient and `AVG` are f64. An i64 that meets a
 decimal becomes one. An f64 turns the decimal into an f64, except for constants: `0.05`, and also
 `0.06 - 0.01`, are taken as exactly the decimal that is written there.
+
+**Decimals with more than 18 digits.** `DECIMAL(19, x)` to `DECIMAL(38, x)` are one type for each number of places, which shows as `decimal(38,x)`. It holds 38 digits, 0 to 38 of them behind the point.
+They are exact as well, but kept as [texts](storage-design.md#decimals-with-more-than-18-digits) and therefore slower to compute with, so they are for the few columns that need them.
+
+- A smaller decimal, an i64 or a constant that meets one becomes one. An f64 makes both an f64. A product with more than 18 places is one, too, and one with more than 38 an error.
+- So `SUM(CAST(amount AS DECIMAL(38, 2)))` gives a sum that leaves the i64 range. More than 38 digits are an overflow.
+- **They are slower**: the sum of a column of 1,000,000 rows took about 0.12 s instead of 0.01, the sum of `2 * x` 0.43 s, and a comparison 0.03 s (in the cloud, with the start of the program). Take them only where 18 digits are not enough.
+- A quotient, `AVG` and `MEDIAN` are f64, and `ROUND` of a quotient rounds that f64.
+- `SUM` and `AVG` with `DISTINCT` are refused. Use `SELECT DISTINCT` in a subquery.
+- A database with such a column has [format version 3](storage-design.md#views-constraints-and-format-version-3).
 
 **Dates and timestamps** are i64 columns with a note in the table's schema saying what the numbers stand
 for: days, or microseconds, since 1970-01-01, without a time zone. Only this frontend and whatever reads or shows
@@ -440,7 +450,7 @@ of the values, of any type: the first one up to which the given share of all lie
 places. These sort the values of each group, which is much slower than other aggregates: 0.6 s for 3M rows in 1,000 groups on 4 cores.
 
 **STDDEV and VARIANCE** are those of a sample, divided by one less than the number of values, and NULL for a single one; those with `_POP` divide by the
-number. They give an f64. The mean is subtracted before squaring, so large numbers close to each other lose nothing. This needs the rows of each group together and
+number. They give an f64. The mean is subtracted before squaring, so large numbers close to each other lose nothing, except for decimals with more than 18 digits, which become f64 before. This needs the rows of each group together and
 takes as long as a median.
 
 **STRING_AGG** passes over NULL and converts values as `CAST(x AS VARCHAR)` does. The separator is a constant text, a comma if it is missing. Without `ORDER BY`, and

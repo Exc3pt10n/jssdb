@@ -9,7 +9,7 @@ use crate::piece::write_packed;
 use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log};
 use jssdb_storage::Table;
-use jssdb_types::{Check, DataType, Field, Foreign, Key, Meaning, Rules, Schema, View, decimal};
+use jssdb_types::{Check, DataType, Field, Foreign, Key, Meaning, Rules, Schema, View, decimal, long};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -38,17 +38,22 @@ const DECIMAL: u8 = 6;
 
 /// Only from format version 3 on, because 0.2 takes it for damage.
 const INSTANT: u8 = DECIMAL + decimal::MAX_SCALE + 1;
+/// The same for decimals with more than 18 digits, plus the scale.
+const LONG: u8 = INSTANT + 1;
+const LAST: u8 = LONG + long::MAX_DIGITS;
 
 fn type_byte(f: &Field) -> u8 {
     match (f.ty, f.meaning) {
         (DataType::Bool, _) => 0,
         (DataType::Int64, Meaning::Plain) => 1,
         (DataType::Float64, _) => 2,
+        (DataType::Utf8, Meaning::Long(scale)) => LONG + scale,
         (DataType::Utf8, _) => 3,
         (DataType::Int64, Meaning::Date) => 4,
         (DataType::Int64, Meaning::Timestamp) => 5,
         (DataType::Int64, Meaning::Decimal(scale)) => DECIMAL + scale,
         (DataType::Int64, Meaning::Instant) => INSTANT,
+        (DataType::Int64, Meaning::Long(_)) => unreachable!("only texts are long decimals"),
     }
 }
 
@@ -62,6 +67,7 @@ fn type_of(byte: u8) -> Option<(DataType, Meaning)> {
         4 => (DataType::Int64, Meaning::Date),
         5 => (DataType::Int64, Meaning::Timestamp),
         INSTANT => (DataType::Int64, Meaning::Instant),
+        LONG..=LAST => (DataType::Utf8, Meaning::Long(byte - LONG)),
         _ => (DataType::Int64, Meaning::Decimal(byte.checked_sub(DECIMAL).filter(|s| *s <= decimal::MAX_SCALE)?)),
     })
 }
@@ -210,14 +216,14 @@ impl Manifest {
     /// The lowest format version that can hold this.
     pub fn version(&self) -> u32 {
         match self.is_packed() {
-            _ if !self.views.is_empty() || self.has_rules() || self.has_instants() => VERSION_SECTIONS,
+            _ if !self.views.is_empty() || self.has_rules() || self.has_new_types() => VERSION_SECTIONS,
             true => VERSION_PACKED,
             false => VERSION,
         }
     }
 
-    fn has_instants(&self) -> bool {
-        self.tables.values().flat_map(|t| &t.schema.fields).any(|f| f.meaning == Meaning::Instant)
+    fn has_new_types(&self) -> bool {
+        self.tables.values().flat_map(|t| &t.schema.fields).any(|f| type_byte(f) >= INSTANT)
     }
 
     fn has_rules(&self) -> bool {
@@ -585,10 +591,11 @@ mod tests {
     fn type_bytes() {
         let bytes = |b: u8| type_of(b).map(|(ty, m)| type_byte(&Field::new("a", ty, true).meaning(m)));
         for b in 0..=u8::MAX {
-            assert_eq!(bytes(b), (b < 26).then_some(b));
+            assert_eq!(bytes(b), (b <= LAST).then_some(b));
         }
         assert_eq!(type_of(8), Some((DataType::Int64, Meaning::Decimal(2))));
         assert_eq!(type_of(25), Some((DataType::Int64, Meaning::Instant)));
+        assert_eq!(type_of(28), Some((DataType::Utf8, Meaning::Long(2))));
         assert_eq!(type_of(4), Some((DataType::Int64, Meaning::Date)));
     }
 }

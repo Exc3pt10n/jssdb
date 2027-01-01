@@ -14,6 +14,8 @@ pub enum Type {
     Instant,
     /// With this scale.
     Decimal(u8),
+    /// The same with more than 18 digits. Plans know a text, see `jssdb_types::long`.
+    Long(u8),
 }
 
 impl Type {
@@ -26,6 +28,8 @@ impl Type {
             (DataType::Int64, Meaning::Instant) => Type::Instant,
             (DataType::Int64, Meaning::Decimal(scale)) => Type::Decimal(scale),
             (DataType::Float64, _) => Type::Float64,
+            (DataType::Int64, Meaning::Long(_)) => unreachable!("only texts are long decimals"),
+            (DataType::Utf8, Meaning::Long(scale)) => Type::Long(scale),
             (DataType::Utf8, _) => Type::Utf8,
         }
     }
@@ -44,7 +48,7 @@ impl Type {
             Type::Bool => DataType::Bool,
             Type::Int64 | Type::Date | Type::Timestamp | Type::Instant | Type::Decimal(_) => DataType::Int64,
             Type::Float64 => DataType::Float64,
-            Type::Utf8 => DataType::Utf8,
+            Type::Utf8 | Type::Long(_) => DataType::Utf8,
         }
     }
     pub fn meaning(self) -> Meaning {
@@ -53,6 +57,7 @@ impl Type {
             Type::Timestamp => Meaning::Timestamp,
             Type::Instant => Meaning::Instant,
             Type::Decimal(scale) => Meaning::Decimal(scale),
+            Type::Long(scale) => Meaning::Long(scale),
             _ => Meaning::Plain,
         }
     }

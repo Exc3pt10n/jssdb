@@ -3,7 +3,7 @@ use crate::{Res, semantic, syntax, too_large, unsupported};
 use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, FrameFunc, FrameUnit, MAX_DEPTH, MAX_PAD, MAX_REGEXES, TextFn, WindowFunc};
 use crate::types::{Step, Type, Unit};
 use jssdb_types::zone::Zone;
-use jssdb_types::{DataType, Meaning, Value, View};
+use jssdb_types::{Meaning, Value, View, decimal, long};
 use crate::params::{Inferred, Params};
 use crate::Environment;
 use std::rc::Rc;
@@ -2165,16 +2165,35 @@ impl Parser<'_> {
         let v = if n.bytes().all(|b| b.is_ascii_digit()) {
             match text.parse() {
                 Ok(v) => Value::Int64(v),
-                Err(_) => return semantic(pos, "integer literal outside the i64 range"),
+                Err(_) if long::parse(&text, 0).is_some() => return self.long(pos, text, 0),
+                Err(_) => return semantic(pos, "integer literal with more than 38 digits"),
             }
         } else {
             match text.parse::<f64>() {
-                Ok(v) if v.is_finite() => Value::Float64(v),
+                Ok(v) if v.is_finite() => {
+                    // Digits that an f64 would lose make it a decimal. So do those that it happens to hold, but a short decimal
+                    // does not: 5000000000000000000000.00 must mean the same beside a long one as 5000000000000000000000.01.
+                    let places = text.split_once('.').map_or(0, |(_, p)| p.trim_end_matches('0').len());
+                    if let Ok(places) = u8::try_from(places)
+                        && let Some(exact) = (places <= long::MAX_DIGITS).then(|| long::parse(&text, places)).flatten()
+                        && (long::parse(&v.to_string(), places) != Some(exact) || i64::try_from(exact).is_err() || places > decimal::MAX_SCALE)
+                    {
+                        return self.long(pos, text, places);
+                    }
+                    Value::Float64(v)
+                }
                 _ => return semantic(pos, "number outside the f64 range"),
             }
         };
         self.advance();
         self.node(pos, Kind::Literal(v))
+    }
+
+    /// A literal with more digits than an i64 or f64 holds.
+    fn long(&mut self, pos: usize, text: String, places: u8) -> Res<Ast> {
+        self.advance();
+        let text = self.node(pos, Kind::Literal(Value::Utf8(text)))?;
+        self.node(pos, Kind::Cast(text.into(), Type::Long(places)))
     }
 
     fn primary(&mut self) -> Res<Ast> {
@@ -3046,9 +3065,9 @@ impl Parser<'_> {
                 let places = if self.sym(",") { self.count("DECIMAL")? } else { 0 };
                 self.need_sym(")")?;
                 let small = |n| u8::try_from(n).ok();
-                match small(digits).zip(small(places)).and_then(|(d, p)| Meaning::decimal(d, p)) {
-                    Some(m) => Type::of(DataType::Int64, m),
-                    None => return unsupported(pos, "DECIMAL with more than 18 digits, or fewer digits than decimal places"),
+                match small(digits).zip(small(places)).and_then(|(d, p)| Meaning::any_decimal(d, p)) {
+                    Some((ty, m)) => Type::of(ty, m),
+                    None => return unsupported(pos, "DECIMAL with more than 38 digits, or fewer digits than decimal places"),
                 }
             }
             "INT" | "INTEGER" | "SMALLINT" | "TINYINT" => {

@@ -66,7 +66,7 @@ A column allows NULL if the file says so, and most writers say so for every colu
 | boolean, text, enum, date | bool, utf8, utf8, date |
 | integers of 8 to 64 bits, signed or not | i64; a larger value is an error |
 | float, double | f64 |
-| decimal with up to 18 digits | decimal |
+| decimal with up to 38 digits | decimal |
 | timestamp without a time zone, in ms, us or ns | timestamp; a fraction of a microsecond is an error |
 | point in time (`isAdjustedToUTC`), in ms, us or ns | timestamptz |
 
@@ -260,12 +260,22 @@ A query on a column that stays in the file finds the zones there and reads only 
 
 [Measurements](performance-results.md#compressed-table-files).
 
-### Views, constraints and format version 3
+### Decimals with more than 18 digits
+
+Their integers need 128 bits. A column holds them as texts that sort as the numbers do, and each number has exactly one text. So whatever compares, groups, joins,
+sorts, skips, packs or stores texts does the same with these numbers and has no code for them. Only the plan functions `long-...` compute, and only whoever shows a value knows the decimal places.
+
+A text has one sign for each 6 bits of the number, highest first, from `-0...9A...Z_a...z` in this order. In front is a sign for how many there are: `V` for none, which is 0, `W` for one and so on.
+For a negative number `n` it is `U` for none, which is -1, `T` for one and so on, and the signs are those of `-1 - n`, counted from the end of the alphabet. The column has the type byte 26 plus the decimal places.
+
+A sum adds four parts of 32 bits each as i64 and joins them at the end, which makes it exact for 2^31 rows. An extra type with 128 bits would compute faster, but every operator, backend and encoding would need it.
+
+## Views, constraints and format version 3
 
 A [view](sql.md#views) is a name, a text and names for its columns. The manifest holds all views, because creating one must take effect together
 with changes of tables. They stand in a section behind the tables: a number for the kind, the length and the content.
 
-[Defaults and constraints](sql.md#defaults-and-constraints) stand in another one, with the name of their table. A column of points in time (`timestamptz`) needs version 3 as well, but no section. A default is a value, and the condition of a `CHECK` is a text. What names
+[Defaults and constraints](sql.md#defaults-and-constraints) stand in another one, with the name of their table. A column of points in time (`timestamptz`) or of [decimals with more than 18 digits](#decimals-with-more-than-18-digits) needs version 3 as well, but no section. A default is a value, and the condition of a `CHECK` is a text. What names
 a column that is not there is refused, both when it is written and when it is read.
 
 **A table whose columns stay the same keeps its file** and its entries in the log when it gets other constraints or another name. Only the manifest is new then. That is not done

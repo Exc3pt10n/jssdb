@@ -77,6 +77,13 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
             3 => { let u = r.pick(&TYPES); is_null(expr(r, s, u, d)) }
             _ => { let u = r.pick(&TYPES); cmp(r.pick(CmpOp::ALL), expr(r, s, u, d), expr(r, s, u, d)) }
         },
+        DataType::Int64 if r.chance(8) => {
+            let f = r.pick(&[LongFn::ToI64, LongFn::Part(0), LongFn::Part(1), LongFn::Part(3)]);
+            long(f, vec![long_expr(r, s, d)])
+        }
+        DataType::Float64 if r.chance(8) => long(LongFn::ToF64(r.pick(&[0, 2, 30])), vec![long_expr(r, s, d)]),
+        DataType::Utf8 if r.chance(8) => long_expr(r, s, d),
+        DataType::Utf8 if r.chance(5) => to_text(Meaning::Long(r.pick(&[0, 3])), long_expr(r, s, d)),
         DataType::Float64 if r.chance(20) => to_f64(expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(20) => {
             let name = r.pick(&["Europe/Berlin", "America/St_Johns", "UTC", "Pacific/Apia"]);
@@ -114,6 +121,21 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
             text_fn(TextFn::replace(p, w).unwrap(), expr(r, s, t, d))
         }
         DataType::Utf8 => expr(r, s, t, 0),
+    }
+}
+
+/// A decimal with more than 18 digits, or now and then any text.
+fn long_expr(r: &mut Rng, s: &Schema, depth: usize) -> Expr {
+    let d = depth.saturating_sub(1);
+    match r.below(if depth == 0 { 20 } else { 60 }) {
+        0 => expr(r, s, DataType::Utf8, d),
+        1..=2 => from_text(Reading { ty: DataType::Utf8, meaning: Meaning::Long(1), strict: r.chance(50) }, expr(r, s, DataType::Utf8, d)),
+        3..=4 => long(LongFn::FromF64(r.pick(&[0, 3])), vec![expr(r, s, DataType::Float64, d)]),
+        5..=19 => long(LongFn::Of, vec![expr(r, s, DataType::Int64, d)]),
+        20..=29 => long(r.pick(&[LongFn::Up(0), LongFn::Up(1), LongFn::Up(19), LongFn::UpTo(30)]), vec![long_expr(r, s, d)]),
+        30..=35 => long(LongFn::Down(r.pick(&[0, 1, 20])), vec![long_expr(r, s, d)]),
+        36..=37 => long(LongFn::Join, (0..4).map(|_| expr(r, s, DataType::Int64, d)).collect()),
+        _ => long(r.pick(&[LongFn::Add, LongFn::Sub, LongFn::Mul]), vec![long_expr(r, s, d), long_expr(r, s, d)]),
     }
 }
 

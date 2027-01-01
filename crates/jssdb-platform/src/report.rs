@@ -944,6 +944,7 @@ pub fn show(f: &Field, v: &Value) -> String {
         Value::Null => String::new(),
         Value::Bool(b) => if *b { "ja" } else { "nein" }.into(),
         Value::Int64(_) if matches!(f.meaning, jssdb_types::Meaning::Decimal(_)) => german(&text),
+        Value::Utf8(_) if matches!(f.meaning, jssdb_types::Meaning::Long(_)) => german(&text),
         Value::Float64(_) => text.replace('.', ","),
         _ => text,
     }

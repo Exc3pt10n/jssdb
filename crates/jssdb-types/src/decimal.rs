@@ -9,9 +9,21 @@ pub fn power(scale: u8) -> i64 {
     10i64.pow(scale.into())
 }
 
-/// Digits with an optional sign and point, such as `-12.50`. `None` if there are more
-/// decimal places than `scale`, trailing zeros aside, or if the result is no i64.
-pub fn parse(s: &str, scale: u8) -> Option<i64> {
+/// The digits of a number without its point, filled up with zeros to the scale.
+pub(crate) struct Digits<'a> {
+    pub negative: bool,
+    whole: &'a [u8],
+    places: &'a [u8],
+    zeros: usize,
+}
+
+impl Digits<'_> {
+    pub fn all(&self) -> impl Iterator<Item = u8> {
+        self.whole.iter().chain(self.places).copied().chain(std::iter::repeat_n(b'0', self.zeros))
+    }
+}
+
+pub(crate) fn digits(s: &str, scale: u8) -> Option<Digits<'_>> {
     let (negative, digits) = match s.as_bytes().first()? {
         b'-' => (true, &s[1..]),
         b'+' => (false, &s[1..]),
@@ -26,21 +38,35 @@ pub fn parse(s: &str, scale: u8) -> Option<i64> {
     if rest.iter().any(|b| *b != b'0') {
         return None;
     }
+    let whole = whole.as_bytes();
+    if !whole.iter().chain(kept).all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(Digits { negative, whole, places: kept, zeros: scale - kept.len() })
+}
+
+/// Digits with an optional sign and point, such as `-12.50`. `None` if there are more
+/// decimal places than `scale`, trailing zeros aside, or if the result is no i64.
+pub fn parse(s: &str, scale: u8) -> Option<i64> {
+    let d = digits(s, scale)?;
     let mut v = 0i64;
     // Negative, because i64::MIN has no positive counterpart.
-    for b in whole.bytes().chain(kept.iter().copied()).chain(std::iter::repeat_n(b'0', scale - kept.len())) {
-        if !b.is_ascii_digit() {
-            return None;
-        }
+    for b in d.all() {
         v = v.checked_mul(10)?.checked_sub(i64::from(b - b'0'))?;
     }
-    if negative { Some(v) } else { v.checked_neg() }
+    if d.negative { Some(v) } else { v.checked_neg() }
 }
 
 /// Like `parse`, but further decimal places are rounded, a half away from zero.
 pub fn parse_rounded(s: &str, scale: u8) -> Option<i64> {
+    let (v, up) = rounded(s, scale, parse)?;
+    v.checked_add(up.into())
+}
+
+/// The number without its further places, and what rounding adds to it.
+pub(crate) fn rounded<T>(s: &str, scale: u8, parse: fn(&str, u8) -> Option<T>) -> Option<(T, i8)> {
     let Some((whole, fraction)) = s.split_once('.').filter(|(_, f)| f.len() > scale.into()) else {
-        return parse(s, scale);
+        return parse(s, scale).map(|v| (v, 0));
     };
     // Also makes the cut below one between characters.
     if !fraction.bytes().all(|b| b.is_ascii_digit()) {
@@ -50,11 +76,11 @@ pub fn parse_rounded(s: &str, scale: u8) -> Option<i64> {
     // Without decimal places nothing may be left of a number such as `.5`.
     let bare = kept.is_empty() && matches!(whole, "" | "+" | "-");
     let v = parse(&format!("{whole}{}.{kept}", if bare { "0" } else { "" }), scale)?;
-    match (rest.as_bytes()[0] >= b'5', whole.starts_with('-')) {
-        (false, _) => Some(v),
-        (true, false) => v.checked_add(1),
-        (true, true) => v.checked_sub(1),
-    }
+    Some((v, match (rest.as_bytes()[0] >= b'5', whole.starts_with('-')) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => -1,
+    }))
 }
 
 /// Always shows `scale` decimal places.

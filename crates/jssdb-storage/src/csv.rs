@@ -4,7 +4,7 @@
 
 use crate::chunks::{Chunk, Plain};
 use crate::{Part, Room, Spool, Table, parallel};
-use jssdb_types::{Error, Field, Meaning, Result, Schema};
+use jssdb_types::{Error, Field, Meaning, Result, Schema, long};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -350,7 +350,13 @@ impl Chunk {
         self.nulls |= null;
         self.validity[word] |= u64::from(!null) << bit;
         if let Plain::Utf8 { offsets, bytes } = &mut self.data {
-            bytes.push_str(&span.text(text));
+            match field.meaning {
+                Meaning::Long(scale) if !null => match long::parse(&span.text(text), scale) {
+                    Some(v) => bytes.push_str(&long::encode(v)),
+                    None => return Err(format!("'{}' is not {}", span.text(text), field.type_name())),
+                },
+                _ => bytes.push_str(&span.text(text)),
+            }
             offsets.push(bytes.len());
             return Ok(());
         }

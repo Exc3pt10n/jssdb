@@ -9,7 +9,7 @@ Noch in Arbeit.
 **Vor dem Update**
 
 - Rufe in Projekten, an denen mit AICA gebaut wird, einmal `jssdb app anleitung PROJEKT` auf, damit AICA das Neue kennt.
-- Eine Datenbank, in der jemand eine View, einen Schlüssel, eine Bedingung, einen Vorgabewert oder eine Spalte mit Zeitzone anlegt, wechselt auf Format 3. 0.2.0 kann sie dann nicht mehr öffnen. Der Stand davor bleibt im Ordner `datenbank/format-2`. Wer nichts davon nutzt, bei dem ändert sich das Format nicht. Die Anwendungen der Plattform nutzen es nicht.
+- Eine Datenbank, in der jemand eine View, einen Schlüssel, eine Bedingung, einen Vorgabewert, eine Spalte mit Zeitzone oder eine Dezimalzahl mit mehr als 18 Stellen anlegt, wechselt auf Format 3. 0.2.0 kann sie dann nicht mehr öffnen. Der Stand davor bleibt im Ordner `datenbank/format-2`. Wer nichts davon nutzt, bei dem ändert sich das Format nicht. Die Anwendungen der Plattform nutzen es nicht.
 
 **Neu**
 
@@ -19,6 +19,7 @@ Noch in Arbeit.
 - Tabellen in SQL ändern: `ALTER TABLE` fügt Spalten hinzu, entfernt sie, benennt sie um oder gibt ihnen einen anderen Typ.
 - Regeln für Tabellen in SQL: `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK` und `DEFAULT`. Was gegen sie verstößt, wird nicht gespeichert, auch wenn mehrere gleichzeitig schreiben.
 - Zeitzonen in SQL: Der Typ `TIMESTAMPTZ` hält einen Zeitpunkt fest, `AT TIME ZONE 'Europe/Berlin'` rechnet in Ortszeit um, auch über die Sommerzeit hinweg. Parquet-Dateien mit solchen Spalten lassen sich direkt laden.
+- Dezimalzahlen mit bis zu 38 Stellen in SQL, zum Beispiel `DECIMAL(38, 2)`, auch aus CSV- und Parquet-Dateien. Solche Spalten in Parquet-Dateien wurden bisher abgelehnt. Modelle der Plattform bleiben bei 18 Stellen.
 - SQL: `INTERSECT` und `EXCEPT`, auch mit `ALL`, zum Beispiel um zwei Tabellen zu vergleichen.
 - SQL: `MODE(x)` gibt den häufigsten Wert, `ARG_MAX(x, y)` und `ARG_MIN(x, y)` den Wert zur größten oder kleinsten Angabe daneben. Dazu `MEDIAN`, Quantile, `FILTER (WHERE ...)`, `COUNT_IF`, `SUM(DISTINCT x)` und andere. Fehlt eine Funktion, sagt die Meldung, was stattdessen geht.
 - SQL: `STDDEV` und `VARIANCE` geben Standardabweichung und Varianz, `SQRT(x)` die Wurzel. `STRING_AGG(x, ', ' ORDER BY y)` schreibt alle Werte einer Gruppe in einen Text.

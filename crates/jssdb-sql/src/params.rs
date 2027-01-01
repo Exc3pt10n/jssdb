@@ -59,6 +59,7 @@ impl Params<'_> {
             (Value::Int64(v), Meaning::Timestamp) => Value::Utf8(jssdb_types::time::format_timestamp(*v)),
             (Value::Int64(v), Meaning::Instant) => Value::Utf8(jssdb_types::time::format_instant(*v)),
             (Value::Int64(v), Meaning::Decimal(s)) => Value::Utf8(jssdb_types::decimal::format(*v, *s)),
+            (Value::Utf8(v), Meaning::Long(s)) => Value::Utf8(jssdb_types::long::show(v, *s)),
             (v, _) => v.clone(),
         };
         // The cast also keeps `ORDER BY $1` from being taken for the position of a column.
