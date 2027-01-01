@@ -284,6 +284,7 @@ fn windowed(s: &Sexp) -> Result<Windowed> {
         ("row-number", []) => (WindowFunc::RowNumber, None),
         ("rank", []) => (WindowFunc::Rank, None),
         ("dense-rank", []) => (WindowFunc::DenseRank, None),
+        ("collect", [c]) => (WindowFunc::Collect, Some(c)),
         ("lag", [c, n]) => (WindowFunc::Lag(n.number()?), Some(c)),
         ("lead", [c, n]) => (WindowFunc::Lead(n.number()?), Some(c)),
         (_, [] | [_]) => {
@@ -369,6 +370,7 @@ fn expr(s: &Sexp) -> Result<Expr> {
         ("round", [a, places]) => build::round(Rounding::Places(places.number()?), expr(a)?),
         ("round-to-decimal", [a, scale]) => build::round(Rounding::Decimal(scale.number()?), expr(a)?),
         ("round-to-i64", [a]) => build::round(Rounding::Whole, expr(a)?),
+        ("sqrt", [a]) => build::round(Rounding::Root, expr(a)?),
         ("byte-length", [a]) => build::text_fn(TextFn::ByteLength, expr(a)?),
         ("lower", [a]) => build::text_fn(TextFn::Lower, expr(a)?),
         ("upper", [a]) => build::text_fn(TextFn::Upper, expr(a)?),
@@ -437,6 +439,7 @@ fn show(e: &Expr) -> String {
             Rounding::Places(places) => format!("(round {} {places})", show(a)),
             Rounding::Decimal(scale) => format!("(round-to-decimal {} {scale})", show(a)),
             Rounding::Whole => format!("(round-to-i64 {})", show(a)),
+            Rounding::Root => format!("(sqrt {})", show(a)),
         },
         Expr::FromText(r, a) => {
             let attempt = if r.strict { "" } else { "try-" };
@@ -551,6 +554,7 @@ fn show_node(n: &Node, indent: usize, o: &mut String) {
                     WindowFunc::RowNumber => ("row-number".into(), None),
                     WindowFunc::Rank => ("rank".into(), None),
                     WindowFunc::DenseRank => ("dense-rank".into(), None),
+                    WindowFunc::Collect => ("collect".into(), None),
                     WindowFunc::Lag(n) => ("lag".into(), Some(n)),
                     WindowFunc::Lead(n) => ("lead".into(), Some(n)),
                     WindowFunc::Aggregate(f) => (f.name().to_string(), None),

@@ -245,7 +245,7 @@ impl Reading {
     }
 }
 
-/// How an f64 loses decimal places. The results are those of DuckDB.
+/// How an f64 loses decimal places, with the results of DuckDB, or its square root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Rounding {
     /// To an f64 with so many places, at most `decimal::MAX_SCALE`. What counts is the exact value,
@@ -255,11 +255,13 @@ pub enum Rounding {
     Decimal(u8),
     /// To an i64, a half to the even one.
     Whole,
+    /// The square root, NaN for negative numbers. Never fails.
+    Root,
 }
 
 impl Rounding {
     pub fn output(self) -> DataType {
-        if matches!(self, Rounding::Places(_)) { DataType::Float64 } else { DataType::Int64 }
+        if matches!(self, Rounding::Places(_) | Rounding::Root) { DataType::Float64 } else { DataType::Int64 }
     }
     pub fn can_fail(self) -> bool {
         self.output() == DataType::Int64
@@ -268,6 +270,7 @@ impl Rounding {
     pub fn apply(self, x: f64) -> Result<Value> {
         let whole = match self {
             Rounding::Places(places) => return Ok(Value::Float64(to_places(x, places))),
+            Rounding::Root => return Ok(Value::Float64(x.sqrt())),
             Rounding::Decimal(places) => (x * decimal::power(places) as f64).round(),
             Rounding::Whole => x.round_ties_even(),
         };

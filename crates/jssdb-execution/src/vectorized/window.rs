@@ -27,6 +27,8 @@ enum Output {
     Floats(Vec<f64>, Vec<bool>),
     /// The values of the argument in other rows, or `NONE`.
     Pick(Vec<usize>),
+    /// Not computed yet, since it can need much memory.
+    Texts,
 }
 
 impl<'a> Exec<'a> {
@@ -73,8 +75,12 @@ impl<'a> Exec<'a> {
                 let range = at..at + c.len;
                 at = range.end;
                 held[i].add(c.len * Gathered::width(Some(ty.unwrap_or(DataType::Int64))))?;
-                let v = input.vector(&values, w, ty, range);
-                held[i].add(if matches!(v.data, Data::Str(_) | Data::Flat(..)) { v.bytes() } else { 0 })?;
+                let v = if matches!(values, Output::Texts) {
+                    input.collected(w.arg.expect("validated argument"), range, &mut held[i], self.cancel)?
+                } else {
+                    input.vector(&values, w, ty, range)
+                };
+                held[i].add(if !matches!(values, Output::Texts) && matches!(v.data, Data::Str(_) | Data::Flat(..)) { v.bytes() } else { 0 })?;
                 columns[i].push(v);
             }
         }
@@ -160,6 +166,7 @@ impl<'c, 'a> Sorted<'c, 'a> {
             WindowFunc::Aggregate(f) => self.aggregate(f, w.arg, true, cancel),
             WindowFunc::Running(f) => self.aggregate(f, w.arg, false, cancel),
             WindowFunc::Framed(f, frame) => self.framed(f, w.arg, frame, order, cancel),
+            WindowFunc::Collect => Ok(Output::Texts),
         }
     }
 
@@ -457,6 +464,38 @@ impl<'c, 'a> Sorted<'c, 'a> {
         Ok(Output::Ints(out, some))
     }
 
+    /// The texts of each partition in its first row, for the rows of one chunk.
+    fn collected(&self, column: usize, range: Range<usize>, held: &mut Held, cancel: &Cancel) -> Result<Vector<'static>> {
+        // Rows without a new partition get an empty text and are NULL.
+        let (mut offsets, mut bytes) = (Vec::with_capacity(range.len() + 1), String::new());
+        let mut some = Vec::with_capacity(range.len());
+        offsets.push(0);
+        for first in range {
+            cancel.check_at(first)?;
+            let part = if self.starts[first] & PARTITION != 0 { first..self.end(first, PARTITION) } else { first..first };
+            let texts = || part.clone().filter_map(|i| self.value(i, column)).map(|(d, i)| d.text(i));
+            // Accounted for before it is copied.
+            let (mut len, mut any) = (0, false);
+            for (i, s) in texts().enumerate() {
+                cancel.check_at(i)?;
+                (len, any) = (len + s.len(), true);
+            }
+            if len > bytes.capacity() - bytes.len() {
+                let more = len.max(bytes.len());
+                held.add(more)?;
+                bytes.reserve_exact(more);
+            }
+            for (i, s) in texts().enumerate() {
+                cancel.check_at(i)?;
+                bytes.push_str(s);
+            }
+            offsets.push(bytes.len());
+            some.push(any);
+        }
+        let valid = some.contains(&false).then(|| k::pack(some.len(), |i| some[i]).into());
+        Ok(Vector { data: Flat { offsets, bytes }.into(), valid })
+    }
+
     /// The part of a result that belongs to the rows of one chunk.
     fn vector(&self, all: &Output, w: &Windowed, ty: Option<DataType>, range: Range<usize>) -> Vector<'a> {
         let bits = |some: &[bool]| {
@@ -467,6 +506,7 @@ impl<'c, 'a> Sorted<'c, 'a> {
             Output::Int(v) => Vector { data: Data::I64(v[range].to_vec().into()), valid: None },
             Output::Ints(v, some) => Vector { data: Data::I64(v[range.clone()].to_vec().into()), valid: bits(some) },
             Output::Floats(v, some) => Vector { data: Data::F64(v[range.clone()].to_vec().into()), valid: bits(some) },
+            Output::Texts => unreachable!("collected apart"),
             Output::Pick(from) => {
                 let from = &from[range.clone()];
                 // Any row will do where there is no value.

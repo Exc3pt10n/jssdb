@@ -34,7 +34,7 @@ fn sample() -> Plan {
             ("i", from_text(Reading { ty: Int64, meaning: Meaning::Date, strict: false }, col(2))),
             ("j", from_text(Reading { ty: Int64, meaning: Meaning::Timestamp, strict: true }, col(2))),
             ("k", from_text(Reading { ty: Int64, meaning: Meaning::Plain, strict: false }, col(2))),
-            ("o", round(Rounding::Places(2), to_f64(round(Rounding::Decimal(18), to_f64(round(Rounding::Whole, float(1.5))))))),
+            ("o", round(Rounding::Places(2), round(Rounding::Root, to_f64(round(Rounding::Decimal(18), to_f64(round(Rounding::Whole, float(1.5)))))))),
             ("p", text_fn(TextFn::pad(true, 5, "0é").unwrap(), text_fn(TextFn::pad(false, 3, "\"").unwrap(), col(2)))),
             ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::Substring { skip: 1, take: 300 }, col(2)))),
             ("r", text_fn(TextFn::ByteLength, text_fn(TextFn::replace("(a+)b", "\\1\n").unwrap(), col(2)))),
@@ -50,6 +50,7 @@ fn sample() -> Plan {
             Windowed { name: "w4".into(), func: WindowFunc::Framed(FrameFunc::Aggregate(AggFunc::Count), Frame { unit: FrameUnit::Rows, from: Edge::First, to: Edge::Near(i64::MIN) }), arg: None },
             Windowed { name: "w5".into(), func: WindowFunc::Framed(FrameFunc::Last(true), Frame { unit: FrameUnit::Range, from: Edge::Near(0), to: Edge::Last }), arg: Some(1) },
             Windowed { name: "w6".into(), func: WindowFunc::Framed(FrameFunc::Nth(3), Frame { unit: FrameUnit::Groups, from: Edge::Near(i64::MAX), to: Edge::Near(0) }), arg: Some(0) },
+            Windowed { name: "w7".into(), func: WindowFunc::Collect, arg: Some(0) },
         ])
         .sort(vec![key])
         .slice(2, 3)
@@ -91,6 +92,7 @@ fn validator_rejects_bad_plans() {
     assert!(rejects(w(WindowFunc::Lag(1), Some(3))).contains("argument out of range"));
     assert!(rejects(w(WindowFunc::Lag(1), None)).contains("needs an argument"));
     assert!(rejects(w(WindowFunc::Rank, Some(0))).contains("no argument"));
+    assert!(rejects(w(WindowFunc::Collect, Some(0))).contains("only utf8"));
     let like = || text_fn(TextFn::like("a"), col(0));
     assert!(rejects(s().filter(like())).contains("needs utf8"));
     assert!(rejects(s().project(vec![("x", if_else(boolean(true), col(0), col(1)))])).contains("equal types"));

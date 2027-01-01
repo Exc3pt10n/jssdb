@@ -1,4 +1,4 @@
-use crate::parser::{Ast, Distance, Edge, Func, Input, Item, Join, Kind, Order, Recursive, Select, Share, Source, Window, WindowCall, clip, for_each_column, parse_select};
+use crate::parser::{Ast, Directions, Distance, Edge, Func, Input, Item, Join, Kind, Order, Recursive, Select, Share, Source, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
 use crate::lexer::lex;
@@ -443,6 +443,50 @@ fn best(keys: &[(String, Expr)], (value, ty): (Expr, Type), func: Func, by: Opti
     }
     let exprs = columns().chain([(name.clone(), build::col(n))]).collect();
     Node::Project { exprs, input: first.into() }
+}
+
+/// For each group how far its values are from their mean: the squares of the distances, added up. Yields the keys
+/// and then `name`, NULL without values.
+///
+/// Subtracting the mean first keeps the digits that large numbers close to each other differ in.
+fn squares(keys: &[(String, Expr)], value: Expr, name: String, input: Node) -> Node {
+    use build::{arith, cmp, col, float, if_else};
+    let n = keys.len();
+    let call = |name: &str, func| Windowed { name: name.into(), func: WindowFunc::Aggregate(func), arg: Some(n) };
+    let exprs = keys.iter().cloned().chain([("value".to_string(), value)]).collect();
+    let totals = Node::Project { exprs, input: input.into() }
+        .window(&(0..n).collect::<Vec<_>>(), vec![], vec![call("sum", AggFunc::Sum), call("count", AggFunc::Count)]);
+    let keep: Vec<_> = (0..n).map(|i| (keys[i].0.clone(), col(i))).collect();
+    let mean = arith(ArithOp::Div, col(n + 1), build::to_f64(col(n + 2)));
+    let far = keep.iter().cloned().chain([("far".to_string(), arith(ArithOp::Sub, col(n), mean))]).collect();
+    let sum = |name: &str, arg| Aggregate { name: name.into(), func: AggFunc::Sum, arg: Some(arg) };
+    let count = Aggregate { name: "count".into(), func: AggFunc::Count, arg: Some(col(n)) };
+    let aggs = vec![sum("squares", arith(ArithOp::Mul, col(n), col(n))), sum("rest", col(n)), count];
+    let found = Node::Aggregate { keys: keep.clone(), aggs, input: Node::Project { exprs: far, input: totals.into() }.into() };
+    // The mean is rounded, so the distances do not quite add up to 0. This takes out what that adds.
+    let rest = arith(ArithOp::Div, arith(ArithOp::Mul, col(n + 1), col(n + 1)), build::to_f64(col(n + 2)));
+    let exact = arith(ArithOp::Sub, col(n), rest);
+    let exprs = keep.into_iter().chain([(name, if_else(cmp(CmpOp::Lt, exact.clone(), float(0.0)), float(0.0), exact))]).collect();
+    Node::Project { exprs, input: found.into() }
+}
+
+/// For each group its texts one after the other, sorted by `order` and then by themselves, so that results do not
+/// change from run to run. Yields the keys and then `name`.
+fn collect(keys: &[(String, Expr)], text: Expr, order: Vec<Expr>, distinct: bool, to: Directions, name: String, input: Node) -> Node {
+    let n = keys.len();
+    let sorts = order.len();
+    let exprs = keys.iter().cloned().chain([("text".to_string(), text)]);
+    let exprs: Vec<_> = exprs.chain(order.into_iter().enumerate().map(|(i, e)| (format!("by{i}"), e))).collect();
+    let rows = match distinct {
+        true => Node::Aggregate { keys: exprs, aggs: vec![], input: input.into() },
+        false => Node::Project { exprs, input: input.into() },
+    };
+    let key = |i: usize| SortKey { column: n + 1 + i, descending: to.descending >> i & 1 == 1, nulls_first: to.nulls_first >> i & 1 == 1 };
+    let last = SortKey { column: n, descending: false, nulls_first: false };
+    let all = Windowed { name: "all".into(), func: WindowFunc::Collect, arg: Some(n) };
+    let together = rows.window(&(0..n).collect::<Vec<_>>(), (0..sorts).map(key).chain([last]).collect(), vec![all]);
+    let only = Aggregate { name, func: AggFunc::Max, arg: Some(build::col(n + 1 + sorts)) };
+    Node::Aggregate { keys: (0..n).map(|i| (keys[i].0.clone(), build::col(i))).collect(), aggs: vec![only], input: together.into() }
 }
 
 /// For each group the value at this share of its sorted values. Yields the keys and then `name`.
@@ -1079,6 +1123,8 @@ impl Compiler<'_> {
                     let values = Node::Aggregate { keys: by_value, aggs: vec![], input: input.clone().into() };
                     Node::Aggregate { keys: key_columns.clone(), aggs: vec![over], input: values.into() }
                 }
+                Func::Squares => squares(&own_keys, args.remove(0), name, input.clone()),
+                Func::Collect { distinct, order } => collect(&own_keys, args.remove(0), args, distinct, order, name, input.clone()),
                 Func::Quantile(share) => quantile(&own_keys, (args.remove(0), ty), share, name, input.clone()),
                 _ => {
                     let value = args.remove(0);
@@ -1986,6 +2032,14 @@ impl Compiler<'_> {
                     Some(t) => return semantic(pos, format!("ROUND needs a number, found {t}")),
                 }
             }
+            Kind::Sqrt(x) => {
+                let b = self.bind(x, ctx)?;
+                if let Some(t @ (Type::Utf8 | Type::Bool | Type::Date | Type::Timestamp)) = b.ty {
+                    return semantic(pos, format!("SQRT needs a number, found {t}"));
+                }
+                let b = self.cast(pos, b, Type::Float64)?;
+                Bound { expr: build::round(Rounding::Root, b.expr), size: b.size + 1, param: None, ..b }
+            }
             Kind::Stored(x, to) => {
                 let x = self.bind(x, ctx)?;
                 self.stored(pos, x, *to)?
@@ -2310,6 +2364,44 @@ impl Compiler<'_> {
                     return semantic(pos, m);
                 }
                 Ok(add(func, vec![to_f64(x).expr], Type::Float64))
+            }
+            Func::Spread { sample, root } => {
+                let x = bound.remove(0);
+                let places = match x.ty {
+                    Some(Type::Int64 | Type::Float64) => 0,
+                    Some(Type::Decimal(places)) => places,
+                    t => return semantic(pos, format!("a standard deviation or variance needs numbers, found {}", t.expect("typed"))),
+                };
+                let whole = Bound { ty: Some(if places > 0 { Type::Int64 } else { x.ty.expect("typed") }), ..x };
+                let (arg, count) = (to_f64(whole.clone()).expr, add(Func::Plain(AggFunc::Count), vec![whole.expr], Type::Int64));
+                let squares = add(Func::Squares, vec![arg], Type::Float64);
+                let by = if sample { build::arith(ArithOp::Sub, count.expr.clone(), build::int(1)) } else { count.expr.clone() };
+                let mut by = build::to_f64(by);
+                if places > 0 {
+                    let one = decimal::power(places) as f64;
+                    by = build::arith(ArithOp::Mul, by, build::float(one * one));
+                }
+                let mut value = build::arith(ArithOp::Div, squares.expr, by);
+                if root {
+                    value = build::round(Rounding::Root, value);
+                }
+                // One value says nothing about a sample.
+                let enough = build::cmp(CmpOp::Gt, count.expr, build::int(i64::from(sample)));
+                let expr = build::if_else(enough, value, null(Type::Float64));
+                Ok(Bound { expr, ty: Some(Type::Float64), fallible: false, size: 16, param: None })
+            }
+            Func::Collect { distinct, .. } => {
+                let args: Vec<_> = bound.into_iter().map(|b| b.expr).collect();
+                if distinct && !args[1..].is_empty() {
+                    let with_filter = if let Expr::If(_, x, _) = &args[0] { x } else { &args[0] };
+                    let Expr::Concat(_, text) = with_filter else { unreachable!("with a separator") };
+                    // The text of a number sorts in another way than the number, but each has only one.
+                    let own = matches!(&**text, Expr::ToText(_, x) if same(&**x, &args[1])) || same(&**text, &args[1]);
+                    if !own || args.len() > 2 {
+                        return semantic(pos, "with DISTINCT the values can only be sorted by themselves");
+                    }
+                }
+                Ok(add(func, args, Type::Utf8))
             }
             Func::ArgMax | Func::ArgMin | Func::Mode | Func::Quantile(_) => {
                 let ty = bound[0].ty.expect("typed");

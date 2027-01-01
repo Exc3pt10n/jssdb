@@ -239,7 +239,8 @@ impl Checker<'_> {
                         (RowNumber | Rank | DenseRank, Some(_)) => return bad("a ranking function has no argument"),
                         (Aggregate(AggFunc::Count) | Running(AggFunc::Count), _) => (DataType::Int64, false),
                         (_, None) => return bad("window function needs an argument"),
-                        (Lag(_) | Lead(_), Some((ty, _))) => (ty, true),
+                        (Collect, Some((ty, _))) if ty != DataType::Utf8 => return bad(format!("cannot collect {ty}, only utf8")),
+                        (Lag(_) | Lead(_) | Collect, Some((ty, _))) => (ty, true),
                         (Aggregate(AggFunc::Sum) | Running(AggFunc::Sum) | Framed(FrameFunc::Aggregate(AggFunc::Sum), _), Some((ty @ (DataType::Bool | DataType::Utf8), _))) => {
                             return bad(format!("cannot sum {ty}"));
                         }
@@ -358,7 +359,7 @@ impl Checker<'_> {
             Expr::Round(Rounding::Places(p) | Rounding::Decimal(p), _) if *p > MAX_SCALE => return bad("too many decimal places"),
             Expr::Round(r, a) => match sub(a)? {
                 (DataType::Float64, n) => (r.output(), n),
-                (t, _) => return bad(format!("rounding needs f64, found {t}")),
+                (t, _) => return bad(format!("rounding and square roots need f64, found {t}")),
             },
             Expr::Text(f, a) => match sub(a)? {
                 (DataType::Utf8, n) => (f.output(), n),
