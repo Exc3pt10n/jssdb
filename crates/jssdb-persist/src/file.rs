@@ -9,7 +9,7 @@ use jssdb_storage::{Column, ColumnData, Dictionary, LoadError, Rows, Source, Tab
 use jssdb_types::DataType;
 use std::collections::VecDeque;
 use std::io::{self, Read};
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -38,6 +38,23 @@ pub(crate) struct TableFile {
 }
 
 type Recent = VecDeque<((u64, usize), Arc<Vec<u8>>)>;
+
+/// Some bytes of a file that were checked.
+enum Piece {
+    Within(Arc<Vec<u8>>, Range<usize>),
+    /// From more than one block.
+    Joined(Vec<u8>),
+}
+
+impl Deref for Piece {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Piece::Within(block, part) => &block[part.clone()],
+            Piece::Joined(bytes) => bytes,
+        }
+    }
+}
 
 /// Blocks that were read and checked last, for all files. Pieces of a column are smaller than a block, and
 /// several columns are read in turn.
@@ -230,7 +247,7 @@ impl TableFile {
         let index = self.index(column)?;
         let (first, last) = (rows.start / ZONE_ROWS, rows.end.div_ceil(ZONE_ROWS).max(rows.start / ZONE_ROWS));
         let start = first * ZONE_ROWS;
-        let mut all = Pieces::new(field.ty, l.is_encoded(), 0, 0)?;
+        let mut all = Pieces::reusing(field.ty, l.is_encoded())?;
         for i in first..last {
             let (from, to) = (index.ends[i], index.ends[i + 1]);
             let bytes = self.bytes_at(self.places[column] + from, to - from)?;
@@ -247,41 +264,45 @@ impl TableFile {
     }
 
     /// Some bytes, for reading in pieces.
-    fn bytes_at(&self, at: u64, len: u64) -> Result<Vec<u8>> {
+    fn bytes_at(&self, at: u64, len: u64) -> Result<Piece> {
         // The caller stays within a column, whose size was compared with that of the file.
+        let from = (at % BLOCK as u64) as usize;
+        if len > 0 && from as u64 + len <= BLOCK as u64 {
+            return Ok(Piece::Within(self.block((at / BLOCK as u64) as usize)?, from..from + len as usize));
+        }
         let mut out = Vec::with_capacity(len as usize);
         let (mut at, end) = (at, at + len);
         while at < end {
-            let i = (at / BLOCK as u64) as usize;
-            let known = {
-                let mut all = recent();
-                let place = all.iter().position(|(k, _)| *k == (self.number, i));
-                place.and_then(|p| all.remove(p)).map(|e| {
-                    let block = e.1.clone();
-                    all.push_back(e);
-                    block
-                })
-            };
-            let block = match known {
-                Some(b) => b,
-                None => {
-                    let mut b = Vec::new();
-                    self.read_block(i, &mut b)?;
-                    let b = Arc::new(b);
-                    let mut all = recent();
-                    all.push_back(((self.number, i), b.clone()));
-                    if all.len() > MAX_RECENT {
-                        all.pop_front();
-                    }
-                    b
-                }
-            };
+            let block = self.block((at / BLOCK as u64) as usize)?;
             let from = (at % BLOCK as u64) as usize;
             let part = &block[from..block.len().min(from + (end - at) as usize)];
             out.extend_from_slice(part);
             at += part.len() as u64;
         }
-        Ok(out)
+        Ok(Piece::Joined(out))
+    }
+
+    /// A block that was checked, from those that were read last if it is there.
+    fn block(&self, i: usize) -> Result<Arc<Vec<u8>>> {
+        let mut all = recent();
+        if let Some(e) = all.iter().position(|(k, _)| *k == (self.number, i)).and_then(|p| all.remove(p)) {
+            let block = e.1.clone();
+            all.push_back(e);
+            return Ok(block);
+        }
+        // The new block takes the memory of the oldest, unless that is being read.
+        let oldest = if all.len() >= MAX_RECENT { all.pop_front() } else { None };
+        drop(all);
+        let mut b = oldest.and_then(|(_, b)| Arc::try_unwrap(b).ok()).unwrap_or_default();
+        self.read_block(i, &mut b)?;
+        let b = Arc::new(b);
+        let mut all = recent();
+        all.push_back(((self.number, i), b.clone()));
+        // Others may have added some meanwhile.
+        if all.len() > MAX_RECENT {
+            all.pop_front();
+        }
+        Ok(b)
     }
 
     /// Where the values of a column start, behind the validity.
@@ -351,7 +372,7 @@ impl TableFile {
                     return format::corrupt("invalid text offsets");
                 }
                 let bytes = self.bytes_at(at + 8 * (self.entry.rows + 1) + first, last - first)?;
-                let Ok(bytes) = String::from_utf8(bytes) else { return format::corrupt("text is not utf8") };
+                let Ok(bytes) = String::from_utf8(bytes.to_vec()) else { return format::corrupt("text is not utf8") };
                 let offsets: Vec<usize> = ends.iter().map(|e| (e - first) as usize).collect();
                 ColumnData::Utf8 { offsets: offsets.into(), bytes: bytes.into() }
             }
