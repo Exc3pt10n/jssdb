@@ -481,7 +481,7 @@ replaceable without losing an acknowledged operation. Stretches of 1, 30 and 100
 place of a log and had to cost exactly the entries they touch. Removing and changing rows is part of all
 these histories. Logs with such entries were also damaged at random, and the result compared with
 the rows that follow from the intact entries alone. These tests cover
-tables that are read at once and ones that are read on demand. No test cut the power of a real machine, and only NTFS on Windows was used.
+tables that are read at once and ones that are read on demand. No test cut the power of a real machine. The file systems were NTFS on Windows and those of Linux containers, [also when full](running-on-a-server.md#when-the-disk-is-full).
 
 `cargo run --release -p jssdb-persist --example measure -- NEW_DIR` measures create, append,
 checkpoint and open.

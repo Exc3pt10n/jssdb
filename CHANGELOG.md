@@ -20,6 +20,7 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - Mit `jssdb app wiederherstellen ... --zeitpunkt` zurück zu einem gewählten Zeitpunkt. `jssdb app staende` zeigt, welche es gibt, und `jssdb app probe` probiert eine Sicherung aus, ohne etwas zu ändern.
 - Nachricht per Mail oder Teams, wenn eine Sicherung scheitert, eine Tabelle beschädigt ist, die Platte fast voll ist oder das Zertifikat bald abläuft, und noch eine, wenn es vorbei ist.
 - Überwachung von außen: `/health` sagt, ob alles in Ordnung ist, `/metrics` liefert Messwerte für Prometheus. Regeln dafür liegen im Linux-Paket.
+- [Notfallhandbuch](docs/handbuch/notfall.md) für Ausfall, Schaden, Umzug und Update, und eine [Prüfliste für den ersten Piloten](docs/handbuch/pilot.md).
 - Paket für Linux-Server: Installieren, Aktualisieren und Zurückgehen mit je einem Befehl.
 - Neue Dateien im Browser oder mit `jssdb app hochladen` auf den Server bringen, mit Vorschau.
 - **Verwaltung** im Browser für die Rolle `alles`: Nutzer anlegen, Rollen zuteilen, neue Passwörter vergeben, dazu Zustand des Servers, Sicherungen und ausgelieferte Stände. Vor jeder Änderung an Nutzern fragt sie noch einmal nach dem Passwort.
