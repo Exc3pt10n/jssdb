@@ -71,7 +71,7 @@ cd jssdb-server-*/
 /usr/local/sbin/jssdb-server projekt verkauf
 ```
 
-Der letzte Befehl legt das Projekt an, nennt das Passwort des ersten Nutzers und startet die Seite. **Erreichbar ist sie zuerst nur auf dem Server selbst.** Für andere Rechner trägst du Zertifikat und Port in `/etc/jssdb/verkauf.conf` ein, das Beispiel steht schon darin. Dein Modell bringst du danach mit [`ausliefern`](#ein-modell-ausliefern) dorthin.
+Der letzte Befehl legt das Projekt an, nennt das Passwort des ersten Nutzers und startet die Seite. **Erreichbar ist sie zuerst nur auf dem Server selbst.** Für andere Rechner trägst du Zertifikat und Port in `/etc/jssdb/verkauf.conf` ein, das Beispiel steht schon darin. Das Konto `jssdb` muss beide Dateien [lesen dürfen](pc-und-server.md#einmal-den-server-vorbereiten). Dein Modell bringst du danach mit [`ausliefern`](#ein-modell-ausliefern) dorthin.
 
 - **Befehle für ein Projekt auf dem Server** beginnen mit `jssdb-server app`, zum Beispiel `jssdb-server app nutzer verkauf anna --rollen vertrieb`. So laufen sie unter dem richtigen Konto.
 - **Aktualisieren:** im Ordner der neuen Version wieder `./jssdb-server installieren`. Vorher wird jedes Projekt gesichert. Startet eines mit der neuen Version nicht, kommt die alte von selbst zurück.
@@ -121,7 +121,7 @@ Für Entra ID gibt es eine [Anleitung mit allen Schritten](../anmeldung-entra.md
 
 ## Ein Modell ausliefern
 
-Gebaut wird auf einem anderen Rechner als dem, auf dem alle arbeiten. Das Projekt liegt in Git, und ausgeliefert wird der letzte Commit:
+Gebaut wird auf einem anderen Rechner als dem, auf dem alle arbeiten. Den ganzen Weg, auch zu mehreren, zeigt [Auf dem PC entwickeln, auf dem Server arbeiten](pc-und-server.md). Das Projekt liegt in Git, und ausgeliefert wird der letzte Commit:
 
 ```sh
 jssdb app ausliefern verkauf https://server.firma.de --nutzer chef
@@ -133,7 +133,7 @@ Der Befehl fragt nach dem Passwort. Der Server prüft das Modell, rechnet es mit
 jssdb app ausliefern verkauf https://server.firma.de --nutzer chef --ja 19f229e479112b4f
 ```
 
-Vorher macht der Server eine Sicherung. Dafür muss er mit `--sicherungen` laufen. Daten, Nutzer und Planwerte bleiben auf dem Server, übertragen wird nur das Modell. Scheitert der Lauf, bleibt das alte Modell in Kraft.
+Vorher macht der Server eine Sicherung. Dafür muss er mit `--sicherungen` laufen. Daten, Nutzer und Planwerte bleiben auf dem Server, übertragen wird nur das Modell. Lieferungen legst du deshalb selbst auf den Server. Scheitert der Lauf, bleibt das alte Modell in Kraft.
 
 ## Testdaten auf den PC holen
 

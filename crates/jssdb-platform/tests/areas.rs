@@ -174,7 +174,7 @@ fn one_area_is_shipped_alone() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (options, project) = (Options { tls: None, backups: Some(f.0.join("vorher")) }, Project::read(&root).unwrap().0);
     std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, options));
-    let ship = |area: &str, agreed: Option<&str>| Client::new(&url, None)?.ship("chef", &password, "1", (&files(&here)?, Some(area)), agreed);
+    let ship = |area: &str, agreed: Option<&str>| Client::new(&url, None)?.ship(&here, ("chef", &password), "1", (&files(&here)?, Some(area)), agreed);
     let send = |area: &str| {
         let preview = ship(area, None).unwrap();
         let print = preview.rsplit("--ja ").next().unwrap().trim().to_string();

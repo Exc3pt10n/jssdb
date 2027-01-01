@@ -484,8 +484,9 @@ mod tests {
                 let head = (&mut c).lines().map(|l| l.unwrap().to_lowercase()).take_while(|l| !l.is_empty());
                 head.for_each(|l| length = l.strip_prefix("content-length: ").map_or(length, |n| n.parse().unwrap()));
                 c.by_ref().take(length).read_to_end(&mut Vec::new()).unwrap();
-                c.get_mut().write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
+                // Before the answer, or the sender may be done before this counts.
                 tell.send(()).unwrap();
+                c.get_mut().write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
             }
         });
         let mut sender = Sender::default();

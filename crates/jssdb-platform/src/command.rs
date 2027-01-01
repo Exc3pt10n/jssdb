@@ -491,7 +491,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             let (version, files) = (ship::version(root)?, ship::files(root)?);
             let login = login.ok_or("es fehlt --nutzer NAME, jemand mit der Rolle 'alles' auf dem Server")?;
             let password = ask_password(&login)?;
-            say(out, client.ship(&login, &password, &version, (&files, area.as_deref()), agreed.as_deref())?.trim_end())
+            say(out, client.ship(root, (&login, &password), &version, (&files, area.as_deref()), agreed.as_deref())?.trim_end())
         }
         ["testdaten", project] => {
             let mut store = open(&existing(&database(project))?)?;
