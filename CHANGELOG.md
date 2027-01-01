@@ -30,6 +30,9 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - Vorschau, bevor eine Excel-Datei in eine Planung übernommen wird.
 - `vorschlag` übersetzt Namen in einer Datei in die Schlüssel der Stammdaten und fragt bei ähnlichen Namen nach, auch bei Tippfehlern wie „Bäckerei Hansn“.
 - Hinweis auf der Seite, wenn es eine neuere Version gibt, für die Rolle `alles`. Installiert wird nichts von selbst. `--ohne-versionshinweis` schaltet ihn ab.
+- Alles über eine Person finden, als Excel-Datei herausgeben und löschen: `jssdb app person`. Auch aus Rohdaten, Planungen, Lieferdateien und dem Protokoll, aus laufenden Sicherungen nach 14 Tagen. Das Handbuch sagt, [was das nicht erreicht](docs/handbuch/betreiben.md#was-das-löschen-nicht-erreicht).
+- Im Protokoll stehen jetzt auch Anmeldungen, falsche Passwörter, Exporte und was verweigert wurde, ein Jahr lang.
+- Änderungen am Protokoll fallen auf (`jssdb app protokoll ... --pruefen`), und jede Zeile lässt sich an ein anderes System weitergeben (Syslog über TLS).
 - `jssdb app einrichten` zeigt, was nach einem Wiederherstellen noch fehlt. Das Firmenkonto lässt sich mit Fragen einrichten.
 - Warnung, wenn eine Lieferung frühere Zeilen wiederholt, und wenn ein Ausliefern die Änderung eines anderen rückgängig machen würde.
 - [Sicherheit der Plattform](docs/security.md): was geprüft ist, bekannte Lücken, Unterlagen für externe Tester (Englisch).

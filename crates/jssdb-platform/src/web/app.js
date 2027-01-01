@@ -734,7 +734,7 @@ async function showRelease(area, mine) {
   if (mine === turn) show(first);
 }
 
-const ABOUT = [["alle", "Alles"], ["rechte", "Rechte"], ["modell", "Modell"], ["daten", "Daten"], ["planung", "Planung"]];
+const ABOUT = [["alle", "Alles"], ["rechte", "Rechte"], ["modell", "Modell"], ["daten", "Daten"], ["planung", "Planung"], ["zugriff", "Zugriffe"]];
 
 /** Who changed what and when, the newest first. */
 async function showProtocol(kind, mine) {
@@ -755,7 +755,7 @@ async function showProtocol(kind, mine) {
   more.addEventListener("click", () => attempt(load));
   const select = el("select", {}, ...ABOUT.map(([n, label]) => el("option", { value: n, textContent: label, selected: n === kind })));
   select.addEventListener("change", () => { location.hash = address("protokoll", select.value); });
-  $("hinweis").textContent = "Wer wann Rechte, Modell und Daten geändert hat. Hier lässt es sich nicht ändern.";
+  $("hinweis").textContent = kind === "zugriff" ? "Wer sich wann angemeldet oder Daten als Datei gespeichert hat, und was abgelehnt wurde." : "Wer wann Rechte, Modell und Daten geändert hat. Hier lässt es sich nicht ändern. Anmeldungen und Exporte stehen unter 'Zugriffe'.";
   $("aktionen").replaceChildren(el("label", {}, "Zeigen ", select));
   await load();
   if (mine !== turn) return;

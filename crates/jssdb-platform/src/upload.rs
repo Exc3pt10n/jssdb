@@ -88,6 +88,12 @@ impl Uploads {
         gone.iter().for_each(|id| self.remove(id));
     }
 
+    /// Take away everything that waits.
+    pub fn clear(&self) {
+        let all: Vec<String> = self.files().keys().cloned().collect();
+        all.iter().for_each(|id| self.remove(id));
+    }
+
     fn remove(&self, id: &str) {
         let mut files = self.files();
         if let Some(w) = files.remove(id) {

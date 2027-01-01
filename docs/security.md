@@ -126,16 +126,19 @@ TLS 1.2 and 1.3 with AES-GCM or ChaCha20-Poly1305, always with forward secrecy, 
 | Internal | Names of people, the log, the model | Names beside plans and comments for who sees these, the log only for the role `alles` |
 | Public | The program and the page before signing in | |
 
-Which of your data is personal only you know. They stay until you delete them. Deleting everything about one person in one step does not exist yet.
+Which of your data is personal only you know. They stay until you delete them. `jssdb app person` [finds, hands out and deletes](platform.md#the-data-of-one-person) what belongs to one person, and that section says what it does not reach.
 
 ## Logs
 
 | Log | Contains | Who can read it | Kept |
 |---|---|---|---|
 | `zugang/protokoll.jsonl`, one JSON object per line, time in UTC | [Who changed what](platform.md#who-changed-what) | role `alles` on the page; the user of the service | for ever |
+| `zugang/zugriffe.jsonl`, the same way | Signing in and out, wrong passwords of users that exist, exports, and what was refused | the same | 365 days, or as set |
 | Output of the service (journal, or a file in Windows) | Failed backups, damage, trouble with the directory, crashes | administrators of the server | as set there |
 
-**Not in any log yet:** signing in, wrong passwords, exports, and what was refused.
+Both are sealed line by line, and JSSDB [passes them on](platform.md#who-changed-what) to another system over TLS. Without that, whoever can write to the folder can also write a new chain. An export does not happen if it cannot be written down.
+
+**Not in any log:** who looked at which report, and what commands on the server itself only read.
 
 ## Risky parts
 
@@ -149,7 +152,7 @@ Which of your data is personal only you know. They stay until you delete them. D
 None of these lets somebody in who has no password. Ordered by weight:
 
 1. **No second factor for local users.** Use the sign-in of your company with one, and keep only the local administrator, with a long password.
-2. **Signing in, exports and refusals are not logged,** and logs are not sent to another system. Planned.
+2. **The log is only safe from the administrator of the server if it is [passed on](platform.md#who-changed-what).** That is off until you set it up.
 3. **Passwords of sources are readable for the user of the service.** Give JSSDB accounts that may only read what it needs.
 4. Sessions do not end when idle, and nobody sees a list of their sessions.
 5. A random first password is valid until the person changes it. Ask them to.

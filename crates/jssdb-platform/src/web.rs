@@ -25,7 +25,9 @@ use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_
 use crate::structure::Look;
 use crate::mqtt::Listeners;
 use crate::period::Period;
-use crate::protocol::{self, KINDS, Line};
+use crate::protocol::{self, KINDS, Line, Visits};
+use crate::forward::{self, Goal};
+use crate::person::{self, Asked};
 use crate::testdata;
 use crate::tls::Tls;
 use crate::upload::{self, Sent, Uploads};
@@ -36,7 +38,7 @@ use crate::openid::BACK;
 use crate::users::{Sessions, Users, user_name};
 use crate::tries::{Devices, From};
 use crate::visitors::{Visitor, Visitors};
-use crate::watch::{self, ANY_TIME, BACKUP, CERTIFICATE, CERTIFICATE_NEW, CERTIFICATE_URGENT, DATABASE, DISK, DISK_BACKUPS, DISK_SECOND, DISK_TEMPORARY, Folder, Health, POINTS, SECOND_BACKUP, Watch, WRITING};
+use crate::watch::{self, ANY_TIME, BACKUP, CERTIFICATE, CERTIFICATE_NEW, CERTIFICATE_URGENT, DATABASE, DISK, DISK_BACKUPS, DISK_SECOND, DISK_TEMPORARY, Folder, Health, POINTS, PROTOCOL, SECOND_BACKUP, Watch, WRITING};
 use jssdb_execution::{Gate, Pass};
 use jssdb_persist::Store;
 use jssdb_types::Cancel;
@@ -66,6 +68,9 @@ pub const LOAD: &str = "/api/einlesen";
 pub const UNKNOWN: &str = "das gibt es hier nicht";
 /// Where test data are fetched.
 pub const TESTS: &str = "/api/testdaten";
+/// Where everything about a person is found and deleted: `wer` as often as needed, `tun` is `zeigen`, `auskunft`, `loeschen` or
+/// `liste`, then `summen`, `leeren` and `zustimmung`.
+pub const PERSON: &str = "/api/person";
 /// Where files with data are sent to, in pieces.
 /// Show what of the running model can be released for the next server, and release it.
 pub const RELEASE: &str = "/api/stand";
@@ -89,6 +94,8 @@ const LOOK_AT_LOG: Duration = Duration::from_millis(500);
 /// How the platform runs on this computer. Nothing of it belongs to the model.
 #[derive(Default)]
 pub struct Options {
+    /// The folder of the database, if it is not in the project.
+    pub data: Option<PathBuf>,
     /// Encrypt connections.
     pub tls: Option<Tls>,
     /// Make a backup every day in this folder, and save there every few minutes what has changed.
@@ -118,6 +125,9 @@ const POINT_FAILURES: usize = 3;
 const POINT_LATE: i64 = 30 * 60 * 1_000_000;
 /// A backup may begin and take so much longer until somebody is told that there is none.
 const BACKUP_LATE: i64 = 3 * 60 * 60 * 1_000_000;
+
+/// People are told if another system has taken no lines of the protocol for so long, in microseconds.
+const PROTOCOL_LATE: i64 = 15 * 60 * 1_000_000;
 
 /// When something was done, and what went wrong.
 type Tried = Option<(i64, Result<(), String>)>;
@@ -193,6 +203,10 @@ impl App {
 }
 
 struct Web {
+    /// The folder of the database.
+    data: PathBuf,
+    /// Who comes and takes data along.
+    visits: Visits,
     app: Mutex<App>,
     addr: SocketAddr,
     /// The folder of the project.
@@ -249,7 +263,7 @@ pub const FOR_OTHERS: &str = "für andere Rechner braucht es ein Zertifikat (--z
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
     jssdb_hardware::return_large_memory();
     let addr = listener.local_addr()?;
-    let Options { tls, backups, second_backup, least_room } = options;
+    let Options { data, tls, backups, second_backup, least_room } = options;
     let start = now();
     let mut store = store;
     let verify = store.verifier();
@@ -257,6 +271,16 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let invalid = |e: String| std::io::Error::other(e);
     let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
     protocol::model(&root, &protocol::model_files(&root), &user(), "Start").map_err(invalid)?;
+    let data = data.unwrap_or_else(|| root.join(crate::backup::DATABASE));
+    {
+        // A deletion that was interrupted.
+        let mut app = app.lock().unwrap_or_else(PoisonError::into_inner);
+        let (p, db) = (app.project.clone(), app.store.database().clone());
+        // People can still work. Only loading has to wait, see `finish_deletion`.
+        if let Err(e) = person::finish(&p, &data, db, &user(), &mut || app.store.checkpoint().map(drop).map_err(|e| e.to_string())) {
+            eprintln!("Löschen einer Person: {e}");
+        }
+    }
     let users = Users::of(&root);
     let closed = users.read().map_err(invalid)?.is_some();
     company::prepare(&root, &user()).map_err(invalid)?;
@@ -286,7 +310,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
         [CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW].iter().for_each(|c| watch.expect(*c, ANY_TIME));
     }
     watch::expect_rooms(&watch, &folders);
-    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -308,6 +332,8 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     }
     let verifier = web.clone();
     std::thread::Builder::new().spawn(move || verifier.keep_verifying(verify))?;
+    let forwarder = web.clone();
+    std::thread::Builder::new().spawn(move || forwarder.keep_forwarding())?;
     let beater = web.clone();
     std::thread::Builder::new().spawn(move || beater.keep_beating())?;
     let measurer = web.clone();
@@ -431,11 +457,15 @@ impl Web {
 
     /// Fold the log if it is long, and has at least `from` bytes. Everybody goes on working while the files are written.
     fn fold(&self, from: u64) -> Result<bool, String> {
+        self.fold_if(|store| store.log_bytes() >= from && is_log_long(store))
+    }
+
+    fn fold_if(&self, wanted: impl Fn(&Store) -> bool) -> Result<bool, String> {
         let _folding = self.folding.lock().unwrap_or_else(PoisonError::into_inner);
         let begun = {
             let mut app = self.app();
             let store = &mut app.store;
-            if store.has_failed() || store.log_bytes() < from || !is_log_long(store) {
+            if store.has_failed() || !wanted(store) {
                 return Ok(false);
             }
             store.begin_checkpoint()
@@ -717,6 +747,46 @@ impl Web {
         }
     }
 
+    /// Pass the protocol on to another system, if there is one.
+    fn keep_forwarding(&self) {
+        let mut sender = forward::Sender::new(&self.root);
+        // Where to, and since when nothing arrives there.
+        let (mut to, mut failing): (Option<Goal>, Option<i64>) = (None, None);
+        loop {
+            let goal = Goal::read(&self.root);
+            let now_to = goal.as_ref().ok().cloned().flatten();
+            if now_to != to || goal.is_err() && failing.is_none() {
+                self.watch.forget(PROTOCOL);
+                if now_to.is_some() || goal.is_err() {
+                    self.watch.expect(PROTOCOL, PROTOCOL_LATE);
+                }
+                (to, failing) = (now_to, None);
+            }
+            let done = goal.and_then(|goal| {
+                let Some(goal) = goal else { return Ok(()) };
+                let db = self.app().store.database().clone();
+                let sent = catch_unwind(AssertUnwindSafe(|| load_own(&db).and_then(|()| sender.send(&goal, &db))));
+                sent.unwrap_or_else(|_| Err("Absturz".into())).map(drop)
+            });
+            match done {
+                Ok(()) => {
+                    failing = None;
+                    self.watch.fine(PROTOCOL, now());
+                }
+                Err(e) => {
+                    if failing.is_none() {
+                        eprintln!("Weitergabe des Protokolls: {e}");
+                    }
+                    let since = *failing.get_or_insert(now());
+                    if since + PROTOCOL_LATE < now() {
+                        self.watch.wrong(PROTOCOL, format!("Seit {} nimmt das andere System keine Zeilen des Protokolls an: {e}. Sie bleiben hier und gehen hinaus, sobald es wieder geht.", show_time(since)));
+                    }
+                }
+            }
+            std::thread::sleep(if failing.is_some() { 6 * TICK } else { TICK });
+        }
+    }
+
     /// Show that somebody can work with the tables. While a thread keeps them for itself this waits, and `/health` says so.
     fn keep_beating(&self) {
         let mut before = false;
@@ -876,6 +946,7 @@ impl Web {
     fn run(&self, why: &str, user: &str, load: Load) -> Result<Vec<String>, String> {
         let reason = &reason(why, load);
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        self.finish_deletion(user)?;
         let root = self.app().project.root.clone();
         let begin = now();
         let (progress, _shown) = self.show(begin, reason, user);
@@ -971,6 +1042,7 @@ impl Web {
         }
         let mut new = ship::received(sent)?;
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        self.finish_deletion(&self.user)?;
         let root = self.app().project.root.clone();
         let old = ship::files(&root)?;
         let stage = ship::stage(&root);
@@ -1275,6 +1347,95 @@ impl Web {
         Ok(data)
     }
 
+    /// Finish deleting somebody, also if that failed before. The caller holds `running`.
+    fn finish_deletion(&self, user: &str) -> Result<(), String> {
+        let (p, db) = {
+            let app = self.app();
+            (app.project.clone(), app.store.database().clone())
+        };
+        if !person::is_unfinished(&p)? {
+            return Ok(());
+        }
+        self.uploads.clear();
+        person::finish(&p, &self.data, db, user, &mut || {
+            self.fold_if(|_| true)?;
+            if self.app().store.has_failed() { Err("die Datenbank kann gerade nicht speichern".into()) } else { Ok(()) }
+        })
+    }
+
+    /// Find, hand out or delete what there is about a person.
+    fn someone(&self, r: &Request, person: &Person) -> Result<String, String> {
+        let user = person.name.as_str();
+        let (p, db) = {
+            let app = self.app();
+            (app.project.clone(), app.store.database().clone())
+        };
+        let what = r.value("tun").unwrap_or("zeigen");
+        if what == "liste" {
+            return person::list(&p);
+        }
+        let all = |name: &str| r.values.iter().filter(|(n, _)| n == name).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        let mut asked = Asked::parse(&p, &all("wer"))?;
+        asked.sums = r.value("summen") == Some("ja");
+        asked.empty = all("leeren").into_iter().map(String::from).collect();
+        // Who it was is not said, or it would have to be deleted there again.
+        let by = asked.keys.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join(", ");
+        let note = |what: &str| self.visits.note(user, &format!("{what}{}", if by.is_empty() { String::new() } else { format!(", nach {by}") }));
+        if what != "loeschen" {
+            let mut known = person::find(&p, &db, &asked)?;
+            if person::is_unfinished(&p)? {
+                known.warn("das Löschen einer anderen Person ist noch nicht zu Ende. Es geht beim nächsten Laden weiter".into());
+            }
+            note(if what == "auskunft" { "Auskunft über eine Person geholt" } else { "Nach einer Person gesucht" })?;
+            return Ok(if what == "auskunft" { known.to_json().to_string() } else { known.show() });
+        }
+        // This cannot be undone, so a page that somebody has left open is not enough.
+        if r.value("zustimmung").is_some() {
+            if person.company {
+                return Err("löschen kann Personen nur, wer mit einem eigenen Passwort von JSSDB angemeldet ist, nicht mit dem Firmenkonto".into());
+            }
+            self.sessions.confirm(&self.users.read()?.unwrap_or_default(), user, r.value("passwort").unwrap_or("")).map_err(|e| {
+                self.visits.refused(user, &format!("Löschen einer Person abgelehnt: {e}"));
+                if e == crate::users::WRONG { "dein Passwort stimmt nicht".into() } else { e }
+            })?;
+        }
+        let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        drop((p, db));
+        self.finish_deletion(user)?;
+        loop {
+            let (p, db) = {
+                let app = self.app();
+                (app.project.clone(), app.store.database().clone())
+            };
+            let ready = person::prepare(&p, &db, &asked, user)?;
+            let Some(agreed) = r.value("zustimmung") else {
+                return Ok(format!("Noch ist nichts geändert.\n{}Das lässt sich nicht zurücknehmen. Zum Löschen denselben Befehl mit: --ja {}", ready.text, ready.print));
+            };
+            if agreed != ready.print {
+                return Err("seit der Vorschau haben sich die Daten geändert. Sieh dir die Vorschau noch einmal an".into());
+            }
+            drop(db);
+            {
+                let mut app = self.app_with_room();
+                if !ready.fits(app.store.database()) {
+                    continue;
+                }
+                let _storing = self.watch.storing();
+                ready.store(&p, &mut app.store)?;
+                app.renew();
+                app.undo.clear();
+            }
+            self.answers.clear();
+            self.finish_deletion(user)?;
+            jssdb_hardware::give_back_memory();
+            // So that older backups know of it, too. The others get it with the next point.
+            if let Some(into) = &self.backups && let Err(e) = forget_old(&p.root, into) {
+                eprintln!("Sicherungen: {e}");
+            }
+            return person::done(&p, self.backups.is_some());
+        }
+    }
+
     fn converse(&self, visitor: &Arc<Visitor>) {
         // Whoever sends something else gets no answer, and errors here are theirs.
         let mut plain = Hurried::new(visitor.stream());
@@ -1353,8 +1514,12 @@ impl Web {
                 let token = match company {
                     Some(c) => self.sessions.enter_company(&users, &c, &from, name, password),
                     None => self.sessions.enter(&users, &from, name, password),
-                }.map_err(wrong)?;
+                }.map_err(|e| {
+                    self.turned_away(r, &users, name, &e);
+                    wrong(e)
+                })?;
                 let device = self.sessions.remember(&from, name).map_err(broken)?;
+                self.came(r, &token, "");
                 // The browser forgets the session that it had, so nobody would end it.
                 self.sessions.leave(r.cookie(&self.cookie()).unwrap_or(""));
                 headers = format!("Set-Cookie: {}={device}; Path=/; HttpOnly; SameSite=Strict; Max-Age=15552000{}\r\n", self.device_cookie(), self.secure());
@@ -1372,7 +1537,9 @@ impl Web {
             // People see these two as pages of their own, not the program in the browser.
             ("GET", GO | BACK) => return Ok(self.provider(r).unwrap_or_else(|e| page(&told(e)))),
             ("POST", "/api/abmelden") => {
-                self.sessions.leave(r.cookie(&self.cookie()).unwrap_or(""));
+                if let Some(name) = self.sessions.leave(r.cookie(&self.cookie()).unwrap_or("")) {
+                    self.visits.try_note(&name, "abgemeldet");
+                }
                 cookie = Some((self.cookie(), String::new()));
                 headers = "Clear-Site-Data: \"storage\"\r\n".into();
                 ("application/json", "{}".into())
@@ -1383,18 +1550,24 @@ impl Web {
                 return Ok(Response { status: "200 OK", kind: metrics::KIND, body: self.metrics()?.into_bytes(), cookie, headers: String::new() });
             }
             ("GET", "/api/export") => {
-                let (kind, body) = self.export(r, &self.person(r)?)?;
+                let person = self.person(r)?;
+                let (kind, body) = self.may_be_refused(r, &person, self.export(r, &person))?;
+                self.taken(r, &person, &format!("Bericht {} gespeichert als {}", value("name")?, value("format")?))?;
                 let headers = attachment(&format!("{}.{}", value("name")?, value("format")?));
                 return Ok(Response { status: "200 OK", kind, body, cookie, headers });
             }
             ("GET", "/api/aussortiert.xlsx") => {
-                let (_, db) = self.loader(&self.person(r)?)?;
+                let person = self.person(r)?;
+                let (_, db) = self.may_be_refused(r, &person, self.loader(&person))?;
                 let (rows, _) = set_aside(value("tabelle")?, 1_000_000, &db);
                 let body = export::aside_xlsx(&rows).map_err(|e| ("500 Internal Server Error", e))?;
+                self.taken(r, &person, &format!("Aussortierte Zeilen von {} gespeichert als xlsx", value("tabelle")?))?;
                 return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers: attachment("aussortiert.xlsx") });
             }
             ("GET", "/api/vorlage") => {
-                let body = self.form(r, &self.person(r)?)?;
+                let person = self.person(r)?;
+                let body = self.may_be_refused(r, &person, self.form(r, &person))?;
+                self.taken(r, &person, &format!("Planung {} gespeichert als xlsx", value("name")?))?;
                 let headers = attachment(&format!("{}.xlsx", value("name")?));
                 return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers });
             }
@@ -1406,11 +1579,52 @@ impl Web {
                 if r.method == "POST" {
                     drop(self.app_with_room());
                 }
-                self.answer_person(r, &person)?
+                self.may_be_refused(r, &person, self.answer_person(r, &person))?
             }
         };
         let body = String::into_bytes(body);
         Ok(Response { status: "200 OK", kind, body, cookie, headers })
+    }
+
+    /// Write down that somebody has signed in. They come in even if that fails, or a full disk would keep out who can help.
+    fn came(&self, r: &Request, token: &str, how: &str) {
+        if let Some(name) = self.sessions.name(token) {
+            self.visits.try_note(&name, &format!("angemeldet{how}, von {}", self.from(r).address));
+        }
+    }
+
+    /// Write down that somebody could not sign in. People also type their password where the name belongs, so only names
+    /// that there are are written down.
+    fn turned_away(&self, r: &Request, users: &std::collections::BTreeMap<String, crate::users::User>, name: &str, why: &str) {
+        let local = user_name(name).filter(|n| users.contains_key(n));
+        let known = local.or_else(|| {
+            let (company, name) = (self.company().ok()??, company::name_here(name).ok()?);
+            company.people().ok()?.contains_key(&name).then_some(name)
+        });
+        let from = self.from(r).address;
+        match known {
+            Some(name) => self.visits.refused(&name, &format!("Anmeldung abgelehnt, von {from}: {why}")),
+            None => self.visits.refused("", &format!("Anmeldung mit einem unbekannten Namen abgelehnt, von {from}")),
+        }
+    }
+
+    /// Write down what somebody takes along. Without that line they do not get it.
+    fn taken(&self, r: &Request, person: &Person, what: &str) -> Result<(), Failure> {
+        let mut text = what.to_string();
+        for (n, v) in r.values.iter().filter(|(n, v)| !v.is_empty() && !["name", "format", "tabelle"].contains(&n.as_str())) {
+            text.push_str(&format!("\n{n}: {v}"));
+        }
+        self.visits.note(&person.name, &text).map_err(|e| ("500 Internal Server Error", format!("das Protokoll lässt sich nicht schreiben, und ohne das geht kein Export: {e}")))
+    }
+
+    /// Write down if they were not allowed to.
+    fn may_be_refused<T>(&self, r: &Request, person: &Person, answer: Result<T, Failure>) -> Result<T, Failure> {
+        if let Err((status, why)) = &answer
+            && status.starts_with("403")
+        {
+            self.visits.refused(&person.name, &format!("abgelehnt: {} {}: {why}", r.method, r.path));
+        }
+        answer
     }
 
     fn secure(&self) -> &'static str {
@@ -1450,7 +1664,14 @@ impl Web {
             eprintln!("Firmenanmeldung: der Anbieter hat abgelehnt: {} {}", part(e), part(r.value("error_description").unwrap_or("")));
             return Err(Failed::Refused("der Anbieter hat die Anmeldung abgelehnt oder abgebrochen".into()));
         }
-        let token = self.sessions.come_back(&c, begun, value("code"))?;
+        let token = self.sessions.come_back(&c, begun, value("code")).inspect_err(|e| {
+            let why = match e {
+                Failed::Refused(m) => m,
+                Failed::Unknown(_) | Failed::Down(_) => "der Anbieter antwortet nicht richtig",
+            };
+            self.visits.refused("", &format!("Anmeldung mit dem Firmenkonto abgelehnt, von {}: {why}", self.from(r).address));
+        })?;
+        self.came(r, &token, " mit dem Firmenkonto");
         Ok(to("/", Some((self.cookie(), token)), keep("", 0)))
     }
 
@@ -1861,6 +2082,12 @@ impl Web {
                 }
                 ("text/plain", self.test_data(r, &person.name).map_err(wrong)?)
             }
+            ("POST", PERSON) => {
+                if person.token.is_empty() || !self.may(person, |r| matches!(r, Rights::Everything)) {
+                    return Err(forbidden("nach Personen suchen und sie löschen darf nur, wer sich anmeldet und die Rolle 'alles' hat"));
+                }
+                ("text/plain", self.someone(r, person).map_err(wrong)?)
+            }
             ("POST", "/api/passwort") => {
                 if person.token.is_empty() {
                     return Err(wrong("es gibt keine Nutzer".into()));
@@ -1868,7 +2095,10 @@ impl Web {
                 if person.company {
                     return Err(wrong("dein Passwort gehört der Firma und lässt sich nur dort ändern".into()));
                 }
-                self.sessions.change_password(&self.users, &person.token, &person.name, value("alt")?, value("neu")?).map_err(wrong)?;
+                self.sessions.change_password(&self.users, &person.token, &person.name, value("alt")?, value("neu")?).map_err(|e| {
+                    self.visits.refused(&person.name, &format!("Passwort nicht geändert: {e}"));
+                    wrong(e)
+                })?;
                 (JSON, "{}".into())
             }
             _ => return Err(("404 Not Found", UNKNOWN.into())),

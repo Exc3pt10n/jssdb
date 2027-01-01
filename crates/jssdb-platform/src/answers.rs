@@ -39,6 +39,11 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Answers {
+    /// Forget all, because they say something that nobody may know any more.
+    pub fn clear(&self) {
+        *locked(&self.all) = All::default();
+    }
+
     /// The answer for `key`, which must name everything that it depends on. If several ask at
     /// once, one computes it. A failure is not kept, so the next one tries for itself.
     pub fn get<E>(&self, key: String, compute: impl FnOnce() -> Result<String, E>) -> Result<Arc<str>, E> {

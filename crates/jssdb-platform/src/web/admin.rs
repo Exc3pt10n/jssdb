@@ -49,6 +49,7 @@ fn name_of(key: &str) -> &str {
         "platte" => "Platz für das Projekt",
         "platte_sicherungen" => "Platz für Sicherungen",
         "platte_zwischenstaende" => "Platz für Zwischenstände",
+        "protokoll" => "Protokoll beim anderen System",
         other => other,
     }
 }

@@ -40,12 +40,12 @@ pub fn outside(project: &Path, into: &Path) -> Result<(), String> {
 }
 
 /// What is in no backup: the database, which is copied otherwise, what belongs to Git, and
-/// the passwords of sources and of the directory, which would lie in the backup for everybody to read.
+/// the passwords of sources and of the directory and the key for releases, which would lie in the backup for everybody to read.
 pub fn left_out(project: &Path) -> Vec<PathBuf> {
     let access = Path::new("zugang");
     // Two copies must not answer to the same name at a broker, so what it sent stays here too.
     // Each also as it is before it takes the place of the old one.
-    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER, crate::tries::KEY, crate::transport::KEY].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
+    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::transport::KEY, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER, crate::tries::KEY, crate::forward::FILE, crate::forward::STATE, crate::person::PLAN].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
     [DATABASE, ".git", MARK, crate::upload::FOLDER].iter().map(Path::new).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| project.join(p)).collect()
 }
 
@@ -208,8 +208,19 @@ fn folders(project: &Path, into: &Path, end: &str) -> Result<Vec<PathBuf>, Strin
 /// Delete all but the latest backups.
 pub fn forget_old(project: &Path, into: &Path) -> Result<(), String> {
     let all = backups(project, into)?;
-    for old in &all[..all.len().saturating_sub(KEPT)] {
+    let mut over = all.len().saturating_sub(KEPT);
+    if let Some(time) = crate::person::over(project) {
+        // Somebody was deleted so long ago that no backup may have them any more, however few there are. One stays in any case.
+        over = over.max(all.iter().take(all.len().saturating_sub(1)).filter(|b| made(b).is_some_and(|m| m <= time)).count());
+    }
+    for old in &all[..over] {
         fs::remove_dir_all(old).map_err(|e| failed(old, &e))?;
+    }
+    for left in &all[over..] {
+        let access = left.join("zugang");
+        if access.is_dir() {
+            crate::person::copy_list(project, &access)?;
+        }
     }
     Ok(())
 }

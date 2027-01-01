@@ -11,7 +11,7 @@ use jssdb_types::{DataType, Field, Meaning, Value};
 /// The table with a line for every run that was tried.
 pub const RUNS: &str = "plattform_laeufe";
 
-fn schema() -> Vec<Field> {
+pub fn schema() -> Vec<Field> {
     let time = Type { ty: DataType::Int64, meaning: Meaning::Timestamp };
     let text = |n| Type::TEXT.field(n, false);
     vec![time.field("beginn", false), time.field("ende", false), text("anlass"), text("nutzer"), text("ergebnis"), text("meldung")]

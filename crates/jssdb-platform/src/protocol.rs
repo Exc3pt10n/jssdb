@@ -8,22 +8,32 @@ use crate::locks::LOCKS;
 use crate::model::{Journal, Type};
 use crate::review::STEPS;
 use crate::runs::{RUNS, now};
+use crate::sealed::{self, Said};
 use crate::ship::{Files, files};
-use crate::users::{append_private, guarded, write_private};
+use crate::users::{guarded, write_private};
 use jssdb_storage::Database;
 use jssdb_types::{DataType, Field, Meaning, Value};
-use serde_json::json;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
-const FILE: &str = "protokoll.jsonl";
+pub const FILE: &str = "protokoll.jsonl";
+/// Who came in and who took data along. In a file of its own, because these lines do not stay for ever.
+pub const VISITS: &str = "zugriffe.jsonl";
+/// How long they stay, if it is not the usual time.
+const STAY: &str = "zugriffe.tage";
+/// In days.
+const USUAL_STAY: u32 = 365;
+const DAY: i64 = 24 * 60 * 60 * 1_000_000;
 /// The files of the model as they were when they were last compared.
 const MODEL: &str = "modell.json";
 /// Comparing longer files line by line takes too long.
 const MAX_COMPARED: usize = 2000;
 
 /// What a line is about, in the order of the page.
-pub const KINDS: [&str; 4] = ["rechte", "modell", "daten", "planung"];
+pub const KINDS: [&str; 5] = ["rechte", "modell", "daten", "planung", ACCESS];
+/// Signing in and out, and data that somebody took along. There are so many that they show only if somebody asks for them.
+pub const ACCESS: &str = "zugriff";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
@@ -38,8 +48,87 @@ pub struct Line {
 
 /// Write down a change. The caller holds the lock of `guarded` on `dir`.
 pub fn note(dir: &Path, user: &str, kind: &str, text: &str) -> Result<(), String> {
-    let line = json!({"zeit": now(), "nutzer": user, "art": kind, "text": text});
-    append_private(dir, FILE, &format!("{line}\n"))
+    sealed::add(dir, FILE, &Said { time: now(), user: user.into(), kind: kind.into(), text: text.into() })
+}
+
+/// How many refusals are written down in an hour. Strangers must not fill the disk.
+const REFUSALS: u32 = 500;
+const HOUR: i64 = 60 * 60 * 1_000_000;
+
+/// Writes down who comes and goes.
+pub struct Visits {
+    dir: PathBuf,
+    /// The hour and how many refusals there were in it.
+    refused: Mutex<(i64, u32)>,
+    /// The day on which old lines were deleted last.
+    tidied: Mutex<i64>,
+}
+
+impl Visits {
+    pub fn of(project: &Path) -> Visits {
+        Visits { dir: project.join("zugang"), refused: Mutex::default(), tidied: Mutex::default() }
+    }
+
+    pub fn note(&self, user: &str, text: &str) -> Result<(), String> {
+        guarded(&self.dir, || {
+            let mut day = self.tidied.lock().unwrap_or_else(PoisonError::into_inner);
+            if *day != now() / DAY {
+                sealed::forget(&self.dir, VISITS, now() - i64::from(stay(&self.dir)?) * DAY)?;
+                *day = now() / DAY;
+            }
+            sealed::add(&self.dir, VISITS, &Said { time: now(), user: user.into(), kind: ACCESS.into(), text: text.into() })
+        })
+    }
+
+    /// Something that somebody was not allowed to do. Nobody waits for this line, and of very many most are only counted.
+    pub fn refused(&self, user: &str, text: &str) {
+        let (hour, mut said) = (now() / HOUR, Vec::new());
+        {
+            let mut r = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+            if r.0 != hour {
+                if r.1 > REFUSALS {
+                    said.push(("", format!("In einer Stunde wurde {} Mal etwas abgelehnt. Nur die ersten {REFUSALS} stehen hier einzeln", r.1)));
+                }
+                *r = (hour, 0);
+            }
+            r.1 = r.1.saturating_add(1);
+            if r.1 <= REFUSALS {
+                said.push((user, text.into()));
+            }
+        }
+        for (user, text) in said {
+            self.try_note(user, &text);
+        }
+    }
+
+    /// Write down what has to go on if that fails.
+    pub fn try_note(&self, user: &str, text: &str) {
+        if let Err(e) = self.note(user, text) {
+            eprintln!("Protokoll der Zugriffe: {e}");
+        }
+    }
+}
+
+/// For how many days it is known who came.
+pub fn stay(dir: &Path) -> Result<u32, String> {
+    match std::fs::read_to_string(dir.join(STAY)) {
+        Ok(t) => t.trim().parse().map_err(|_| format!("zugang/{STAY}: das ist keine Zahl von Tagen")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(USUAL_STAY),
+        Err(e) => Err(format!("zugang/{STAY}: {e}")),
+    }
+}
+
+/// Change that, and delete at once what is older.
+pub fn set_stay(root: &Path, user: &str, days: u32) -> Result<usize, String> {
+    if days == 0 || days > 3650 {
+        return Err("so lange geht nicht: 1 bis 3650 Tage".into());
+    }
+    let dir = root.join("zugang");
+    guarded(&dir, || {
+        note(&dir, user, "rechte", &format!("Zugriffe bleiben jetzt {days} Tage im Protokoll, vorher {}", stay(&dir)?))?;
+        write_private(&dir, STAY, &format!("{days}\n"))?;
+        sealed::forget(&dir, VISITS, now() - i64::from(days) * DAY)
+    })
 }
 
 /// The files of the model as they are now. Unreadable ones are worth a line, but no error.
@@ -152,54 +241,16 @@ pub fn differences<'a>(a: &'a [String], b: &'a [String]) -> Option<Vec<(char, &'
 }
 
 /// The latest lines before `before`, the newest first, and whether there are more. Without a
-/// database only what stands in the file. An empty `kind` stands for all.
+/// database only what stands in the files. An empty `kind` stands for all but who came.
 pub fn lines(root: &Path, db: Option<&Database>, before: i64, kind: &str, most: usize) -> Result<(Vec<Line>, bool), String> {
-    let mut out = Vec::new();
     // Far beyond, a point in time has no name in SQL.
-    let before = before.min(now() + 86_400_000_000);
-    let wanted = |k: &str| kind.is_empty() || kind == k;
-    let file = root.join("zugang").join(FILE);
-    let text = match std::fs::read_to_string(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        text => text.map_err(|e| format!("{}: {e}", file.display()))?,
-    };
-    for l in text.lines() {
-        // A line that a crash cut off says nothing.
-        let Ok(l) = serde_json::from_str::<serde_json::Value>(l) else { continue };
-        let get = |n: &str| l[n].as_str().unwrap_or("").to_string();
-        out.push(Line { time: l["zeit"].as_i64().unwrap_or(0), user: get("nutzer"), kind: get("art"), text: get("text") });
-    }
-    out.retain(|l| l.time < before && wanted(&l.kind));
+    let before = before.min(now() + DAY);
+    let file = root.join("zugang").join(if kind == ACCESS { VISITS } else { FILE });
+    let line = |s: Said| Line { time: s.time, user: s.user, kind: s.kind, text: s.text };
+    let mut out: Vec<Line> = sealed::lines(&file)?.into_iter().map(line).collect();
+    out.retain(|l| l.time < before && (kind.is_empty() || kind == l.kind));
     if let Some(db) = db {
-        let time = Type { ty: DataType::Int64, meaning: Meaning::Timestamp };
-        let until = |column: &str| format!("{column} < {} ORDER BY {column} DESC LIMIT {}", literal(&Value::Int64(before), time), most + 1);
-        // Tables with other columns come from the user, whatever they are called.
-        let has = |table: &str, columns: &[&str]| db.table(table).is_some_and(|t| columns.iter().all(|c| t.schema().index_of(c).is_some()));
-        if wanted("daten") && has(RUNS, &["beginn", "nutzer", "anlass", "ergebnis", "meldung"]) {
-            let sql = format!("SELECT beginn, nutzer, anlass, ergebnis, meldung FROM {RUNS} WHERE {}", until("beginn"));
-            read(db, &sql, "daten", &mut out, |v| format!("Lauf ({}): {}{}", v[0], v[1], if v[2].is_empty() { String::new() } else { format!("\n{}", v[2]) }))?;
-        }
-        if wanted("planung") {
-            if has(LOCKS, &["zeit", "nutzer", "planung", "version", "wert", "gesperrt", "merkmal"]) {
-                let sql = format!("SELECT zeit, nutzer, planung, version, merkmal, wert, gesperrt FROM {LOCKS} WHERE {}", until("zeit"));
-                read(db, &sql, "planung", &mut out, |v| {
-                    let part = if v[2].is_empty() { String::new() } else { format!(", {} {}", v[2], if v[3].is_empty() { "(leer)" } else { &v[3] }) };
-                    format!("{}, Version {}{part}: {}", v[0], v[1], if v[4] == "true" { "gesperrt" } else { "entsperrt" })
-                })?;
-            }
-            if has(STEPS, &["zeit", "nutzer", "planung", "version", "schritt", "bemerkung"]) {
-                let sql = format!("SELECT zeit, nutzer, planung, version, schritt, bemerkung FROM {STEPS} WHERE {}", until("zeit"));
-                read(db, &sql, "planung", &mut out, |v| format!("{}, Version {}: {}{}", v[0], v[1], v[2], if v[3].is_empty() { String::new() } else { format!("\n{}", v[3]) }))?;
-            }
-            for (table, _) in db.tables() {
-                let Some(name) = table.strip_suffix("_journal").filter(|_| has(table, &[Journal::VERSION, Journal::DIFFERENCE, Journal::USER, Journal::TIME])) else { continue };
-                // Nobody but its owner knows of a draft.
-                let sql = format!(
-                    "SELECT zeit, nutzer, version, COUNT(*) AS anzahl FROM {} WHERE version NOT LIKE '%/%' AND zeit < {} GROUP BY zeit, nutzer, version ORDER BY zeit DESC LIMIT {}",
-                    ident(table), literal(&Value::Int64(before), time), most + 1);
-                read(db, &sql, "planung", &mut out, |v| format!("{name}, Version {}: geänderte Werte: {}", v[0], v[1]))?;
-            }
-        }
+        from_tables(db, 0..before, kind, most, &mut out)?;
     }
     out.sort_by_key(|l| std::cmp::Reverse(l.time));
     let more = out.len() > most;
@@ -211,6 +262,42 @@ pub fn lines(root: &Path, db: Option<&Database>, before: i64, kind: &str, most: 
         i <= most || Some(l.time) == end
     });
     Ok((out, more))
+}
+
+/// What the tables say about some time: a little more than `most` of each kind, the latest.
+pub fn from_tables(db: &Database, times: std::ops::Range<i64>, kind: &str, most: usize, out: &mut Vec<Line>) -> Result<(), String> {
+    let wanted = |k: &str| kind.is_empty() || kind == k;
+    let time = Type { ty: DataType::Int64, meaning: Meaning::Timestamp };
+    let [since, before] = [times.start, times.end].map(|t| literal(&Value::Int64(t), time));
+    let until = |column: &str| format!("{column} >= {since} AND {column} < {before} ORDER BY {column} DESC LIMIT {}", most.saturating_add(1));
+    // Tables with other columns come from the user, whatever they are called.
+    let has = |table: &str, columns: &[&str]| db.table(table).is_some_and(|t| columns.iter().all(|c| t.schema().index_of(c).is_some()));
+    if wanted("daten") && has(RUNS, &["beginn", "nutzer", "anlass", "ergebnis", "meldung"]) {
+        let sql = format!("SELECT beginn, nutzer, anlass, ergebnis, meldung FROM {RUNS} WHERE {}", until("beginn"));
+        read(db, &sql, "daten", out, |v| format!("Lauf ({}): {}{}", v[0], v[1], if v[2].is_empty() { String::new() } else { format!("\n{}", v[2]) }))?;
+    }
+    if wanted("planung") {
+        if has(LOCKS, &["zeit", "nutzer", "planung", "version", "wert", "gesperrt", "merkmal"]) {
+            let sql = format!("SELECT zeit, nutzer, planung, version, merkmal, wert, gesperrt FROM {LOCKS} WHERE {}", until("zeit"));
+            read(db, &sql, "planung", out, |v| {
+                let part = if v[2].is_empty() { String::new() } else { format!(", {} {}", v[2], if v[3].is_empty() { "(leer)" } else { &v[3] }) };
+                format!("{}, Version {}{part}: {}", v[0], v[1], if v[4] == "true" { "gesperrt" } else { "entsperrt" })
+            })?;
+        }
+        if has(STEPS, &["zeit", "nutzer", "planung", "version", "schritt", "bemerkung"]) {
+            let sql = format!("SELECT zeit, nutzer, planung, version, schritt, bemerkung FROM {STEPS} WHERE {}", until("zeit"));
+            read(db, &sql, "planung", out, |v| format!("{}, Version {}: {}{}", v[0], v[1], v[2], if v[3].is_empty() { String::new() } else { format!("\n{}", v[3]) }))?;
+        }
+        for (table, _) in db.tables() {
+            let Some(name) = table.strip_suffix("_journal").filter(|_| has(table, &[Journal::VERSION, Journal::DIFFERENCE, Journal::USER, Journal::TIME])) else { continue };
+            // Nobody but its owner knows of a draft.
+            let sql = format!(
+                "SELECT zeit, nutzer, version, COUNT(*) AS anzahl FROM {} WHERE version NOT LIKE '%/%' AND zeit >= {since} AND zeit < {before} GROUP BY zeit, nutzer, version ORDER BY zeit DESC LIMIT {}",
+                ident(table), most.saturating_add(1));
+            read(db, &sql, "planung", out, |v| format!("{name}, Version {}: geänderte Werte: {}", v[0], v[1]))?;
+        }
+    }
+    Ok(())
 }
 
 /// Lines from a table. The query yields the time, the user and what `text` makes a text of.

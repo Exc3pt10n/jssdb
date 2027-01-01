@@ -49,8 +49,10 @@ pub const DISK: Check = Check { key: "platte", title: "Platte fast voll", late: 
 pub const DISK_BACKUPS: Check = Check { key: "platte_sicherungen", title: "Platte fast voll", late: "Der Ordner für Sicherungen antwortet nicht" };
 pub const DISK_TEMPORARY: Check = Check { key: "platte_zwischenstaende", title: "Platte fast voll", late: "Der Ordner für Zwischenstände antwortet nicht" };
 
+pub const PROTOCOL: Check = Check { key: "protokoll", title: "Protokoll kommt nicht an", late: "Seit über einer Viertelstunde nimmt das andere System keine Zeilen des Protokolls an" };
+
 /// Everything that some part may report. Another check has to be added here.
-pub const ALL: [Check; 12] = [BACKUP, POINTS, SECOND_BACKUP, DISK_SECOND, DATABASE, WRITING, CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW, DISK, DISK_BACKUPS, DISK_TEMPORARY];
+pub const ALL: [Check; 13] = [BACKUP, POINTS, SECOND_BACKUP, DISK_SECOND, DATABASE, WRITING, CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW, DISK, DISK_BACKUPS, DISK_TEMPORARY, PROTOCOL];
 
 /// Whether trouble with this key is reported to the board, and not worked out from the data.
 pub fn is_own(key: &str) -> bool {
@@ -149,6 +151,11 @@ impl Watch {
         let mut all = held(&self.states);
         all.retain(|s| s.check != check);
         all.push(State { check, wrong: None, last: None, since: now(), within, heard: false });
+    }
+
+    /// `check` is not in use any more.
+    pub fn forget(&self, check: Check) {
+        held(&self.states).retain(|s| s.check != check);
     }
 
     fn change(&self, check: Check, f: impl FnOnce(&mut State)) {

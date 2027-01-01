@@ -84,6 +84,14 @@ pub fn missing(p: &Project) -> Result<Vec<String>, String> {
         out.push(format!("Der Schlüssel zum Freigeben. Der nächste Server muss danach den neuen erfahren\n    jssdb app transport {shown} --neu"));
     }
 
+    let rights = lines(&p.root, None, i64::MAX, "rechte", u32::MAX as usize)?.0;
+    if let Some(how) = rights.iter().find_map(|l| l.text.strip_prefix("Weitergabe des Protokolls ")?.strip_prefix("an "))
+        && !rights.iter().take_while(|l| !l.text.ends_with(how)).any(|l| l.text == crate::forward::OFF)
+        && crate::forward::Goal::read(&p.root)?.is_none()
+    {
+        out.push(format!("Die Weitergabe des Protokolls an ein anderes System\n    jssdb app protokoll {shown} --weitergeben {}", options(how)));
+    }
+
     match Company::read(&p.root) {
         Ok(None) => {}
         Err(e) => out.push(format!("Die Anmeldung mit dem Firmenkonto ist falsch eingerichtet: {e}")),
