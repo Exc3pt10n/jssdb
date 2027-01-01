@@ -445,7 +445,7 @@ main() {
       "$befehl" "$@" 9>&-
       ;;
     stand) stand ;;
-    app | check | recover | drop | sql) als_konto "$programme/aktuell/bin/jssdb" "$befehl" "$@" ;;
+    app | check | recover | drop | sql) JSSDB_SERVER=1 als_konto "$programme/aktuell/bin/jssdb" "$befehl" "$@" ;;
     *) fehler "unbekannt: $befehl. Die Befehle zeigt: jssdb-server hilfe" ;;
   esac
 }

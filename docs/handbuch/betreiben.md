@@ -98,7 +98,7 @@ Der letzte Befehl legt das Projekt an, nennt das Passwort des ersten Nutzers und
 - **Unterbrochen**, zum Beispiel durch einen Stromausfall: Rufe denselben Befehl noch einmal auf.
 - **Entfernen:** `jssdb-server entfernen`. Projekte, Sicherungen und Einstellungen bleiben.
 
-Alles Weitere, auch was bei beschädigten Tabellen hilft, steht auf Englisch unter [Running on a server](../running-on-a-server.md). Windows als Server ist nicht erprobt.
+Was bei einem Ausfall hilft, steht im [Notfallhandbuch](notfall.md), was vor dem ersten Betrieb mit echten Daten zu tun ist, unter [Einen Piloten starten](pilot.md). Alles Weitere steht auf Englisch unter [Running on a server](../running-on-a-server.md). Windows als Server ist nicht erprobt.
 
 ## Anmelden mit dem Firmenkonto
 
@@ -350,8 +350,8 @@ Mach das etwa jeden Monat, am besten auf einem anderen Rechner. Dort muss so vie
 
 ### Was in einer Sicherung steht
 
-- **Eine Sicherung enthält alles:** Modell, Lieferungen, Tabellen, Planwerte, Nutzer. Sie ist nicht verschlüsselt, also schütze den Ordner.
-- **Nicht enthalten** sind das Zertifikat, die Adressen und Passwörter von Datenbanken und Datenströmen, die Adressen für Nachrichten und das Geheimnis für das Firmenkonto. Was davon einzurichten ist, zeigt `wiederherstellen` gleich an, mit dem passenden Befehl. Ohne die Quellen scheitert der nächste Lauf.
+- **Eine Sicherung enthält alles:** Modell, Lieferungen, Tabellen, Planwerte, Nutzer. Für [gelöschte Personen](#daten-einer-person) gilt eine Frist von 14 Tagen. Sie ist nicht verschlüsselt, also schütze den Ordner.
+- **Nicht enthalten** sind das Zertifikat, die Adressen und Passwörter von Datenbanken und Datenströmen, die Adressen für Nachrichten, die Weitergabe des Protokolls und das Geheimnis für das Firmenkonto. Was davon einzurichten ist, zeigt `wiederherstellen` gleich an, mit dem passenden Befehl. Ohne die Quellen scheitert der nächste Lauf.
 
 Dieselbe Liste bekommst du jederzeit, auch für ein Projekt, das aus Git kommt:
 
@@ -391,9 +391,76 @@ Nutzer 'chef' angelegt, Rollen: alles
 Nutzer 'anna' angelegt, Rollen: vertrieb_nord
 ```
 
-Auf der Seite kann niemand das Protokoll ändern. Es ist aber eine Datei im Projekt: Wer dort schreiben darf, kann sie bearbeiten.
+Auf der Seite kann niemand das Protokoll ändern. Es ist aber eine Datei im Projekt: Wer dort schreiben darf, kann sie bearbeiten. Jede Zeile hängt deshalb an der vorigen, und dieser Befehl findet Zeilen, die geändert wurden oder in der Mitte fehlen:
+
+```console
+$ jssdb app protokoll JSSDB-Beispiel --pruefen
+…In sich passt alles zusammen…
+```
+
+**Wer sich angemeldet hat und Daten mitgenommen hat,** steht unter **Zugriffe**: Anmeldungen, falsche Passwörter bei bekannten Namen, Exporte, geladene Excel-Vorlagen und was JSSDB verweigert hat. `jssdb app protokoll PROJEKT --zugriffe` zeigt dasselbe. Nach einem Jahr werden diese Zeilen gelöscht, mit `--behalten 90` früher. Wer nur einen Bericht ansieht, steht dort nicht, ebenso wenig Befehle direkt auf dem Server.
+
+### An ein anderes System weitergeben
+
+Wer die Datei ganz neu schreibt, kann auch die Verkettung neu rechnen. Dagegen hilft nur eine Kopie, an die derselbe Mensch nicht herankommt. Viele Firmen sammeln dafür die Protokolle aller Server an einer Stelle (Syslog, SIEM). JSSDB schickt jede neue Zeile dorthin, solange die Seite läuft:
+
+```sh
+jssdb app protokoll JSSDB-Beispiel --weitergeben syslog+tls://protokolle.firma.de:6514
+jssdb app protokoll JSSDB-Beispiel --testen
+```
+
+- **Ist das andere System weg,** schickt JSSDB die Zeilen später nach. Nach einer Viertelstunde meldet es das [als Problem](#nachrichten-bei-fehlern).
+- **Vergleichen:** Speichere dort die empfangenen Zeilen in eine Datei. `jssdb app protokoll JSSDB-Beispiel --pruefen empfangen.log` zeigt, was hier anders ist oder fehlt.
+- **Abschalten** mit `--loeschen`. Das steht dann nur noch hier im Protokoll. Dem anderen System fällt auf, dass nichts mehr kommt, wenn jemand dort darauf achtet.
+
+## Daten einer Person
+
+JSSDB kann alles zeigen, herausgeben und löschen, was im Projekt über eine Person steht: eine Kundin, einen Mitarbeiter, jemanden mit Zugang. Ob und wann ihr das müsst, klärt ihr mit eurem Datenschutz. Hier steht nur, was das Programm tut.
+
+### Finden und herausgeben
+
+Gib an, woran die Person zu erkennen ist: ein Merkmal mit seinem Wert, dazu in Anführungszeichen Name, Mail-Adresse oder Telefonnummer, die in Texten und Kommentaren stehen können. `nutzer=anna` findet, was jemand mit Zugang getan hat.
+
+```console
+$ jssdb app person JSSDB-Beispiel kunde=K03
+  auftraege_roh: … (Rohdaten)
+  kunden: 1 Zeile (berechnet)
+  Datei daten/Kunden.csv: Lieferung, wird ohne die Person neu geschrieben
+```
+
+Mit `--datei auskunft.xlsx` kommt alles davon in eine Excel-Datei, mit einem Blatt je Tabelle. Sieh sie durch, bevor du sie weitergibst: In denselben Zeilen können auch andere Personen stehen.
+
+Läuft die Seite, dann nenne ihre Adresse und jemanden mit der Rolle `alles`: `jssdb app person JSSDB-Beispiel https://jssdb.firma.de --nutzer chef kunde=K03`. Löschen geht so nur mit einem eigenen Passwort von JSSDB, nicht mit dem Firmenkonto.
+
+### Löschen
+
+```sh
+jssdb app person JSSDB-Beispiel kunde=K03 "Hotel Jäger" --loeschen
+```
+
+Das ändert noch nichts. Es zeigt, was wegfiele, und den Befehl mit `--ja`, der es tut. **Danach gibt es kein Zurück.**
+
+- **Ohne weitere Angaben** verschwinden die Zeilen der Person aus Rohdaten, Planungen, Kommentaren und allem, was daraus berechnet ist. In Zeilen von anderen steht statt des Namens `gelöscht 1`. Summen werden um den Anteil der Person kleiner, alle übrigen bleiben gleich.
+- **Mit `--summen-behalten`** bleiben die Zeilen, aber ohne die Person: Der Schlüssel wird ersetzt, und Spalten, die nur sie beschreiben, werden geleert. Die Vorschau nennt, was stehen bleibt. Lässt davon etwas die Person erkennen, leere es mit `--leeren tabelle.spalte`.
+- **Kommt später eine Datei,** in der die Person wieder steht, lässt JSSDB ihre Zeilen beim Laden weg. Dafür merkt es sich eine Prüfsumme, nicht den Namen. Eine Person, die wieder Kunde wird, braucht deshalb eine neue Nummer.
+- **Dateien:** CSV-Lieferungen im Projektordner werden ohne die Person neu geschrieben. Excel- und Parquet-Dateien werden gelöscht, wenn ihre Zeilen schon in der Datenbank sind. Was du selbst ändern musst, steht in der Ausgabe.
+- **Geht etwas schief,** etwa weil eine Datei gerade offen ist, sagt JSSDB, welche. Bis das behoben ist, lädt es keine Dateien, Berichte und Planungen gehen weiter. Danach macht es beim nächsten Laden von selbst weiter.
+- **Sicherungen,** die die Seite mit `--sicherungen` macht, enthalten die Person noch 14 Tage, auch die auf dem zweiten Ziel. Holst du in dieser Zeit eine zurück, löscht JSSDB die Person daraus gleich wieder. Die neueste vollständige Sicherung bleibt immer: Scheitern seitdem alle Sicherungen, enthält sie die Person auch länger.
+
+`jssdb app person JSSDB-Beispiel` ohne weitere Angaben zeigt, wie viele gelöscht sind und bis wann sie noch in Sicherungen stehen.
+
+### Was das Löschen nicht erreicht
+
+- Sicherungen und Kopien, die jemand von Hand gemacht hat, auf einem Linux-Server auch die in `vor-update`, die Ordner `neuer-stand` und was im [Notfall](notfall.md) als `verkauf-vorher` oder `verkauf-beschaedigt` beiseitegelegt wurde. Arbeitest du mit so einem Stand weiter, lösche die Person dort noch einmal.
+- Dateien, die jemand exportiert, per Mail verschickt oder auf den Entwicklungs-PC geholt hat.
+- Git: Was einmal in einem Commit stand, bleibt in dessen Geschichte.
+- Die Systeme, aus denen die Daten kommen, und das System, an das das Protokoll geht.
+- Andere Schreibweisen, die du nicht angibst, etwa einen Spitznamen oder einen Tippfehler in einer Notiz, und Merkmale, die zusammen doch auf jemanden schließen lassen.
+- Reste auf der Festplatte, bis sie überschrieben sind. Dagegen hilft eine verschlüsselte Platte.
 
 ## Wenn etwas nicht geht
+
+Fällt der Server aus oder gilt ein falscher Stand, hilft das [Notfallhandbuch](notfall.md) Schritt für Schritt. Für kleinere Fragen:
 
 | Meldung oder Problem | Ursache und Lösung |
 |---|---|
@@ -405,4 +472,4 @@ Auf der Seite kann niemand das Protokoll ändern. Es ist aber eine Datei im Proj
 | Berichte zeigen keine Namen | Der Lauf warnt mit „stehen nicht in den Stammdaten“. Meist schreiben zwei Systeme Nummern verschieden, etwa mit und ohne führende Nullen |
 | Jemand hat sein Passwort vergessen | **Verwaltung**, **Nutzer und Rollen**, **Neues Passwort** |
 | Alle mit der Rolle `alles` haben ihr Passwort verloren | `jssdb app nutzer PROJEKT NAME --neues-passwort` auf dem Rechner, auf dem JSSDB läuft |
-| Eine Tabelle ist beschädigt | JSSDB zeigt einen Fehler statt falscher Zahlen. [So gehst du vor](../running-on-a-server.md#when-a-table-is-damaged) |
+| Eine Tabelle ist beschädigt | JSSDB zeigt einen Fehler statt falscher Zahlen. [So gehst du vor](notfall.md#eine-tabelle-ist-beschädigt) |

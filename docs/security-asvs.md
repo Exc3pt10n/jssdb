@@ -214,7 +214,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 7.4.5 | 2 | partly | `--neues-passwort` or `--loeschen` for one, a restart for all. There is no list of sessions. |
 | 7.5.1 | 2 | yes | *Tested.* |
 | 7.5.2 | 2 | no | Gap. People can end their other sessions only with a new password. |
-| 7.5.3 | 3 | partly | Changing users asks for the password every time, and so does shipping, which has no session. Approving and loading do not. *Tested.* |
+| 7.5.3 | 3 | partly | Changing users and deleting a person ask for the password every time, and so does shipping, which has no session. Approving and loading do not. *Tested.* |
 | 7.6.1 | 2 | yes | The provider is asked every `pruefung_minuten`. |
 | 7.6.2 | 2 | yes | Only after a click. |
 
@@ -370,10 +370,10 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 14.2.1 | 1 | partly | Passwords and sessions never. Filters of a report are in its address, so that it can be sent to colleagues, and can contain values such as a customer. JSSDB logs no addresses. |
 | 14.2.2 | 2 | yes | Answers are kept in the memory of the server, separately for each set of rights, and nowhere else. |
 | 14.2.3 | 2 | yes | No data are sent to anybody. The question for newer versions names only the word `jssdb`. |
-| 14.2.4 | 2 | partly | As [Data](security.md#data) says. Exports are not logged yet. |
+| 14.2.4 | 2 | partly | As [Data](security.md#data) says. Exports are logged. |
 | 14.2.5 | 3 | yes | `no-store`, and 404 for what does not exist. *Tested.* |
 | 14.2.6 | 3 | yes | Figures can be hidden by role. |
-| 14.2.7 | 3 | no | Gap. Nothing is deleted by itself but old backups and files that wait. Deleting a person's data is planned. |
+| 14.2.7 | 3 | no | Gap. Nothing is deleted by itself but old backups, the log of access and files that wait. `jssdb app person` deletes what belongs to one person. |
 | 14.2.8 | 3 | n/a | Only the cells of a file are kept in the database. The file itself stays as it came. |
 | 14.3.1 | 1 | yes | Signing out empties the page and sends `Clear-Site-Data`. |
 | 14.3.2 | 2 | yes | *Tested.* |
@@ -410,18 +410,18 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | | Level | | |
 |---|---|---|---|
 | 16.1.1 | 2 | yes | [Logs](security.md#logs) |
-| 16.2.1 | 2 | partly | When, who and what. Not from where. |
+| 16.2.1 | 2 | partly | When, who and what. From where only for signing in. |
 | 16.2.2 | 2 | yes | Microseconds in UTC. The clock is that of the server. |
-| 16.2.3 | 2 | yes | Only the two in [Logs](security.md#logs). |
+| 16.2.3 | 2 | yes | Only those in [Logs](security.md#logs), and the system that they are passed on to. |
 | 16.2.4 | 2 | yes | One JSON object per line. |
 | 16.2.5 | 2 | yes | *Tested.* |
-| 16.3.1 | 2 | no | **Gap.** Only the first sign-in with a company account. Planned. |
-| 16.3.2 | 2 | no | Gap. Planned with 16.3.1. |
-| 16.3.3 | 2 | partly | Changes of users, roles, sources and the model. Not what was refused. |
+| 16.3.1 | 2 | yes | Every sign-in and every refused one, with the address. A name that does not exist is left out, because people type passwords there. *Tested.* |
+| 16.3.2 | 2 | yes | What was refused to somebody who is signed in. *Tested.* |
+| 16.3.3 | 2 | partly | Changes of users, roles, sources and the model, and what was refused. |
 | 16.3.4 | 2 | partly | To the log of the service, without the address of who asked. |
 | 16.4.1 | 2 | yes | JSON, and no control characters from a provider. *Tested.* |
-| 16.4.2 | 2 | partly | Only the user of the service can read and change it, and nobody on the page. |
-| 16.4.3 | 2 | no | **Gap.** Send the journal and `zugang/protokoll.jsonl` to a system of your own. Planned. |
+| 16.4.2 | 2 | partly | Only the user of the service can read and change it, and nobody on the page. Changes show when it is compared with the copy of another system. |
+| 16.4.3 | 2 | yes | If it is set up: syslog over TLS. The output of the service has to be collected by the system. *Tested.* |
 | 16.5.1 | 2 | yes | *Tested.* |
 | 16.5.2 | 2 | yes | The rest goes on if a source, the directory or the mail server is away. |
 | 16.5.3 | 2 | yes | What cannot be checked is refused. *Tested.* |

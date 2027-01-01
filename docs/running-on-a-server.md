@@ -95,7 +95,7 @@ It stops the projects, makes a backup of each, switches to the new version and s
 - **The way back** is `jssdb-server zurueck`. It keeps all entries. If the new version has stored the data in a format that the old one cannot read, it says so and changes nothing. Then `jssdb-server zurueck --mit-daten` also brings back the backups from before the update, for all projects or for none. It first says what would be missing, and does it with `--ja`. Entries made since the update are not in the backups, but stay in the folder `verkauf.neuer-stand-DATE` beside the project. It does not work for a project whose folder is a disk of its own, because the folder has to be renamed.
 - **Interrupted**, for example by a power cut: run the same command again. It starts the projects that it had stopped.
 - **One step back** is possible, to the version before the last update.
-- **The backups in `vor-update`** stay until you delete them, and so do folders called `neuer-stand`.
+- **The backups in `vor-update`** stay until you delete them, and so do folders called `neuer-stand`. [Deleting a person](platform.md#the-data-of-one-person) does not reach them.
 - **The computers of the developers** need the new program too, then `jssdb app anleitung PROJECT` for the guide of AICA.
 
 ## Moving to another machine or restoring
@@ -128,6 +128,8 @@ Tried with a disk of 53 MB (ext4) and one of 40 MB (tmpfs): planning until nothi
 `jssdb-server entfernen` stops the projects and removes the program and the service. Projects, backups, settings and the account `jssdb` stay, and the command says how to delete them too. After installing again, `systemctl enable --now jssdb@verkauf` brings a project back.
 
 ## When a table is damaged
+
+The same and all other emergencies step by step, in German, for people who do not know JSSDB: [Notfallhandbuch](handbuch/notfall.md).
 
 Every block of a table has a checksum, so damage leads to an error and not to wrong numbers. No backup is made of a damaged database, and the older ones stay.
 
@@ -172,7 +174,9 @@ On 1 January 2027, with containers on one cloud machine and a folder outside the
 | Server deleted with its disk, after 30 minutes in which 8 people confirmed 28,256 entries and all tables were computed anew every 97 seconds. The moment was the worst one, just before the next point | An empty container with nothing but the program had the project back from the second backup after 0.9 seconds. What people entered in the last 9.8 minutes was missing, everything before was there |
 | The same project of 10.6 GB, deleted, with nothing of the backup in memory | [back after 27 seconds](platform.md#points-every-10-minutes) |
 
-Not tried: a second machine with a real network drive in between, and a server with the package that is lost this way.
+An agent that did not know JSSDB also replaced a killed server with the package alone, with nothing but the [German manual](handbuch/notfall.md): the page was back after 24 seconds.
+
+Not tried: a second machine with a real network drive in between.
 
 ## What was tried before there was a package
 

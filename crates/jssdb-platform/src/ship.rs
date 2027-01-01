@@ -402,6 +402,17 @@ impl Client {
         done?.map_err(|e| if e == UNKNOWN { "der Server kennt noch keine Testdaten. Dort läuft eine ältere Version von JSSDB".into() } else { e })
     }
 
+    /// Ask about a person, or delete them with the code from an answer. See `web::PERSON` for the values.
+    pub fn person(&mut self, user: &str, password: &str, values: &[(&str, &str)]) -> Result<String, String> {
+        // Deleting wants it once more.
+        let mut values = values.to_vec();
+        values.extend(values.iter().any(|v| v.0 == "zustimmung").then_some(("passwort", password)));
+        self.post("/api/anmelden", &[("name", user), ("passwort", password)])??;
+        let done = self.post(crate::web::PERSON, &values);
+        let _ = self.post("/api/abmelden", &[]);
+        done?.map_err(|e| if e == UNKNOWN { "der Server kann noch keine Personen suchen. Dort läuft eine ältere Version von JSSDB".into() } else { e })
+    }
+
     /// Send a file in pieces. `to` says what it is for. Returns the name it waits under.
     fn upload(&mut self, file: &Path, to: &[(&str, &str)]) -> Result<String, String> {
         let wrong = |e: std::io::Error| failed(file, &e);

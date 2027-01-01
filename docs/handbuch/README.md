@@ -1,6 +1,6 @@
 # Handbuch
 
-JSSDB macht aus Dateien und Datenbanken Berichte, Dashboards und Planungen im Browser. Das Handbuch hat sechs Teile. Lies den, der zu dir passt:
+JSSDB macht aus Dateien und Datenbanken Berichte, Dashboards und Planungen im Browser. Das Handbuch hat acht Teile. Lies den, der zu dir passt:
 
 | Du willst ... | Teil |
 |---|---|
@@ -10,6 +10,8 @@ JSSDB macht aus Dateien und Datenbanken Berichte, Dashboards und Planungen im Br
 | JSSDB für andere bereitstellen und am Laufen halten | [Betreiben](betreiben.md) |
 | Auf dem eigenen PC weiterbauen, während andere auf dem Server arbeiten | [Auf dem PC entwickeln, auf dem Server arbeiten](pc-und-server.md) |
 | Wissen, was eine neue Version ändert und was bei einem Update sicher ist | [Versionen und Updates](versionen.md) |
+| JSSDB zum ersten Mal mit echten Daten in einer Firma einsetzen | [Einen Piloten starten](pilot.md) |
+| Den Server nach einem Ausfall oder Schaden wieder zum Laufen bringen | [Notfallhandbuch](notfall.md) |
 
 Jede Einzelheit des Formats steht auf Englisch in der [Referenz](../platform.md).
 
@@ -37,4 +39,4 @@ Einen öffentlichen Download gibt es noch nicht. Für Windows lässt sich ein [I
 
 ## Stand
 
-JSSDB ist ein Forschungsprototyp. Bewahre von Daten, die du brauchst, immer das Original auf. Wie viele Daten gehen, steht unter [Viele Daten](betreiben.md#viele-daten).
+JSSDB ist eine Vorabversion und lief noch in keiner Firma. Bewahre von Daten, die du brauchst, immer das Original auf. Wie viele Daten gehen, steht unter [Viele Daten](betreiben.md#viele-daten).

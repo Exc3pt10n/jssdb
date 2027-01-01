@@ -1,7 +1,7 @@
 //! Turns deliveries into the tables of the model. Everything is computed first and stored last, in
 //! one step. A table takes in only new deliveries as long as nothing else has changed that it depends on.
 
-use self::gather::Gather;
+pub use self::gather::Gather;
 use self::stream::{AllPositions, Known, POSITIONS, load_stream, position_rows, read_positions};
 use crate::carry;
 use crate::disk::not_stored;
@@ -23,7 +23,8 @@ use std::io::{ErrorKind, Read};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 mod buckets;
 mod gather;
@@ -131,7 +132,6 @@ impl Change {
     }
 
     /// Carry it out in `db` alone.
-    #[cfg(test)]
     pub fn put(&self, db: &mut Database) -> Result<(), String> {
         self.what.apply(&self.table, db)
     }
@@ -191,6 +191,31 @@ struct Basis {
 }
 
 type Bases = BTreeMap<String, Basis>;
+
+/// The change that gives a table this content, where it had `before` rows.
+pub fn replaced(name: &str, table: Stored, before: Option<usize>) -> Change {
+    Change { table: name.into(), before, after: table.rows(), note: String::new(), warnings: Vec::new(), work: Work::default(), what: What::All(table) }
+}
+
+/// The number of the last delivery that has rows. The next one gets the number after it, and what was computed from these
+/// `Rohdaten` must not count it as known.
+fn last_delivery(t: &Stored) -> Result<i64, String> {
+    Ok(deliveries(t)?.iter().map(|d| d.1).max().unwrap_or(0))
+}
+
+/// Write down in `db` that the content of some `Rohdaten` was changed there, so that everything that follows from them is
+/// computed anew.
+pub fn changed_raw(names: &[String], db: &mut Database) -> Result<(), String> {
+    let mut bases = read_bases(db);
+    for n in names {
+        let Some(t) = db.table(n) else { continue };
+        let (rows, last) = (t.rows() as i64, last_delivery(t)?);
+        if let Some(b) = bases.get_mut(n) {
+            (b.version, b.rows, b.delivery) = (b.version + 1, rows, last);
+        }
+    }
+    own_table(STATE, state_schema(), &base_rows(&bases), db, "")?.put(db)
+}
 
 /// Load the tables of the platform itself. Reading them cannot fail from then on. They are small, and
 /// asking again costs nothing.
@@ -312,31 +337,26 @@ type Deliveries = Vec<(Range<usize>, i64, String)>;
 /// Rows, delivery number and checksum of each delivery.
 fn deliveries(t: &Stored) -> Result<Deliveries, String> {
     let (Some(numbers), Some(sums)) = (t.schema().index_of(DELIVERY), t.schema().index_of(CHECKSUM)) else { return Ok(Vec::new()) };
-    let mut out = Deliveries::new();
+    let mut out: Vec<(Range<usize>, i64)> = Vec::new();
     for rows in pieces(t.rows()) {
-        // Most pieces are from one delivery, and the file says so without them being read.
-        if let (Some(n), Some((last, m, _))) = (only_number(&t.columns()[numbers], &rows), out.last_mut()) && n == *m {
+        // Most pieces of a large one are from one delivery, and the file says so without them being read.
+        if let (Some(n), Some((last, m))) = (only_number(&t.columns()[numbers], &rows), out.last_mut()) && n == *m {
             last.end = rows.end;
             continue;
         }
-        let read = |column: usize| t.read_rows(&[column], std::slice::from_ref(&rows)).map(|mut c| c.remove(0)).map_err(storage);
-        let (column, mut named) = (read(numbers)?, None);
+        let column = t.read_rows(&[numbers], std::slice::from_ref(&rows)).map_err(storage)?.remove(0);
         let Some(values) = column.data().integers(0..rows.len()) else { return Ok(Vec::new()) };
-        for (i, n) in values.iter().enumerate() {
-            let row = rows.start + i;
+        for (row, n) in rows.zip(values.iter()) {
             match out.last_mut() {
-                Some((rows, last, _)) if last == n => rows.end = row + 1,
-                _ => {
-                    let named = match &mut named {
-                        Some(c) => c,
-                        none => none.insert(read(sums)?),
-                    };
-                    out.push((row..row + 1, *n, named.get(i).to_string()));
-                }
+                Some((rows, last)) if last == n => rows.end = row + 1,
+                _ => out.push((row..row + 1, *n)),
             }
         }
     }
-    Ok(out)
+    // All rows of a delivery have the same checksum. Reading it for each would take most of the time with many small ones.
+    let firsts: Vec<_> = out.iter().map(|(rows, _)| rows.start..rows.start + 1).collect();
+    let named = t.read_rows(&[sums], &firsts).map_err(storage)?.remove(0);
+    Ok(out.into_iter().enumerate().map(|(i, (rows, n))| (rows, n, named.get(i).to_string())).collect())
 }
 
 /// The number that all these rows of a stored column have, if its zones tell.
@@ -685,10 +705,84 @@ pub fn file_checksum(path: &Path) -> std::io::Result<String> {
     }
 }
 
+/// What tells that a file is still the same: its size, when it was changed, and on Linux which file it is and when
+/// anything about it changed last, which nobody can set back.
+type Mark = (u64, SystemTime, [i64; 4]);
+
+/// Nothing if the file was changed so recently that it may change once more without its times telling.
+fn mark(path: &Path) -> Option<Mark> {
+    let m = std::fs::metadata(path).ok()?;
+    let changed = m.modified().ok()?;
+    #[cfg(unix)]
+    let (more, last) = {
+        use std::os::unix::fs::MetadataExt;
+        let since = Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
+        ([m.dev() as i64, m.ino() as i64, m.ctime(), m.ctime_nsec()], changed.max(SystemTime::UNIX_EPOCH + since))
+    };
+    #[cfg(not(unix))]
+    let (more, last) = ([0; 4], changed);
+    let settled = SystemTime::now().duration_since(last).is_ok_and(|d| d > SETTLED);
+    settled.then_some((m.len(), changed, more))
+}
+
+/// Some file systems count in steps of two seconds.
+const SETTLED: Duration = Duration::from_secs(3);
+
+/// The checksum of a file that `compute` finds, without computing it again as long as the file and the `way` of reading
+/// it stay the same. Every delivery stays in its folder, and each run looks at all of them.
+fn known_checksum(path: &Path, way: String, compute: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    /// By path and way.
+    type Sums = HashMap<(PathBuf, String), (Mark, String)>;
+    static KNOWN: LazyLock<Mutex<Sums>> = LazyLock::new(Mutex::default);
+    let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (path.to_path_buf(), way);
+    let before = mark(path);
+    if let Some(mark) = &before && let Some((_, sum)) = known().get(&key).filter(|k| k.0 == *mark) {
+        return Ok(sum.clone());
+    }
+    let sum = compute()?;
+    if let Some(before) = before && mark(path) == Some(before) {
+        let mut known = known();
+        // More files than anybody has. Then it only takes longer.
+        if known.len() >= 100_000 {
+            known.clear();
+        }
+        known.insert(key, (before, sum.clone()));
+    }
+    Ok(sum)
+}
+
 /// Whether the rows of a file that is there are in the database, so that the file can go.
 pub fn holds(p: &Project, name: &str, file: Found, db: &Database) -> Result<bool, String> {
     let Some(old) = db.table(name) else { return Ok(false) };
     Ok(before_change(&deliver(p, &p.tables[name], file)?, &deliveries(old)?, &BTreeMap::<i64, ()>::new()).is_some())
+}
+
+/// Whether any line of a file can be loaded.
+pub fn is_usable(t: &Table, file: &Found, bytes: &[u8]) -> Result<bool, String> {
+    let (lines, format) = source::lines(&file.name, bytes, &t.part, &t.format)?;
+    let (mut reading, mut any): (Option<csv::Reading>, bool) = (None, false);
+    for line in lines {
+        match &mut reading {
+            Some(r) => r.line(line, &mut |_| {
+                any = true;
+                Ok(())
+            })?,
+            None => reading = Some(csv::Reading::new(&line, &format, t, &file.star)?),
+        }
+        if any {
+            break;
+        }
+    }
+    Ok(any)
+}
+
+/// The checksum that the rows of this file have, and the one that they will have once it has other bytes.
+pub fn checksums(p: &Project, t: &Table, file: Found, new: &[u8]) -> Result<[String; 2], String> {
+    let d = deliver(p, t, file)?;
+    let content = checksum(new);
+    let named = t.fields.iter().any(|f| f.from_name);
+    Ok([d.sums[0].clone(), if named { named_sum(&content, &d.file.star) } else { content }])
 }
 
 fn deliver(p: &Project, t: &Table, file: Found) -> Result<Delivered, String> {
@@ -697,13 +791,13 @@ fn deliver(p: &Project, t: &Table, file: Found) -> Result<Delivered, String> {
     let state = state(&path).map_err(wrong)?;
     let content = match source::kind(&file.name) {
         // Excel writes other bytes each time it saves. What counts is the content of the sheet.
-        source::Kind::Excel => {
+        source::Kind::Excel => known_checksum(&path, format!("{:?}", (&t.part, t.format)), || {
             let bytes = std::fs::read(&path).map_err(wrong)?;
             let (lines, _) = source::lines(&file.name, &bytes, &t.part, &t.format).map_err(|e| format!("{}: {e}", file.name))?;
-            checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes())
-        }
-        _ => file_checksum(&path).map_err(wrong)?,
-    };
+            Ok(checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes()))
+        }),
+        _ => known_checksum(&path, String::new(), || file_checksum(&path).map_err(wrong)),
+    }?;
     // Under another name the same content means something else.
     let named = t.fields.iter().any(|f| f.from_name);
     let sum = if named { named_sum(&content, &file.star) } else { content.clone() };
@@ -776,6 +870,9 @@ fn named_sum(content: &str, star: &str) -> String {
 fn load_delivery(
     p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes, room: Room,
 ) -> Result<Change, String> {
+    if crate::person::is_unfinished(p)? {
+        return Err("das Löschen einer Person ist noch nicht zu Ende, und bis dahin passen Dateien und Tabellen vielleicht nicht zusammen. Lade noch einmal".into());
+    }
     if t.whole {
         return replace_delivery(p, name, t, old, bases, errors, notes, room);
     }
@@ -1327,6 +1424,8 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     let order = p.order().map_err(|n| format!("diese Tabellen lesen sich im Kreis: {}", n.join(", ")))?;
     progress.begin(raw.len() + order.len());
     let tests = testdata::names(&db);
+    // Finding out who was deleted takes a while, so only if something came.
+    let mut gone: Option<Option<crate::person::Gone>> = None;
     for (name, t) in raw {
         if tests.contains(name) {
             progress.start(name, "Testdaten".into());
@@ -1345,10 +1444,32 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         }
         let room = budget.left(&db);
         let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions, room)?;
+        let mut is_sifted = false;
+        if !(c.is_nothing() && c.warnings.is_empty()) && gone.is_none() {
+            gone = Some(crate::person::Gone::of(p)?);
+        }
+        if let Some(Some(g)) = &gone {
+            // Somebody whose data were deleted does not come back with a later delivery.
+            let old = db.table(name).map_or(0, Stored::rows);
+            let sifted = match &c.what {
+                What::Nothing => None,
+                What::All(t) => g.sift(name, t, room)?.map(|t| (t.rows(), What::All(t))),
+                What::Part(removed, t) => g.sift(name, t, room)?.map(|t| (old - removed.iter().map(Range::len).sum::<usize>() + t.rows(), What::Part(removed.clone(), t))),
+            };
+            if let Some((rows, what)) = sifted {
+                (c.after, c.what, is_sifted) = (rows, what, true);
+                bases.get_mut(name).into_iter().for_each(|b| b.rows = rows as i64);
+                c.warnings.push("darin stand noch einmal jemand, dessen Daten gelöscht sind. In die Datenbank kam davon nichts, aber die Lieferung selbst hat es noch".into());
+            }
+            c.warnings.iter_mut().for_each(|w| *w = g.text(w));
+        }
         let taken = c.what.held(room);
         budget.take(taken, &mut db);
         progress.done(&mut c);
         c.what.apply(name, &mut db)?;
+        if is_sifted && let (Some(b), Some(t)) = (bases.get_mut(name), db.table(name)) {
+            b.delivery = last_delivery(t)?;
+        }
         changes.push(c);
     }
     let mut run = Before { bases: &stored, deltas: BTreeMap::new() };
@@ -1403,7 +1524,10 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         changes.push(own_table(review::COMMENTS, review::comments(), &comments, &db, "Merkmale geändert")?);
     }
     if errors != known_errors || db.table(ERRORS).is_none() {
-        let rows: Vec<_> = errors.into_values().flatten().collect();
+        let mut rows: Vec<_> = errors.into_values().flatten().collect();
+        if let Some(g) = gone.map_or_else(|| crate::person::Gone::of(p), Ok)? {
+            rows.iter_mut().flatten().for_each(|v| if let Value::Utf8(s) = v { *s = g.text(s) });
+        }
         changes.push(own_table(ERRORS, error_schema(), &rows, &db, "aussortierte Zeilen")?);
     }
     if positions != known_positions {
@@ -1479,6 +1603,28 @@ mod tests {
     }
 
     /// Large and small ones, some in the file and some in the log, also after rows are gone.
+    #[test]
+    fn a_file_is_read_again_only_if_it_has_changed() {
+        let path = std::env::temp_dir().join(format!("jssdb-known-{}", std::process::id()));
+        let sum = |way: &str, content: &str| known_checksum(&path, way.into(), || Ok(content.into())).unwrap();
+        let old = |seconds| SystemTime::now() - Duration::from_secs(seconds);
+        let write = |content: &str| {
+            std::fs::write(&path, content).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(old(1000)).unwrap();
+        };
+        // Just written, it may change again at the same time.
+        std::fs::write(&path, "1").unwrap();
+        assert_eq!((sum("", "one"), sum("", "two")), ("one".into(), "two".into()));
+        write("1");
+        std::thread::sleep(SETTLED + Duration::from_millis(200));
+        assert_eq!((sum("", "one"), sum("", "two"), sum("sheet", "three")), ("one".into(), "one".into(), "three".into()));
+        // Another size, and on Linux also the same size and time.
+        write(if cfg!(unix) { "2" } else { "22" });
+        assert_eq!(sum("", "two"), "two");
+        std::fs::remove_file(&path).unwrap();
+        assert!(known_checksum(&path, String::new(), || Err("gone".into())).is_err());
+    }
+
     #[test]
     fn deliveries_are_found_without_loading_columns() {
         let path = std::env::temp_dir().join(format!("jssdb-deliveries-{}", std::process::id()));
