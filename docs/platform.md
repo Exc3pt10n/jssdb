@@ -1020,6 +1020,21 @@ Passwords are stored as Argon2id hashes. A new one needs 12 characters and must 
 
 This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the file `zugang/nutzer.yaml`.
 
+### The administration in the browser
+
+Who has signed in and has the role `alles` gets **Verwaltung** in the menu. It creates and deletes users, gives them roles and new passwords, and shows the state of the server, its backups, and which models were shipped to it and released on it. Everything it knows comes from the same places as the commands, `/health` and the messages. The state can be asked for (`/api/verwaltung/zustand`) also while the tables are damaged or somebody holds them.
+
+It opens a way that only accounts on the server had before, so it has rules of its own:
+
+- **Each change needs the password once more**, and a wrong one is counted as when changing one's own password and written into the protocol. A session that somebody took over cannot make a user.
+- **Nobody changes themselves.** Since whoever changes something must still have the role `alles` at that moment, one administrator always remains, also if two delete each other at the same time.
+- **Only local users change users.** For people with a company account the platform has no password to ask for. Roles of people from the company follow from their groups and are only shown.
+- **One person must not become two** on a server where models are [released](#by-way-of-a-test-server). Names in `--freigeber` get neither created nor a new password there, and who may release cannot change users at all, unless `--auch-eigene` is given. Who may release is shown, and changed only on the server.
+- **Roles are given, not edited.** They belong to the model.
+- **Only on the server** remain: who may release, secrets of sources, messages and the company sign-in, the certificate, the secret for `/metrics`, restoring, and updating.
+
+What it cannot prevent: an administrator who gives somebody a new password can sign in as this person. The protocol shows it.
+
 ### Signing in with the account of the company
 
 People can sign in with the account of their company: from an Active Directory in the own network, from Microsoft Entra ID, or from another provider that speaks OpenID Connect. Nobody has to be created here, because the groups there decide about the roles. `jssdb app anmeldung PROJEKT --einrichten` asks for everything, tries it, asks again with the answers so far as proposals if it does not work, and writes `zugang/anmeldung.yaml`; it needs a local administrator first. The file can also be written and changed by hand. For an Active Directory:
@@ -1117,6 +1132,12 @@ Without `--adresse` only this computer can connect. Any other address is refused
 - **`GET /metrics`** has the text format of Prometheus. It wants the secret of `jssdb app ueberwachung PROJEKT --neu` as `Authorization: Bearer ...`, or somebody signed in who may load. `zugang/ueberwachung.txt` has only its fingerprint. Names of tables are in there, values are not.
 
 Settings for Prometheus are in `packaging/linux/ueberwachung`. Tried on 1 January 2027 with Prometheus 3.5 on the same machine: a disk of 100 MB that was filled was told after 6 seconds, and a killed or frozen platform set off the alarm after 29 and 40 seconds. What is not watched: the log between two starts, and whether a full copy of a day is still readable later. Points are read again.
+
+## When a newer version is out
+
+`starten` asks GitHub once a day whether a newer version of JSSDB is published. If so, a link to its changes and files stands on the page, for people with the role `alles` and while nobody signs in, and a line in the log. Nothing is downloaded or installed.
+
+GitHub sees the address from which the computer reaches the internet and the word `jssdb`, but not which version runs, and nothing about the project. Without a way to the internet nothing happens and nobody is told. A proxy is taken from `HTTPS_PROXY`. `--ohne-versionshinweis` switches it off.
 
 ## Backups
 

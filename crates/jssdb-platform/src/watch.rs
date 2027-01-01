@@ -52,7 +52,7 @@ pub const DISK_TEMPORARY: Check = Check { key: "platte_zwischenstaende", title: 
 pub const PROTOCOL: Check = Check { key: "protokoll", title: "Protokoll kommt nicht an", late: "Seit über einer Viertelstunde nimmt das andere System keine Zeilen des Protokolls an" };
 
 /// Everything that some part may report. Another check has to be added here.
-const ALL: [Check; 13] = [BACKUP, POINTS, SECOND_BACKUP, DISK_SECOND, DATABASE, WRITING, CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW, DISK, DISK_BACKUPS, DISK_TEMPORARY, PROTOCOL];
+pub const ALL: [Check; 13] = [BACKUP, POINTS, SECOND_BACKUP, DISK_SECOND, DATABASE, WRITING, CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW, DISK, DISK_BACKUPS, DISK_TEMPORARY, PROTOCOL];
 
 /// Whether trouble with this key is reported to the board, and not worked out from the data.
 pub fn is_own(key: &str) -> bool {

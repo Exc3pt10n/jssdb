@@ -612,6 +612,24 @@ impl Sessions {
         self.open().get(token).map(|s| s.user.clone())
     }
 
+    /// How many people are signed in.
+    pub fn people(&self) -> usize {
+        self.open().values().filter(|s| s.since.elapsed() < SESSION).map(|s| &s.user).collect::<HashSet<_>>().len()
+    }
+
+    /// Make sure that it is still this person who sits there, before something that matters. Returns the hash of the password.
+    pub fn confirm(&self, users: &BTreeMap<String, User>, name: &str, password: &str) -> Result<String, String> {
+        self.verify(users, name, password, &format!("signed-in {name}"), &Limits::signed_in(name), None)?;
+        users.get(name).map(|u| u.hash.clone()).ok_or(WRONG.into())
+    }
+
+    /// A new password, and its hash.
+    pub fn make_password(&self) -> Result<(String, String), String> {
+        let new = new_password()?;
+        let typed = new.clone();
+        Ok((new, self.hashers.run(move || hash(&typed))??))
+    }
+
     /// Give somebody another password. Only this session of theirs goes on.
     pub fn change_password(&self, all: &Users, token: &str, name: &str, old: &str, new: &str) -> Result<(), String> {
         let users = all.read()?.unwrap_or_default();

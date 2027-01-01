@@ -135,7 +135,7 @@ fn delivery(p: &Project, db: &Database, g: &Gone, file: &str, tables: &[(&String
 
 fn has_value(t: &Stored, column: usize, v: &str) -> Result<bool, String> {
     for from in (0..t.rows()).step_by(PIECE) {
-        let c = t.read_rows(&[column], &[from..t.rows().min(from + PIECE)]).map_err(|e| e.to_string())?.remove(0);
+        let c = t.read_rows(&[column], std::slice::from_ref(&(from..t.rows().min(from + PIECE)))).map_err(|e| e.to_string())?.remove(0);
         if (0..c.len()).any(|r| matches!(c.get(r), Value::Utf8(s) if s == v)) {
             return Ok(true);
         }

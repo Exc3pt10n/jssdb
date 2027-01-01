@@ -1,5 +1,7 @@
 //! Reports and planning forms in a browser.
 
+mod admin;
+
 use crate::answers::Answers;
 use crate::functions;
 use crate::http::{self, Hurried, attachment, Request, Response, list, text};
@@ -30,6 +32,7 @@ use crate::testdata;
 use crate::tls::Tls;
 use crate::upload::{self, Sent, Uploads};
 use crate::workbook;
+use crate::newer::newer;
 use crate::company::{self, Company, Failed, Way};
 use crate::openid::BACK;
 use crate::users::{Sessions, Users, user_name};
@@ -218,6 +221,7 @@ struct Web {
     closed: AtomicBool,
     tls: Option<Tls>,
     backups: Option<PathBuf>,
+    second_backup: Option<PathBuf>,
     /// When the last backup was tried, and what went wrong.
     backup: Mutex<Tried>,
     /// The same for what is saved every few minutes: here, and on the other computer. The time is that of the last good one.
@@ -302,7 +306,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
         [CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW].iter().for_each(|c| watch.expect(*c, ANY_TIME));
     }
     watch::expect_rooms(&watch, &folders);
-    let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -1465,6 +1469,7 @@ impl Web {
             // Without these nobody could sign in. They say nothing about the project.
             ("GET", "/") => ("text/html", include_str!("web/index.html").into()),
             ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
+            ("GET", "/admin.js") => ("text/javascript", include_str!("web/admin.js").into()),
             ("GET", "/chart.js") => ("text/javascript", include_str!("web/chart.js").into()),
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
             ("POST", "/api/anmelden") => {
@@ -1534,6 +1539,8 @@ impl Web {
                 let headers = attachment(&format!("{}.xlsx", value("name")?));
                 return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers });
             }
+            // Before the tables are asked for, because it also shows what is wrong with them.
+            (_, path) if path.starts_with(admin::PATH) => ("application/json", self.administration(r)?),
             _ => {
                 let person = self.person(r)?;
                 load_own(self.app().store.database()).map_err(|e| ("500 Internal Server Error", e))?;
@@ -1789,6 +1796,7 @@ impl Web {
                         "planung" => planning_reach(&app.project, v, person, app.store.database()).ok().map(|_| planning_state(&app, v, person)),
                         "laeufe" => Rights::of(&app.project, &person.roles, &person.name, app.store.database()).load().then(|| self.runs_state(&app, person)),
                         "hochladen" => Some(uploads_state(&app, person)),
+                        "verwaltung" => person.roles.iter().any(|r| r == EVERYTHING).then(|| self.administration_state()),
                         _ => return None,
                     };
                     Some(state.map_or("null".into(), |s| text(&s)))
@@ -2293,7 +2301,7 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
         text(&name),
         person.company,
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
@@ -2302,6 +2310,8 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         rights.load(),
         !person.token.is_empty() && p.tables.iter().any(|(n, t)| upload::takes(t) && rights.upload(n)),
         if rights.load() { backup } else { "null" },
+        // For those who can do something about it.
+        newer().filter(|_| matches!(rights, Rights::Everything)).map_or("null".into(), |(n, page)| list([text(&n), text(&page)])),
         list(p.overviews.iter().filter_map(tiles)),
         list(p.reports.iter().filter(|(n, _)| rights.report(p, n) != Reach::Nothing).map(|(n, r)| list([text(n), text(&r.title)]))),
         list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)),

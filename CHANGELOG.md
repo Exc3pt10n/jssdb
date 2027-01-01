@@ -22,11 +22,13 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - Überwachung von außen: `/health` sagt, ob alles in Ordnung ist, `/metrics` liefert Messwerte für Prometheus. Regeln dafür liegen im Linux-Paket.
 - Paket für Linux-Server: Installieren, Aktualisieren und Zurückgehen mit je einem Befehl.
 - Neue Dateien im Browser oder mit `jssdb app hochladen` auf den Server bringen, mit Vorschau.
+- **Verwaltung** im Browser für die Rolle `alles`: Nutzer anlegen, Rollen zuteilen, neue Passwörter vergeben, dazu Zustand des Servers, Sicherungen und ausgelieferte Stände. Vor jeder Änderung an Nutzern fragt sie noch einmal nach dem Passwort.
 - Weg über einen Testserver (E-Q-P), je Server einstellbar: Der echte Server nimmt dann nur Stände an, die auf dem Testserver freigegeben wurden. Ohne Einstellung bleibt alles wie bisher.
 - Verfälschte Testdaten vom Server auf den Entwicklungs-PC holen: `jssdb app testdaten`.
 - Die `merkmale` einer Planung lassen sich ändern, auch wenn schon Werte eingetragen sind. Bis die Daten neu geladen sind, sagt die Seite, was zu tun ist.
 - Vorschau, bevor eine Excel-Datei in eine Planung übernommen wird.
 - `vorschlag` übersetzt Namen in einer Datei in die Schlüssel der Stammdaten und fragt bei ähnlichen Namen nach, auch bei Tippfehlern wie „Bäckerei Hansn“.
+- Hinweis auf der Seite, wenn es eine neuere Version gibt, für die Rolle `alles`. Installiert wird nichts von selbst. `--ohne-versionshinweis` schaltet ihn ab.
 - `jssdb app einrichten` zeigt, was nach einem Wiederherstellen noch fehlt. Das Firmenkonto lässt sich mit Fragen einrichten.
 - Warnung, wenn eine Lieferung frühere Zeilen wiederholt, und wenn ein Ausliefern die Änderung eines anderen rückgängig machen würde.
 - [Sicherheit der Plattform](docs/security.md): was geprüft ist, bekannte Lücken, Unterlagen für externe Tester (Englisch).
