@@ -126,6 +126,15 @@ impl<'a> Target<'a> {
         Ast::leaf(self.pos, Kind::Column { table: Some(self.alias.clone()), name: name.into() })
     }
 
+    /// The new value of the column at `c`, which may be its default.
+    pub fn stored(&self, c: usize, value: Ast) -> Ast {
+        let ty = self.type_of(c);
+        match value.kind {
+            Kind::Default => Ast::leaf(value.pos, Kind::Value(default_value(self.catalog, &self.table, &self.schema.fields[c].name), ty)),
+            _ => value.stored(ty),
+        }
+    }
+
     /// Where a column is, and its type.
     pub fn place(&self, at: usize, name: &str) -> Res<(usize, Type)> {
         let Some(i) = self.schema.index_of(name) else {
@@ -218,13 +227,13 @@ pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Re
     let kind = if set.is_empty() { ChangeKind::Delete } else { ChangeKind::Update };
     let (mut columns, mut values) = (Vec::new(), Vec::new());
     for (at, name, value) in set {
-        let (i, ty) = t.place(at, &name)?;
+        let (i, _) = t.place(at, &name)?;
         if columns.contains(&i) {
             return semantic(at, format!("column '{}' is set twice", clip(&name)));
         }
         check_value(&value)?;
         columns.push(i);
-        values.push(value.stored(ty));
+        values.push(t.stored(i, value));
     }
     // A row found together with several others is deleted once.
     let distinct = kind == ChangeKind::Delete && !from.is_empty();

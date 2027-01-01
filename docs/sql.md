@@ -124,7 +124,7 @@ it [if told to](server.md#writing). Tables from `--table` can only be read.
 
 - A row is changed if the condition is true for it, not if it is NULL.
 - Expressions see the old values, so `SET a = b, b = a` swaps two columns. A new value is converted as by
-  `CAST` to the type of the column. What would lose decimal places, such as f64 to i64, is an error.
+  `CAST` to the type of the column. What would lose decimal places, such as f64 to i64, is an error. `SET a = DEFAULT` gives the [default](#defaults-and-constraints) of the column.
 - If anything fails, such as a division by zero or a NULL in a column that allows none, nothing is changed.
 - Updated rows move to the end of the table. No result depends on that, only [speed](storage-design.md#removing-rows).
 - All that is read, also from the table itself, is as it was before the statement.

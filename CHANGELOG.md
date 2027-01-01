@@ -17,7 +17,7 @@ Noch in Arbeit.
 - Auffällige Ist-Werte stehen daneben, und ein Lauf weist darauf hin, wenn im letzten ganzen Monat neue dazukommen. Beides auch mit `jssdb app prognose`.
 - Views in SQL: `CREATE VIEW` speichert eine Abfrage unter einem Namen, der sich lesen lässt wie eine Tabelle. Auch Programme, die über PostgreSQL verbunden sind, sehen sie.
 - Tabellen in SQL ändern: `ALTER TABLE` fügt Spalten hinzu, entfernt sie, benennt sie um oder gibt ihnen einen anderen Typ.
-- Regeln für Tabellen in SQL: `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK` und `DEFAULT`. Was gegen sie verstößt, wird nicht gespeichert, auch wenn mehrere gleichzeitig schreiben.
+- Regeln für Tabellen in SQL: `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK` und `DEFAULT`. `UPDATE ... SET spalte = DEFAULT` setzt wieder den Vorgabewert. Was gegen sie verstößt, wird nicht gespeichert, auch wenn mehrere gleichzeitig schreiben.
 - Zeitzonen in SQL: Der Typ `TIMESTAMPTZ` hält einen Zeitpunkt fest, `AT TIME ZONE 'Europe/Berlin'` rechnet in Ortszeit um, auch über die Sommerzeit hinweg. Parquet-Dateien mit solchen Spalten lassen sich direkt laden.
 - Dezimalzahlen mit bis zu 38 Stellen in SQL, zum Beispiel `DECIMAL(38, 2)`, auch aus CSV- und Parquet-Dateien. Solche Spalten in Parquet-Dateien wurden bisher abgelehnt. Modelle der Plattform bleiben bei 18 Stellen.
 - SQL: `INTERSECT` und `EXCEPT`, auch mit `ALL`, zum Beispiel um zwei Tabellen zu vergleichen.
