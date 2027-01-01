@@ -38,8 +38,17 @@ fn key(t: &Table, columns: &[usize], row: usize) -> Vec<Part> {
 
 /// The keys of all rows.
 pub fn keys(t: &Table, columns: &[usize]) -> Result<HashSet<Vec<Part>>> {
-    t.load_columns(columns)?;
-    Ok((0..t.rows()).map(|r| key(t, columns, r)).collect())
+    const AT_ONCE: usize = 1 << 16;
+    // There can be far more rows than keys, so neither the columns nor room for all rows are taken.
+    let mut all = HashSet::new();
+    for from in (0..t.rows()).step_by(AT_ONCE) {
+        let rows = from..t.rows().min(from + AT_ONCE);
+        let some = t.read_rows(columns, std::slice::from_ref(&rows))?;
+        for r in 0..rows.len() {
+            all.insert(some.iter().map(|c| part(&c.get(r))).collect());
+        }
+    }
+    Ok(all)
 }
 
 /// The rows whose key is one of `wanted`.

@@ -157,7 +157,7 @@ jssdb app hochladen https://server.firma.de auftraege_roh Auftraege_2027.csv --n
 
 - **Nichts wird unbemerkt überschrieben.** Gibt es den Namen schon, nimm einen anderen. Kennt das Modell nur einen festen Namen, ersetzt die neue Datei die alte, und die Vorschau sagt es.
 - **Scheitert das Laden,** verschwindet die Datei wieder, und alle Tabellen sind wie vorher.
-- **Grenzen:** 2 GB je Datei, 50 MB bei Excel. Von dir können 10 Dateien zugleich warten. Sehr große Excel-Dateien lehnt der Server ab, damit ihm nicht der Speicher ausgeht. Speichere sie als CSV.
+- **Grenzen:** 2 GB je Datei, 50 MB bei Excel. Von dir können 10 Dateien zugleich warten. Sehr große Excel-Dateien lehnt der Server ab, damit ihm nicht der Speicher ausgeht. Speichere sie als CSV. Hat eine CSV-Datei zu viele Zeilen für den Speicher des Servers, sagt er, wie viele gehen. Verteile sie dann auf mehrere Dateien.
 - **Arten:** CSV, `.xlsx` und `.xlsm`. Andere, zum Beispiel `.xls` und Parquet, muss weiterhin jemand auf den Server kopieren.
 - **Wer was gebracht hat,** steht im Protokoll.
 
