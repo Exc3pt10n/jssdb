@@ -254,7 +254,11 @@ $ jssdb app pruefen JSSDB-Beispiel
 In Ordnung: 12 Merkmale, 5 Rohdaten, 5 Tabellen, 1 Sichten, 5 Berichte, 2 Übersichten, 1 Planungen
 ```
 
-Ändere später nicht die `merkmale` einer Planung, in der schon Werte stehen. JSSDB lehnt das ab, damit keine Eingabe verloren geht.
+Auch wenn schon Werte eingegeben sind, kannst du die `merkmale` einer Planung noch ändern. `jssdb app vorschau` zeigt vorher, was mit den Eingaben geschieht:
+
+- **Merkmal ergänzen:** Die bisherigen Eingaben stehen dort unter `(leer)`. Mit `bisher: {kunde: K01}` bekommen sie stattdessen einen festen Wert.
+- **Merkmal entfernen:** Fallen dabei mehrere Werte zu einem zusammen, lehnt JSSDB das zuerst ab und nennt ein Beispiel. Ist es so gewollt, ergänze `entfallen: [warengruppe]`. Dann werden die Werte addiert.
+- **Zurück:** Nimm das Merkmal wieder auf, dann ist auch die alte Aufteilung wieder da.
 
 ## Mehrere Themen in einem Projekt
 

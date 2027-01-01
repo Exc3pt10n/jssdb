@@ -157,6 +157,17 @@ pub fn report((old, old_files): (&Project, &Files), (new, new_files): (&Project,
             }
         }
     }
+    for (name, a) in &old.plannings {
+        let Some(b) = new.plannings.get(name) else { continue };
+        let (x, y) = (plain(&a.traits), plain(&b.traits));
+        let only = |one: &[&str], other: &[&str]| one.iter().filter(|t| !other.contains(t)).copied().collect::<Vec<_>>().join(", ");
+        let parts = [("neu", only(&y, &x)), ("entfernt", only(&x, &y))].into_iter().filter(|p| !p.1.is_empty());
+        let parts: Vec<_> = parts.map(|(word, all)| format!("{word} bei 'merkmale' {all}")).collect();
+        if !parts.is_empty() {
+            line(What::Planning, name, &parts.join("; "));
+            changed.push(Part::new(What::Planning, name));
+        }
+    }
     for name in old.plannings.keys().filter(|n| !new.plannings.contains_key(*n)) {
         line(What::Planning, name, "entfernt. Was dort eingegeben wurde, bleibt gespeichert, aber niemand sieht es");
         gone.push(Part::new(What::Planning, name));

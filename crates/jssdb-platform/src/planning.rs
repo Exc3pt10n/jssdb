@@ -958,7 +958,11 @@ fn append_to(name: &str, all: &[(&str, &[Written])], user: &str, store: &mut Sto
     let text = |s: &str| Value::Utf8(s.into());
     let row = |version: &str, (key, difference, _): &Written| {
         let end = [Value::Int64(*difference), text(user), time.clone()];
-        std::iter::once(text(version)).chain(key.iter().cloned()).chain(end).collect::<Vec<_>>()
+        // Behind them stand `Merkmale` that the planning had before.
+        let width = store.database().table(&Journal::table(name)).map_or(0, |t| t.schema().fields.len());
+        let mut row: Vec<_> = std::iter::once(text(version)).chain(key.iter().cloned()).chain(end).collect();
+        row.resize(row.len().max(width), Value::Null);
+        row
     };
     let rows: Vec<_> = all.iter().flat_map(|(v, entries)| entries.iter().map(|e| row(v, e))).collect();
     store.append_rows(&Journal::table(name), &rows).map_err(not_stored)

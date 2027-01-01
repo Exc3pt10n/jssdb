@@ -3,7 +3,9 @@
 
 use self::gather::Gather;
 use self::stream::{AllPositions, Known, POSITIONS, load_stream, position_rows, read_positions};
+use crate::carry;
 use crate::disk::not_stored;
+use crate::review;
 use crate::check::{broken_sql, columns, guides};
 use crate::csv;
 use crate::database::{query, rows_for, rows_within};
@@ -1356,6 +1358,7 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
             c.warnings.extend(crate::allowed::warnings(p, &c.table, t, &db)?);
         }
     }
+    let (mut comments, mut moved) = (review::all_comments(&db), false);
     for (name, plan) in &p.plannings {
         let (journal, schema) = (Journal::table(name), journal_schema(p, plan).ok_or("das Modell ist nicht gültig")?);
         match db.table(&journal) {
@@ -1363,17 +1366,24 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
                 let what = What::All(Stored::from_rows(schema, &[]).map_err(storage)?);
                 changes.push(Change { table: journal, before: None, after: 0, note: "für Eingaben".into(), warnings: Vec::new(), work: Work::default(), what });
             }
-            Some(t) if t.schema().fields != schema && t.rows() > 0 => {
-                return Err(format!(
-                    "planungen/{name}.yaml: die Merkmale oder der Typ der Kennzahl passen nicht mehr zu den {} Eingaben, die es \
-                     schon gibt. Nimm die Änderung zurück oder gib der Planung einen neuen Namen", t.rows()));
+            Some(t) if !carry::fits(t, &schema) && t.rows() > 0 => {
+                let mut c = carry::carry(name, plan, schema, t, &db)?;
+                if review::move_comments(name, &c.before, &c.filled, &mut comments) {
+                    // Their places name the `Merkmale` from now on.
+                    moved = true;
+                }
+                c.table.load().map_err(storage)?;
+                changes.push(Change { table: journal, before: Some(t.rows()), after: t.rows(), note: c.note, warnings: std::mem::take(&mut c.warnings), work: Work::default(), what: What::All(c.table) });
             }
-            Some(t) if t.schema().fields != schema => {
+            Some(t) if !carry::fits(t, &schema) => {
                 let what = What::All(Stored::from_rows(schema, &[]).map_err(storage)?);
                 changes.push(Change { table: journal, before: Some(0), after: 0, note: "Spalten geändert".into(), warnings: Vec::new(), work: Work::default(), what });
             }
             Some(_) => {}
         }
+    }
+    if moved {
+        changes.push(own_table(review::COMMENTS, review::comments(), &comments, &db, "Merkmale geändert")?);
     }
     if errors != known_errors || db.table(ERRORS).is_none() {
         let rows: Vec<_> = errors.into_values().flatten().collect();
