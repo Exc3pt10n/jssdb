@@ -6,7 +6,7 @@ Als Vorlage dient eine erfundene Wohnungsgesellschaft. Sie will wissen, in welch
 
 ## Dateien hineinlegen
 
-Ein Projekt ist ein Ordner, die Dateien kommen in dessen Unterordner `daten`. CSV, Excel und Parquet gehen. Jede Datei braucht genau eine Zeile mit Überschriften.
+Ein Projekt ist ein Ordner, die Dateien kommen in dessen Unterordner `daten`. CSV, Excel und Parquet gehen. Jede Datei braucht genau eine Zeile mit Überschriften. Hat eine Arbeitsmappe mehrere Blätter mit denselben Überschriften, etwa eins je Jahr, kommen sie zusammen in eine Tabelle.
 
 <!-- datei: wohnen/daten/Mieten_2026.csv -->
 ```csv

@@ -290,7 +290,7 @@ pub fn bring(p: &mut Project, db: &Database, sent: &Sent) -> Result<Option<u64>,
     }
     if kind(target) == FileKind::Excel {
         let bytes = fs::read(&sent.path).map_err(|e| failed(&sent.path, &e))?;
-        let sheets: Vec<_> = readers.iter().map(|n| p.tables[n].part.sheet.as_deref()).collect();
+        let sheets: Vec<_> = readers.iter().flat_map(|n| p.tables[n].part.sheets()).collect();
         crate::unpack::check(&bytes, &sheets, crate::unpack::budget())?;
     }
     if kind(target) == FileKind::Csv {

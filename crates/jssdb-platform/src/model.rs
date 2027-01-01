@@ -3,6 +3,7 @@
 use crate::mqtt::Key;
 use crate::stream::About;
 use crate::period::Period;
+use crate::source::SHEET;
 use crate::allowed::{Domain, Span};
 use crate::calendar::{Derived, Part};
 use crate::yaml::{self, Node, Value};
@@ -1619,6 +1620,13 @@ impl Reader<'_> {
             if let Some(n) = inner.get("spalte").filter(|_| from_name) {
                 inner.problem(n.line, "'spalte' und 'aus_dateiname' gehen nicht zusammen");
             }
+            let from_sheet = inner.one_of("aus_blatt", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            if let Some(n) = inner.get("spalte").filter(|_| from_sheet) {
+                inner.problem(n.line, "'spalte' und 'aus_blatt' gehen nicht zusammen");
+            }
+            if from_name && from_sheet {
+                inner.problem(line, "'aus_dateiname' und 'aus_blatt' gehen nicht zusammen");
+            }
             let message = inner.text("aus_nachricht").and_then(|(text, line)| {
                 let about = About::parse(&text);
                 if about.is_none() {
@@ -1637,6 +1645,7 @@ impl Reader<'_> {
                 inner.problem(n.line, "'spalte' und 'aus_nachricht' gehen nicht zusammen");
             }
             let heading = inner.text("spalte").map_or(name.clone(), |t| t.0);
+            let heading = if from_sheet { SHEET.into() } else { heading };
             let (unit, unit_of) = inner.unit();
             let total = inner.total();
             let places = inner.text("nachkommastellen").and_then(|(t, line)| {
@@ -2273,7 +2282,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)])
             // Nobody can take back a message, so a wrong one would stop all runs from then on.
             .unwrap_or(from_stream);
-        let known: &[&str] = if from_stream { &["typ", "spalte", "beschreibung", "aus_nachricht"] } else if from_database { &["typ", "spalte", "beschreibung"] } else { &["typ", "spalte", "beschreibung", "aus_dateiname"] };
+        let known: &[&str] = if from_stream { &["typ", "spalte", "beschreibung", "aus_nachricht"] } else if from_database { &["typ", "spalte", "beschreibung"] } else { &["typ", "spalte", "beschreibung", "aus_dateiname", "aus_blatt"] };
         t.fields = r.fields("felder", known);
         for f in &t.fields {
             if [crate::build::DELIVERY, crate::build::CHECKSUM].contains(&f.name.as_str()) {
@@ -2284,7 +2293,9 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
             t.origin = Some(read_origin(root, r, &t)?);
             return Some(t);
         }
-        t.part.sheet = r.text("blatt").map(|t| t.0);
+        let mut sheets = r.list("blatt").into_iter().map(|s| s.0);
+        (t.part.sheet, t.part.more) = (sheets.next(), sheets.collect());
+        t.part.told = !t.part.more.is_empty() || t.fields.iter().any(|f| f.heading == SHEET);
         if let Some((text, line)) = r.text("kopfzeile") {
             match text.parse() {
                 Ok(n) if n > 0 => t.part.header = n,
@@ -2312,6 +2323,9 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         };
         only(&["trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz"], kind == Csv, "CSV-Dateien");
         only(&["blatt"], kind == Excel, "Excel-Dateien");
+        if let Some(f) = t.fields.iter().find(|f| f.heading == SHEET && kind != Excel) {
+            r.problem(f.line, "'aus_blatt' gibt es nur für Excel-Dateien");
+        }
         return Some(t);
     }
     if kind == Kind::State {

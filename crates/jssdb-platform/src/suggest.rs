@@ -11,10 +11,11 @@ use crate::model::{Course, Kind, NOT_KNOWN, Project, Table, Type, Update, is_nam
 use crate::relations;
 use crate::sap;
 use crate::stream::{self, Message};
-use crate::source::{Look, Kind as FileKind, Part, fits, kind as file_kind};
+use crate::sheets;
+use crate::source::{Look, Kind as FileKind, Part, SHEET, fits, kind as file_kind};
 use crate::yaml::quote;
 use jssdb_types::{Meaning, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 /// Files to add to a project, and what a person should confirm.
@@ -198,6 +199,25 @@ fn free(name: &str, taken: impl Fn(&str) -> bool) -> String {
     std::iter::once(name.to_string()).chain(numbered).find(|n| !taken(n)).unwrap_or_default()
 }
 
+/// Asks about codes that differ only in capitals, such as 85123A and 85123a. Reports show both.
+fn spelled_twice(columns: &[Column], records: &[Record]) -> Option<String> {
+    let found: Vec<String> = columns.iter().enumerate().filter(|(_, c)| c.is_trait && c.ty == Type::TEXT && c.through.is_none()).filter_map(|(i, c)| {
+        let values: BTreeSet<&str> = records[1..].iter().map(|r| r.values.get(i).map_or("", |v| v.trim())).filter(|v| !v.is_empty()).collect();
+        // Codes have no spaces. In descriptions, capitals rarely matter.
+        if values.iter().filter(|v| v.contains(' ')).count() * 10 > values.len() {
+            return None;
+        }
+        let mut same: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        values.into_iter().for_each(|v| same.entry(v.to_uppercase()).or_default().push(v));
+        let twice: Vec<&Vec<&str>> = same.values().filter(|v| v.len() > 1).collect();
+        let first = twice.first()?;
+        let how = if let [_] = twice[..] { "steht ein Wert".to_string() } else { format!("stehen {} Werte", twice.len()) };
+        Some(format!("In '{}' {how} in verschiedener Schreibweise, etwa {}. Berichte zeigen sie getrennt. Meinen sie dasselbe? Dann nimm in der Umrechnung UPPER({}) AS {}",
+            c.name, first.join(" und "), ident(&c.raw), ident(&c.name)))
+    }).collect();
+    (!found.is_empty()).then(|| found.join(". "))
+}
+
 /// Whether some part of a name says that a number only names something.
 fn names_something(name: &str) -> bool {
     const PARTS: [&str; 16] = [
@@ -213,11 +233,11 @@ fn names_something(name: &str) -> bool {
 }
 
 /// Whether a name speaks of a year, as `baujahr` does. `umsatz_lfd_jahr` does too, so only the values tell.
-fn names_year(name: &str) -> bool {
+pub(crate) fn names_year(name: &str) -> bool {
     name.split('_').any(|p| p == "year" || p.ends_with("jahr") && p != "vorjahr")
 }
 
-fn are_years(values: &[&str]) -> bool {
+pub(crate) fn are_years(values: &[&str]) -> bool {
     values.iter().all(|v| v.trim().parse().is_ok_and(|y: i64| (1800..=2200).contains(&y)))
 }
 
@@ -355,7 +375,7 @@ fn number_type(values: &[&str], format: &Format) -> Option<Type> {
     all(values, Type::FLOAT, format).then_some(Type::FLOAT)
 }
 
-fn date_type(values: &[&str], format: &Format) -> Option<Type> {
+pub(crate) fn date_type(values: &[&str], format: &Format) -> Option<Type> {
     let time = Type { ty: Type::INTEGER.ty, meaning: Meaning::Timestamp };
     [Type::DATE, time].into_iter().find(|t| all(values, *t, format))
 }
@@ -375,8 +395,8 @@ fn only_some(look: &Look, records: usize) -> Option<String> {
 }
 
 /// The records of a file from the headings on.
-fn detect(file: &str, sheet: Option<String>, look: &Look, questions: &mut Vec<String>) -> Result<(Format, Part, Vec<Record>), String> {
-    let mut part = Part { sheet, header: 0 };
+pub(crate) fn detect(file: &str, sheet: Option<String>, look: &Look, questions: &mut Vec<String>) -> Result<(Format, Part, Vec<Record>), String> {
+    let mut part = Part { sheet, ..Part::default() };
     if file_kind(file) == FileKind::Csv {
         let mut done = Err(String::new());
         for bytes in look.texts() {
@@ -493,8 +513,14 @@ pub struct Sample {
     pub complete: bool,
 }
 
-/// Propose a model for a file that will be at `file` in the project, with tables called after `name`.
-pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, look: &Look) -> Result<Suggestion, String> {
+/// Propose a model for a file that will be at `file` in the project, with tables called after `name`. With `own`
+/// somebody has chosen it, because the file shall get a model of its own.
+pub fn suggest(p: &Project, (name, own): (&str, bool), file: &str, sheet: Option<String>, look: &Look) -> Result<Suggestion, String> {
+    let book = if file_kind(file) == FileKind::Excel { Some(sheets::Group::of(sheet.as_deref(), look)?) } else { None };
+    let sheet = book.as_ref().map_or(sheet, |b| b.sheet.clone());
+    if let Some(s) = book.as_ref().filter(|_| !own).map(|b| sheets::join(p, file, look, b)).transpose()?.flatten() {
+        return Ok(s);
+    }
     // The next delivery of a table that is there already needs no model of its own.
     if p.tables.contains_key(name) {
         let (_, _, records) = detect(file, sheet.clone(), look, &mut Vec::new())?;
@@ -507,8 +533,30 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, look:
         return Ok(s);
     }
     propose(p, name, &title(name, look.stem()), |questions| {
-        let (format, part, mut records) = detect(file, sheet, look, questions)?;
+        let (format, mut part, mut records) = detect(file, sheet, look, questions)?;
         questions.extend(only_some(look, records.len()));
+        let (mut only, mut own_field) = (None, String::new());
+        if let Some(b) = &book {
+            b.warn(file, questions);
+            if !b.more.is_empty() {
+                drop(records);
+                let all = b.read(file, look, &mut part)?;
+                let of_sap = sap::fields(all.head());
+                let raw: Vec<String> = all.head().iter().zip(&of_sap).map(|(h, k)| k.map_or_else(|| name_of(h), |k| k.0.into())).collect();
+                if let Some(time) = all.time() {
+                    let field = free("blatt", |n| raw.iter().any(|r| r == n));
+                    questions.push(format!("Die Blätter {} haben dieselben Spalten und kommen zusammen in eine Tabelle. Stimmt das?", sheets::names(&b.all())));
+                    let column = all.head().iter().position(|h| h == all.heading(time)).map_or("", |i| raw[i].as_str());
+                    only = all.overlaps(time, (column, &field), questions);
+                    own_field = format!("  {field}: {{typ: text, aus_blatt: ja}}\n");
+                    records = all.without(only.as_ref());
+                } else {
+                    questions.push(format!("Die Blätter {} haben dieselben Spalten und kommen zusammen in eine Tabelle. Eine Spalte mit der Zeit haben sie nicht, deshalb sagt das Merkmal \
+                                            'blatt', woher eine Zeile ist. Wofür stehen die Blätter, etwa für Jahre, Monate oder Orte? Nenne das Merkmal danach", sheets::names(&b.all())));
+                    records = all.0;
+                }
+            }
+        }
         if let Some((known, t)) = same_columns(p, &records[0]) {
             let then = if fits(&t.file, file).is_some() {
                 format!("Dann lösche die neuen Dateien des Modells wieder, aber nicht {file}, und führe das Projekt aus")
@@ -542,13 +590,13 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, look:
             );
         }
         if let Some(sheet) = &part.sheet {
-            let _ = writeln!(raw, "blatt: {}", quote(sheet));
+            let _ = writeln!(raw, "blatt: {}", sheets::written(sheet, &part.more));
         }
         if part.header > 0 {
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
-        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star })
+        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star, own_field, only: only.map(|o| o.sql) })
     })
 }
 
@@ -573,7 +621,7 @@ fn widen(p: &Project, name: &str, file: &str, look: &Look) -> Result<Option<Sugg
     }
     let Some((raw, t, records, format, new)) = found.filter(|f| !f.4.is_empty()) else { return Ok(None) };
     let only = records.iter().map(|r| Record { line: r.line, values: new.iter().map(|i| r.values[*i].clone()).collect() }).collect();
-    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, stream: None, turned: None, star: None };
+    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, stream: None, turned: None, star: None, own_field: String::new(), only: None };
     let mut s = Suggestion::default();
     s.questions.extend(only_some(look, found.records.len()));
     let filled = extend::filled_by(p, raw);
@@ -663,10 +711,10 @@ pub fn sap_part(file: &str, look: &Look) -> Option<sap::Part> {
 
 /// The `Rohdaten` whose files have just these headings.
 fn same_columns<'a>(p: &'a Project, head: &Record) -> Option<(&'a String, &'a Table)> {
-    let there: HashSet<&str> = head.values.iter().map(|h| h.trim()).collect();
+    let there: HashSet<&str> = head.values.iter().map(|h| h.trim()).filter(|h| *h != SHEET).collect();
     p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw && t.origin.is_none()).find(|(_, t)| {
         let turned = |name: &str| t.turn.as_ref().is_some_and(|turn| turn.field == name || turn.value == name);
-        let fields = t.fields.iter().filter(|f| !f.from_name && !turned(&f.name)).map(|f| f.heading.trim());
+        let fields = t.fields.iter().filter(|f| !f.from_name && f.heading != SHEET && !turned(&f.name)).map(|f| f.heading.trim());
         let wanted: HashSet<&str> = fields.chain(t.turn.iter().flat_map(|turn| turn.columns.iter().map(|c| c.0.trim()))).collect();
         wanted == there
     })
@@ -695,6 +743,8 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
             turned: None,
             stream: None,
             star: None,
+            own_field: String::new(),
+            only: None,
         })
     })
 }
@@ -727,6 +777,8 @@ pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), me
             turned: None,
             stream: Some(about),
             star: None,
+            own_field: String::new(),
+            only: None,
         })
     })
 }
@@ -749,6 +801,10 @@ struct Found {
     stream: Option<HashMap<String, &'static str>>,
     /// If the table reads several files: the type of what tells their names apart.
     star: Option<Type>,
+    /// A line for a field of the `Rohdaten` that nobody needs in the table.
+    own_field: String,
+    /// Which rows the table gets.
+    only: Option<String>,
 }
 
 /// Months that stood side by side. The records have them one below the other already.
@@ -967,6 +1023,9 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
         c.is_trait = true;
         s.questions.push(format!("Keine Spalte sieht nach einem Merkmal aus. Ich nehme '{}'. Stimmt das?", c.name));
     }
+    if let Some(q) = spelled_twice(&columns, &found.records) {
+        s.questions.push(q);
+    }
     let valid = validity(&columns);
     let traits: Vec<&Column> = columns.iter().filter(|c| c.is_trait).collect();
     let measures: Vec<&Column> = columns.iter().filter(|c| !c.is_trait).collect();
@@ -1151,6 +1210,10 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
             let _ = writeln!(raw, "  {}: {{typ: {}, aus_nachricht: {about}}}", c.raw, quote(&c.ty.name()));
             continue;
         }
+        if c.heading == SHEET {
+            let _ = writeln!(raw, "  {}: {{typ: {}, aus_blatt: ja}}", c.raw, quote(&c.ty.name()));
+            continue;
+        }
         // A flow map ends a plain scalar at a comma.
         let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&if c.month { Type::DATE } else { c.ty }.name()), quote(c.heading.trim()));
     }
@@ -1158,6 +1221,7 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
         raw.push_str("  nummer: {typ: ganzzahl, aus_nachricht: nummer}\n");
     }
     raw.push_str(&told);
+    raw.push_str(&found.own_field);
     s.files.push((format!("tabellen/{raw_table}.yaml"), raw));
 
     s.files.extend(found.query);
@@ -1261,7 +1325,8 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
     }
     let more = (part == Some(sap::Part::Relations) && gilt.is_some()).then(|| sap::relations(p, name, &mut rows));
     let only = more.as_ref().filter(|m| !m.only.is_empty()).map(|m| m.only.join(" AND "));
-    let only = only.or(changes.and_then(|c| c.only)).map_or(String::new(), |o| format!("WHERE {o}\n"));
+    let only = [only.or(changes.and_then(|c| c.only)), found.only.clone()].into_iter().flatten().map(|o| format!("({o})")).reduce(|a, b| format!("{a} AND {b}"));
+    let only = only.map(|o| if o.contains(") AND (") { o } else { o[1..o.len() - 1].to_string() }).map_or(String::new(), |o| format!("WHERE {o}\n"));
     let joins: String = through.iter().map(|(c, t)| t.join(&c.raw) + "\n").collect();
     s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n{joins}{only}", select.join(",\n"), ident(&raw_table))));
     if let Some(m) = more {
@@ -1486,7 +1551,7 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
     for (i, heading) in records[0].values.iter().enumerate() {
         let values = filled(records, i);
         let used = |n: &str| columns.iter().any(|c| c.raw == n || c.name == n) || ["ladung", "pruefsumme"].contains(&n);
-        let of_sap = known_names[i].map(|k| k.0);
+        let of_sap = known_names[i].map(|k| k.0).or((heading == SHEET).then_some("blatt"));
         let raw = free(&of_sap.map_or_else(|| name_of(heading), String::from), used);
         let label = match of_sap {
             Some("gueltig_ab") => "Gültig ab".into(),

@@ -404,14 +404,16 @@ impl<'a> Reading<'a> {
 
     pub fn line(&mut self, r: Record, each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(), String> {
         let (t, format, bad) = (self.t, &self.format, &mut self.bad);
+        // Each sheet counts its lines anew.
+        let place = || r.values.last().filter(|_| !t.part.more.is_empty()).map_or(String::new(), |s| format!(" (Blatt '{s}')"));
         if r.values.len() != self.width {
-            let reason = format!("{} Werte statt {}", r.values.len(), self.width);
+            let reason = format!("{} Werte statt {}{}", r.values.len(), self.width, place());
             return keep(bad, Bad { line: r.line, column: String::new(), value: String::new(), reason });
         }
         let read = |f: &Field, i: usize, heading: &str| {
             let v = &r.values[i];
             value(v, f.ty, format).ok_or_else(|| {
-                let reason = format!("ist kein Wert vom Typ {}", f.ty.name());
+                let reason = format!("ist kein Wert vom Typ {}{}", f.ty.name(), place());
                 Bad { line: r.line, column: heading.into(), value: short(v), reason }
             })
         };

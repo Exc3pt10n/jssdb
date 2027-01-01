@@ -37,7 +37,7 @@ fn sample(t: &Stored, rows: &Range<usize>, number: i64, own: usize) -> Result<Sa
 }
 
 /// The table that adds up what this one gets, if there is one.
-fn adds_up<'a>(p: &'a Project, name: &str) -> Option<&'a str> {
+pub fn adds_up<'a>(p: &'a Project, name: &str) -> Option<&'a str> {
     let order = p.order().ok()?;
     let adds = |t: &Table, reads: &[String]| match t.kind {
         Kind::Raw => false,
