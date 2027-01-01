@@ -418,6 +418,43 @@ fn select_distinct() {
 }
 
 #[test]
+fn intersect_and_except() {
+    assert_eq!(rows("SELECT id FROM t INTERSECT SELECT id FROM u"), ["1", "3"]);
+    assert_eq!(rows("SELECT id FROM t EXCEPT SELECT id FROM u"), ["2", "4", "5"]);
+    assert_eq!(rows("SELECT id FROM u EXCEPT DISTINCT SELECT id FROM t"), ["9"]);
+    // NULLs are equal to each other.
+    assert_eq!(rows("SELECT g FROM t INTERSECT SELECT g FROM u"), ["NULL", "a"]);
+    assert_eq!(rows("SELECT g FROM t EXCEPT SELECT g FROM u"), ["b"]);
+    assert_eq!(rows("SELECT id FROM t EXCEPT SELECT id FROM empty"), ["1", "2", "3", "4", "5"]);
+    assert_eq!(rows("SELECT id FROM t INTERSECT SELECT id FROM empty"), [""; 0]);
+    // g is a, b, a, NULL, b in t and a, c, d, NULL in u.
+    assert_eq!(rows("SELECT g FROM t INTERSECT ALL SELECT g FROM t"), ["NULL", "a", "a", "b", "b"]);
+    assert_eq!(rows("SELECT g FROM t INTERSECT ALL SELECT g FROM u"), ["NULL", "a"]);
+    assert_eq!(rows("SELECT g FROM t EXCEPT ALL SELECT g FROM u"), ["a", "b", "b"]);
+    assert_eq!(rows("SELECT g FROM t EXCEPT ALL SELECT g FROM u EXCEPT ALL SELECT g FROM u EXCEPT ALL SELECT g FROM m, t WHERE m.id = 1 AND t.id = 2"), ["b"]);
+    // More than two parts, and a part that has a row twice does not count twice.
+    assert_eq!(rows("SELECT id FROM t INTERSECT SELECT id FROM u INTERSECT SELECT id FROM m WHERE id > 1"), ["3"]);
+    assert_eq!(rows("SELECT id FROM m INTERSECT SELECT id FROM u INTERSECT SELECT id FROM t WHERE id = 1"), ["1"]);
+    assert_eq!(rows("SELECT id FROM u INTERSECT ALL SELECT id FROM u INTERSECT ALL SELECT id FROM u"), ["1", "3", "3", "9"]);
+    // INTERSECT binds tighter, the others go from left to right.
+    assert_eq!(rows("SELECT id FROM m UNION SELECT id FROM t INTERSECT SELECT id FROM u WHERE id = 9"), ["1", "2", "3"]);
+    assert_eq!(rows("(SELECT id FROM m UNION SELECT id FROM t) INTERSECT SELECT id FROM u"), ["1", "3"]);
+    assert_eq!(rows("SELECT id FROM t EXCEPT SELECT id FROM u UNION SELECT id FROM u WHERE id = 1"), ["1", "2", "4", "5"]);
+    assert_eq!(rows("SELECT id FROM t EXCEPT (SELECT id FROM u UNION SELECT id FROM t WHERE id > 3)"), ["2"]);
+    assert_eq!(rows("SELECT id FROM u UNION ALL SELECT id FROM u EXCEPT ALL SELECT id FROM t"), ["1", "3", "3", "3", "9", "9"]);
+    assert_eq!(rows("SELECT id FROM t EXCEPT SELECT id FROM t WHERE id > 2 EXCEPT ALL SELECT id FROM u"), ["2"]);
+    // Names, types, and what applies to the whole.
+    assert_eq!(names("SELECT id AS k, id AS k FROM t EXCEPT SELECT id AS z, 1 FROM u"), ["k", "k_1"]);
+    assert_eq!(rows("SELECT id FROM t INTERSECT SELECT w FROM u"), ["1.0", "2.0", "3.0", "4.0"]);
+    assert_eq!(rows("SELECT NULL AS g FROM t INTERSECT SELECT g FROM u"), ["NULL"]);
+    assert_eq!(rows("SELECT id AS k FROM t EXCEPT SELECT id FROM u ORDER BY k DESC LIMIT 2"), ["5", "4"]);
+    assert_eq!(rows("(SELECT id FROM t ORDER BY id LIMIT 3) EXCEPT (SELECT id FROM t ORDER BY id LIMIT 1) ORDER BY 1 DESC"), ["3", "2"]);
+    assert_eq!(rows("SELECT id FROM m WHERE id IN (SELECT id FROM t EXCEPT SELECT id FROM u)"), ["2"]);
+    assert_eq!(rows("WITH a AS (SELECT id FROM t INTERSECT SELECT id FROM u) SELECT count(*) FROM a"), ["2"]);
+    assert_eq!(common::changed(&db(), "INSERT INTO u (id, w) SELECT id, 0.0 FROM t EXCEPT SELECT id, 0.0 FROM u").unwrap().rows(), 7);
+}
+
+#[test]
 fn union() {
     assert_eq!(rows("SELECT id FROM t UNION SELECT id FROM u"), ["1", "2", "3", "4", "5", "9"]);
     assert_eq!(rows("SELECT id FROM u UNION ALL SELECT id FROM u WHERE id = 3"), ["1", "3", "3", "3", "3", "9"]);
