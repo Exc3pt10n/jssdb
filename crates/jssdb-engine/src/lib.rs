@@ -15,7 +15,7 @@ use jssdb_jqir::{Node, Plan, ValidatedPlan, build::scan, print, validate};
 use jssdb_optimizer::{
     Advisor, AdvisorConfig, BackendId, BackendKind, CalibrationConfig, CalibrationReport, Candidate,
     Choice, Estimate, Learner, LearnerConfig, ModelStore, Outcome, Recommendation, Record,
-    Statistics, TableStatistics, TelemetryLog, calibrate, estimate, unpruned_features, repeated, rewrite,
+    ColumnStatistics, Statistics, TableStatistics, TelemetryLog, calibrate, estimate, unpruned_features, repeated, rewrite,
 };
 use jssdb_storage::{Database, Table};
 use jssdb_types::{Cancel, Error, Result};
@@ -345,10 +345,12 @@ impl Engine {
     /// Returns whether there is too little room for all, so that only the vectorized backend can run the plan.
     fn load(&self, plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> Result<bool> {
         let streamed = !db.load_within(plan.root(), cancel)?.is_empty();
+        let is_loaded = |table: &str, c: usize| db.table(table).is_some_and(|t| t.columns().get(c).is_some_and(|c| c.is_loaded()));
         let unknown = |stats: &Statistics| -> Vec<(String, Vec<usize>)> {
             let mut out = Vec::new();
             plan.root().each_scan(&mut |table, columns| {
-                let known = |t: &TableStatistics| columns.iter().all(|c| t.columns.get(*c).is_none_or(|c| c.known));
+                let enough = |c: usize, s: &ColumnStatistics| s.known || s.unreadable && !is_loaded(table, c);
+                let known = |t: &TableStatistics| columns.iter().all(|c| t.columns.get(*c).is_none_or(|s| enough(*c, s)));
                 // Without statistics there is nothing to complete, see `refresh`.
                 if stats.table(table).is_some_and(|t| !known(t)) {
                     out.push((table.to_string(), columns.to_vec()));
@@ -356,16 +358,20 @@ impl Engine {
             });
             out
         };
-        if unknown(&self.stats.read().unwrap_or_else(PoisonError::into_inner)).is_empty() {
+        let known = self.stats.read().unwrap_or_else(PoisonError::into_inner);
+        let missing = unknown(&known);
+        if missing.is_empty() {
             return Ok(streamed);
         }
-        let mut stats = self.stats.write().unwrap_or_else(PoisonError::into_inner);
-        // Another query may have done it meanwhile.
-        for (table, columns) in unknown(&stats) {
-            if let Some(t) = db.table(&table) {
-                stats.collect_for(&table, t, &columns);
+        // Others need not wait while something is read. Two queries may read the same.
+        let mut own = known.only(missing.iter().map(|(table, _)| table));
+        drop(known);
+        for (table, columns) in &missing {
+            if let Some(t) = db.table(table) {
+                own.collect_for(table, t, columns, cancel)?;
             }
         }
+        self.stats.write().unwrap_or_else(PoisonError::into_inner).learn(own);
         Ok(streamed)
     }
 

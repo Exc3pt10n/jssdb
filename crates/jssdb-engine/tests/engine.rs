@@ -217,7 +217,7 @@ fn estimates_are_close_for_columns_that_stay_in_their_file() {
     let rows = |s: &jssdb_optimizer::Statistics, sql: &str| jssdb_optimizer::estimate(&plan(sql, &all), s).rows;
     let conditions = ["k >= 3", "k = 1 AND id < 2000000", "k IS NULL OR k < 2"];
     for known in [false, true] {
-        s.collect_for("t", db.table("t").unwrap(), if known { &[1, 0] } else { &[1] });
+        s.collect_for("t", db.table("t").unwrap(), if known { &[1, 0] } else { &[1] }, &Cancel::new()).unwrap();
         for c in &conditions[..if known { 3 } else { 1 }] {
             let sql = format!("SELECT count(*) AS n FROM t WHERE {c}");
             let Value::Int64(n) = execute(&plan(&sql, &all), &all, Backend::Vectorized(Default::default()), Limits::default()).unwrap().rows[0][0] else {
@@ -227,10 +227,114 @@ fn estimates_are_close_for_columns_that_stay_in_their_file() {
             assert!((0.8..1.25).contains(&(got / n as f64)), "{c}: {got} instead of {n}");
         }
     }
+    // Two queries that learn about different columns at once lose nothing.
+    let mut both = jssdb_optimizer::Statistics::default();
+    for c in [0, 1] {
+        let mut one = jssdb_optimizer::Statistics::default();
+        one.collect_for("t", db.table("t").unwrap(), &[c], &Cancel::new()).unwrap();
+        both.learn(one);
+    }
+    let sql = format!("SELECT id FROM t WHERE {}", conditions[1]);
+    assert_eq!(rows(&both, &sql), rows(&s, &sql));
     // What is unknown must not look like NULL.
     let got = rows(&s, "SELECT id FROM t WHERE x IS NOT NULL");
     assert!(got > 1e6, "{got}");
     assert!(db.table("t").unwrap().columns().iter().all(|c| !c.is_loaded()));
+}
+
+/// Calls a function before it reads a part of a column, which fails if that says so.
+struct Watched<F>(Elsewhere, F);
+
+impl<F: Fn() -> bool + Send + Sync> Source for Watched<F> {
+    fn read(&self, column: usize, more: usize) -> Result<Column, LoadError> {
+        self.0.read(column, more)
+    }
+    fn bytes(&self, column: usize) -> usize {
+        self.0.bytes(column)
+    }
+    fn piece(&self, column: usize, rows: std::ops::Range<usize>) -> Result<Column, LoadError> {
+        if (self.1)() { self.0.piece(column, rows) } else { Err(LoadError { damaged: true, message: "a bad disk".into() }) }
+    }
+    fn dictionary(&self, column: usize) -> Result<Option<jssdb_storage::Dictionary>, LoadError> {
+        self.0.dictionary(column)
+    }
+    fn zones(&self, column: usize) -> Result<Arc<jssdb_storage::Zones>, LoadError> {
+        self.0.zones(column)
+    }
+}
+
+/// A database whose table `t` stays in its file, which calls `f` for each part.
+fn watched(all: &Database, f: impl Fn() -> bool + Send + Sync + 'static) -> Database {
+    let mut db = all.clone();
+    let t = all.table("t").unwrap();
+    db.insert("t", t.moved_to(&(Arc::new(Watched(Elsewhere(t.clone()), f)) as Arc<dyn Source>)));
+    db.release(0);
+    db.set_room(0);
+    db
+}
+
+const JOINED: &str = "SELECT sum(t.id) AS s FROM t JOIN u ON t.id = u.id WHERE t.k = 1";
+
+#[test]
+fn reading_parts_of_a_table_does_not_keep_others_waiting() {
+    use std::sync::mpsc::channel;
+    use std::sync::{Condvar, Mutex};
+    let all = db(300_000);
+    let (started, has_started) = channel();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (theirs, started) = (gate.clone(), Mutex::new(started));
+    let db = watched(&all, move || {
+        let _ = started.lock().unwrap().send(());
+        drop(theirs.1.wait_while(theirs.0.lock().unwrap(), |open| !*open).unwrap());
+        true
+    });
+    let planner = jssdb_optimizer::Planner::new();
+    std::thread::scope(|s| {
+        let (planner, db) = (&planner, &db);
+        let slow = s.spawn(move || planner.improve(&plan(JOINED, db), db, &Cancel::new()).map(drop));
+        has_started.recv().unwrap();
+        let (done, is_done) = channel();
+        s.spawn(move || {
+            let other = plan("SELECT sum(a.id) AS s FROM u AS a JOIN u AS b ON a.id = b.id", db);
+            done.send(planner.improve(&other, db, &Cancel::new()).map(drop)).unwrap();
+        });
+        let other = is_done.recv_timeout(std::time::Duration::from_secs(60));
+        // Also if the test fails.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        other.expect("the other query waits").unwrap();
+        slow.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn reading_parts_of_a_table_can_be_cancelled_and_is_not_repeated_if_it_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let all = db(3_000_000);
+    let (cancel, reads) = (Cancel::new(), Arc::new(AtomicUsize::new(0)));
+    let (c, r) = (cancel.clone(), reads.clone());
+    let db = watched(&all, move || {
+        r.fetch_add(1, Ordering::Relaxed);
+        c.cancel();
+        false
+    });
+    let p = plan(JOINED, &db);
+    let planner = jssdb_optimizer::Planner::new();
+    assert_eq!(planner.improve(&p, &db, &cancel).err(), Some(Error::Cancelled));
+    // Each thread notices it before the next part.
+    let stopped = reads.swap(0, Ordering::Relaxed);
+    assert!((1..=std::thread::available_parallelism().unwrap().get()).contains(&stopped), "{stopped} reads");
+    for first in [true, false] {
+        planner.improve(&p, &db, &Cancel::new()).unwrap();
+        assert_eq!(reads.swap(0, Ordering::Relaxed) > 0, first);
+    }
+    let e = engine_without_gpu();
+    e.refresh(&all);
+    assert!(matches!(e.execute(&p, &db), Err(Error::Storage(_))), "the query itself reports it");
+}
+
+fn engine_without_gpu() -> Engine {
+    Engine::new(EngineOptions { gpu: false, threads: 2, ..Default::default() })
 }
 
 #[test]

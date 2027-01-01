@@ -103,6 +103,10 @@ row (about 0.05% of the table), several correlated join keys, and skewed join ke
 statistics are not refreshed automatically. Statistics of a table with another schema are
 ignored, and `Estimate::complete` is then false.
 
+Parts of columns that are not loaded are read without a lock, so other queries go on meanwhile. Two queries may
+read the same parts then. Cancelling a query ends this, too. A column that cannot be read stays unknown until it is
+loaded or its table changes, and the query itself reports the damage.
+
 `cargo run --release -p jssdb-optimizer --example estimate_quality [ROWS]` prints the q-error
 of 18 queries on generated data, with and without sketches.
 
