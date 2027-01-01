@@ -309,7 +309,7 @@ Gib AICA nie ein Passwort. Es braucht keines.
 ## Zurücknehmen und aufbewahren
 
 - **Rückgängig in AICA** nimmt Änderungen am Modell zurück, nicht die Daten. Der nächste Lauf rechnet dann mit dem alten Modell.
-- **Mit Git** behältst du jeden Stand des Modells. Die Datenbank und die Nutzer gehören nicht hinein. JSSDB legt dafür passende `.gitignore`-Dateien an.
+- **Mit Git** behältst du jeden Stand des Modells. Die Datenbank und die Nutzer gehören nicht hinein. JSSDB legt dafür passende `.gitignore`-Dateien an. Auch echte Daten gehören nicht hinein, siehe [Das Projekt in Git legen](pc-und-server.md#einmal-das-projekt-in-git-legen).
 
 ## Grenzen
 
