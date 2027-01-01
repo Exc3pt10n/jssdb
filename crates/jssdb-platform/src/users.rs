@@ -130,6 +130,9 @@ fn changes(old: &BTreeMap<String, User>, new: &BTreeMap<String, User>) -> Vec<St
     out
 }
 
+/// The file that `guarded` locks.
+pub const LOCK: &str = "sperre";
+
 /// Do something in the folder with the secrets while no other program does. Makes the folder if
 /// there is none.
 pub fn guarded<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -143,7 +146,7 @@ pub fn guarded<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T
         // Empty, it would let everything in.
         fs::write(&ignore, "*\n").inspect_err(|_| drop(fs::remove_file(&ignore))).map_err(failed)?;
     }
-    let lock = patiently(|| File::create(dir.join("sperre"))).map_err(failed)?;
+    let lock = patiently(|| File::create(dir.join(LOCK))).map_err(failed)?;
     lock.lock().map_err(failed)?;
     f()
 }
