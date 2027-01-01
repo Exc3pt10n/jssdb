@@ -4,7 +4,13 @@ Was sich für Nutzer und Betreiber ändert, die neueste Version zuerst. Was die 
 
 ## 0.3.0
 
-Noch in Arbeit, bisher ohne Änderungen für Nutzer oder Betreiber.
+Noch in Arbeit.
+
+**Neu**
+
+- **Prognose** in Planungen nach Monaten oder Quartalen: Mit `prognose: ja` im Modell schlägt JSSDB Werte aus dem bisherigen Verlauf vor, mit einer unteren und oberen Grenze. Jedes Verfahren muss an bekannten Monaten besser sein als der Vorjahreswert, sonst gilt dieser. Ein angefangener letzter Monat zählt nicht mit. Ein Klick übernimmt die Prognose in die Planung, dort lässt sie sich anpassen oder zurücknehmen.
+- Auffällige Ist-Werte stehen daneben, und ein Lauf weist darauf hin, wenn im letzten ganzen Monat neue dazukommen. Beides auch mit `jssdb app prognose`.
+- Rufe in Projekten, an denen mit AICA gebaut wird, einmal `jssdb app anleitung PROJEKT` auf, damit es die Prognose kennt.
 
 ## 0.2.0
 

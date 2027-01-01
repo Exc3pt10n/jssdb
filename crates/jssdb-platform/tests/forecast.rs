@@ -147,7 +147,7 @@ fn the_last_day_counts_even_if_only_the_month_goes_on() {
 
 #[test]
 fn holidays_at_the_end_of_december_are_no_gap() {
-    let f = Folder::new(&[("A", 1000)], 0..48, |m| if m % 12 == 11 { vec![1, 11, 20] } else { vec![1, 11, 30.min(28)] });
+    let f = Folder::new(&[("A", 1000)], 0..48, |m| if m % 12 == 11 { vec![1, 11, 20] } else { vec![1, 11, 28] });
     f.app("ausfuehren", &[]).unwrap();
     assert_eq!(f.opened().look(None, &Reach::All, "2027-01-20").unwrap().note, "");
 }

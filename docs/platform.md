@@ -695,8 +695,7 @@ SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FR
 With `prognose: ja` the form of a planning by month or quarter offers **Prognose**: what may come next, how well that would have fitted to months that are known, and values of `ist` that stand out. A click puts the forecast into the version that is being edited, where people adjust it. **Rückgängig** takes all of it back.
 
 ```yaml
-# in planungen/absatzplanung.yaml
-prognose: ja                 # one series for each combination of the rows
+prognose: ja                 # in the file of the planning: one series for each combination of the rows
 # prognose: {je: [produkt]}  # or only for each produkt; its rows share it as in the last twelve months
 ```
 
