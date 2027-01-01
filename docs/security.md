@@ -46,6 +46,7 @@ After 15 minutes without a wrong one all is forgotten. A browser knows who has s
 **What remains:**
 
 - About ten addresses that never stop, or a single one that the person uses as well, can still make somebody wait in a browser that is new. A browser that knows the person gets in.
+- Who mistypes five times in a new browser while others are guessing the same name waits together with them, until 15 minutes without a try have passed.
 - With an Active Directory, five wrong passwords are enough for that, and a stranger can go on for as long as they like. Otherwise they could make the directory lock the account.
 - Every sign-in makes a cookie with five tries of its own, and a new password does not end it. So whoever knew the old password can guess the new one a little faster. Deleting `zugang/geraete.schluessel` and starting again ends all of them.
 
