@@ -10,6 +10,8 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 
 - Die Datenbank wird beim ersten Speichern in ein neues, komprimiertes Format gebracht. Das erste Setup (Stand 873244d9b1) kann sie danach nicht mehr öffnen. Der alte Stand bleibt im Ordner `datenbank/format-1`, das Linux-Paket macht außerdem vorher eine Sicherung.
 - Rufe danach in jedem Projekt, an dem mit AICA gebaut wird, einmal `jssdb app anleitung PROJEKT` auf.
+- Nach dem Update müssen sich alle neu anmelden.
+- In CSV-Dateien aus Berichten steht jetzt ein `'` vor Texten, die Excel als Formel rechnen würde, etwa `=A1`. Programme, die solche Dateien einlesen, müssen das wissen.
 
 **Neu**
 
@@ -17,12 +19,14 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - Überwachung von außen: `/health` sagt, ob alles in Ordnung ist, `/metrics` liefert Messwerte für Prometheus. Regeln dafür liegen im Linux-Paket.
 - Paket für Linux-Server: Installieren, Aktualisieren und Zurückgehen mit je einem Befehl.
 - Neue Dateien im Browser oder mit `jssdb app hochladen` auf den Server bringen, mit Vorschau.
+- Weg über einen Testserver (E-Q-P), je Server einstellbar: Der echte Server nimmt dann nur Stände an, die auf dem Testserver freigegeben wurden. Ohne Einstellung bleibt alles wie bisher.
 - Verfälschte Testdaten vom Server auf den Entwicklungs-PC holen: `jssdb app testdaten`.
 - Die `merkmale` einer Planung lassen sich ändern, auch wenn schon Werte eingetragen sind.
 - Vorschau, bevor eine Excel-Datei in eine Planung übernommen wird.
 - `vorschlag` übersetzt Namen in einer Datei in die Schlüssel der Stammdaten und fragt bei ähnlichen Namen nach.
 - `jssdb app einrichten` zeigt, was nach einem Wiederherstellen noch fehlt. Das Firmenkonto lässt sich mit Fragen einrichten.
 - Warnung, wenn eine Lieferung frühere Zeilen wiederholt, und wenn ein Ausliefern die Änderung eines anderen rückgängig machen würde.
+- [Sicherheit der Plattform](docs/security.md): was geprüft ist, bekannte Lücken, Unterlagen für externe Tester (Englisch).
 
 **Besser**
 
@@ -32,12 +36,15 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - Alle Tabellen werden jeden Tag auf Schäden geprüft, nicht nur nach dem Start.
 - Nach einer vollen Festplatte geht es ohne Neustart weiter, sobald wieder Platz ist.
 - Alle können weiterarbeiten, während das Änderungsprotokoll der Datenbank in die Tabellen übernommen wird.
+- Neue Passwörter, die sehr viele Menschen benutzen, werden abgelehnt. Bestehende gelten weiter.
 
 **Behoben**
 
 - Abfragen konnten Teile verwechseln, die sich nur in `0.0` und `-0.0` unterscheiden, und dann falsch rechnen.
 - Eine Excel-Datei konnte verraten, ob ein geratener Planwert außerhalb der eigenen Rechte stimmt.
 - SAP HR: Die Ausprägung an der Planstelle gilt jetzt vor der an der Stelle.
+- Fremde konnten ein Konto mit falschen Passwörtern dauerhaft sperren und mit vielen offenen Verbindungen alle anderen warten lassen.
+- Unklare Anfragen, die ein vorgeschalteter Server anders lesen könnte, werden abgelehnt.
 
 ## 0.1.0
 

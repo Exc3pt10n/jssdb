@@ -84,6 +84,15 @@ pub fn aside_xlsx(rows: &[[String; 5]]) -> Result<Vec<u8>, String> {
     save().map_err(|e| e.to_string())
 }
 
+/// A text that spreadsheets show instead of computing it. They take what begins with one of these signs in a CSV file
+/// for a formula, which can send data elsewhere or start programs. A plain number does no harm.
+fn harmless(s: &str) -> std::borrow::Cow<'_, str> {
+    let begin = s.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    let number = || begin.chars().skip(1).all(|c| c.is_ascii_digit() || ".,".contains(c)) && begin.len() > 1;
+    let formula = begin.starts_with(['=', '@', '＝', '＠', '＋', '－']) || (begin.starts_with(['+', '-']) && !number());
+    if formula || s.starts_with(|c: char| c.is_control()) { format!("'{s}").into() } else { s.into() }
+}
+
 /// With semicolons and commas in numbers, as German spreadsheets expect it.
 pub fn csv(p: &Project, of: &Report, r: &Pivot) -> String {
     let quoted = |s: &str| if s.contains([';', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.into() };
@@ -93,10 +102,10 @@ pub fn csv(p: &Project, of: &Report, r: &Pivot) -> String {
         out.push_str(&cells.iter().map(|c| quoted(c)).collect::<Vec<_>>().join(";"));
         out.push_str("\r\n");
     };
-    line(headings(p, of, r));
+    line(headings(p, of, r).iter().map(|h| harmless(h).into_owned()).collect());
     for (n, (keys, cells)) in r.lines.iter().enumerate() {
         let number = |(i, (f, v)): (usize, (&Field, &Value))| if let Err(instead) = r.unit(n, i) { instead.into() } else if *v == Value::Null { String::new() } else { r.field(n, i).unwrap_or(f.clone()).show(v).replace('.', ",") };
-        line(r.head(keys).into_iter().chain(r.measures.iter().cycle().zip(cells).enumerate().map(number)).collect());
+        line(r.head(keys).iter().map(|k| harmless(k).into_owned()).chain(r.measures.iter().cycle().zip(cells).enumerate().map(number)).collect());
     }
     out
 }
@@ -168,4 +177,19 @@ fn write(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, XlsxError> {
     }
     about.autofit();
     book.save_to_buffer()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_text_becomes_a_formula() {
+        for s in ["=1+1", "+1+1", "-2+3+cmd|' /C calc'!A0", "@SUM(1)", " =1+1", "\t=1+1", "\rx", "\0x", "＝1+1", "-", "- ohne -", "+49 30 1"] {
+            assert_eq!(harmless(s), format!("'{s}"));
+        }
+        for s in ["", "Obst", "-5", "+1.234,50", "a=b", "2026-01-01", "'x"] {
+            assert_eq!(harmless(s), s);
+        }
+    }
 }
