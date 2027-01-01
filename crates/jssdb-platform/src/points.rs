@@ -933,12 +933,18 @@ fn files(dir: &Path, prefix: &str, left_out: &[PathBuf], visit: &mut dyn FnMut(S
 
 fn lock(series: &Path) -> Result<File, String> {
     let path = series.join(LOCK);
-    let file = File::options().create(true).append(true).open(&path).map_err(|e| failed(&path, &e))?;
+    // Windows refuses locks on a file that is open only for appending.
+    let file = File::options().create(true).read(true).write(true).truncate(false).open(&path).map_err(|e| failed(&path, &e))?;
     match file.try_lock() {
-        Err(fs::TryLockError::WouldBlock) => Err(failed(series, &"ein anderes Programm sichert gerade hierher")),
-        // Not every network drive knows locks.
-        _ => Ok(file),
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err(failed(series, &"ein anderes Programm sichert gerade hierher")),
+        // Not every network drive knows locks. Saving nothing there would be worse, and `Target::newest` finds others too.
+        Err(fs::TryLockError::Error(e)) => {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| eprintln!("{}. Gesichert wird trotzdem", failed(&path, &format!("lässt sich nicht sperren: {e}"))));
+        }
     }
+    Ok(file)
 }
 
 /// Whether a folder has points.
