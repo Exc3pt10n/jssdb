@@ -50,7 +50,7 @@ pub const DISK_BACKUPS: Check = Check { key: "platte_sicherungen", title: "Platt
 pub const DISK_TEMPORARY: Check = Check { key: "platte_zwischenstaende", title: "Platte fast voll", late: "Der Ordner für Zwischenstände antwortet nicht" };
 
 /// Everything that some part may report. Another check has to be added here.
-const ALL: [Check; 12] = [BACKUP, POINTS, SECOND_BACKUP, DISK_SECOND, DATABASE, WRITING, CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW, DISK, DISK_BACKUPS, DISK_TEMPORARY];
+pub const ALL: [Check; 12] = [BACKUP, POINTS, SECOND_BACKUP, DISK_SECOND, DATABASE, WRITING, CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW, DISK, DISK_BACKUPS, DISK_TEMPORARY];
 
 /// Whether trouble with this key is reported to the board, and not worked out from the data.
 pub fn is_own(key: &str) -> bool {

@@ -946,6 +946,13 @@ pub fn is_series(dir: &Path) -> bool {
     dir.join(POINTS).is_dir()
 }
 
+/// The folder with the points of a project, and when they were made, the oldest first. Reads none of them.
+pub fn times(project: &Path, into: &Path) -> Result<(PathBuf, Vec<i64>), String> {
+    let series = Target::new(project, into).series()?;
+    let all = points(&series)?.into_iter().map(|p| p.0).collect();
+    Ok((series, all))
+}
+
 /// When the points of a target were made, the oldest first, and how large the project was. Damaged ones have no size.
 pub fn list(series: &Path) -> Result<Vec<(i64, Option<u64>)>, String> {
     Ok(points(series)?.into_iter().map(|(time, path)| (time, Point::read(&path).ok().map(|p| p.items.iter().map(|i| i.size).sum()))).collect())
