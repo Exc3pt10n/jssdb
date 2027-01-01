@@ -10,7 +10,7 @@ test("new data are loaded from the page, and open reports follow", async ({ plat
   const anna = await platform.signIn("anna", "#bericht/regionen");
   await expectRows(anna, [["Nord", "3.000,00"], ["Süd", "6.000,00"]]);
   const adam = await platform.signIn("adam", "#laeufe/alle");
-  await expect(adam.locator("details.lauf summary").last()).toContainText("28 gelesen");
+  await expect(adam.locator("details.lauf summary").last()).toContainText("124 gelesen");
   deliver(platform, "umsatz_2028.csv", "West,A,202801,50.00,5.00", "West,A,Januar,1.00,1.00");
   await adam.getByRole("button", { name: "Jetzt laden" }).click();
   await expect(adam.locator("#meldung")).toContainText("Modell und Daten sind geladen.");

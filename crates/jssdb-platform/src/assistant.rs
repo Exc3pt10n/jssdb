@@ -145,6 +145,11 @@ impl Assistant {
                 t["inputSchema"]["properties"]["stichtag"] = json!({"type": "string", "description": "Freiwillig, ein Tag wie 2027-01-31. Nur für Berichte mit 'stichtag: waehlbar', sonst gilt heute"});
             }
         }
+        if !self.roles.is_empty() {
+            tools.push(tool("prognose", "Prognose zeigen", "Was für eine Planung mit 'prognose' zu erwarten ist, wie gut das an bekannten Monaten gepasst \
+                hätte, und auffällige Ist-Werte. Gerechnet mit den Daten, die für diesen Zugang freigegeben sind.",
+                Some(("name", "Name der Planung", true))));
+        }
         if self.everything() {
             tools.push(tool("tabellen", "Tabellen zeigen", "Alle Tabellen der Datenbank mit Spalten, Typen und Zahl der Zeilen.", None));
             tools.push(tool("abfrage", "SQL-Abfrage", "Ein SELECT auf die Tabellen der Datenbank. Fass zusammen oder setze LIMIT, denn \
@@ -197,6 +202,15 @@ impl Assistant {
                     d => Some(d.as_str().and_then(jssdb_types::time::parse_date).ok_or("'stichtag' ist ein Tag wie 2027-01-31")?),
                 };
                 Ok(as_text(&p, name, day, &reach, &db)?)
+            }
+            "prognose" => {
+                let (p, name, db) = (read(&self.root)?, argument("name")?, self.data()?);
+                let reach = Rights::of(&p, &self.roles, "", &db).planning(&p, name);
+                if reach == Reach::Nothing || !p.plannings.contains_key(name) {
+                    return Err(format!("die Planung '{name}' gibt es nicht, oder sie ist nicht freigegeben"));
+                }
+                let actual = crate::planning::actual(&p, name, &db)?;
+                crate::outlook::as_text(&crate::outlook::Source { p: &p, name, actual: &actual, db: &db }, None, &reach)
             }
             "tabellen" => {
                 let db = self.public_data()?;

@@ -589,6 +589,8 @@ pub struct Planning {
     pub earlier: Vec<(String, usize, jssdb_types::Value)>,
     /// Nobody sees it or enters anything. What was entered stays, also in the reports that show it.
     pub off: bool,
+    /// Whether values can be foreseen from `ist`, and for which series.
+    pub foresight: Option<crate::outlook::Foresight>,
     pub line: usize,
 }
 
@@ -1508,6 +1510,20 @@ impl Reader<'_> {
         found
     }
 
+    /// `prognose: ja` or `{je: [produkt]}`.
+    fn foresight(&mut self) -> Option<crate::outlook::Foresight> {
+        let Node { value, line } = self.get("prognose")?;
+        let per = if let Value::Map(entries) = value {
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(&["je"]);
+            Some(inner.required_list("je"))
+        } else {
+            self.one_of("prognose", &[("ja", true), ("nein", false)]).filter(|yes| *yes)?;
+            None
+        };
+        Some(crate::outlook::Foresight { per, line })
+    }
+
     /// `einheit: kg` or `{merkmal: einheit}`.
     fn unit(&mut self) -> (Option<String>, Option<(String, usize)>) {
         let Some(Node { value: Value::Map(entries), line }) = self.get("einheit") else { return (self.text("einheit").map(|t| t.0), None) };
@@ -2036,7 +2052,7 @@ impl Project {
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), any_day, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, (&mut problems, &mut belongs), |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "struktur", "filter", "zeigen", "planen", "titel", "freigabe", "entfallen", "bisher", "aktiv"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "struktur", "filter", "zeigen", "planen", "titel", "freigabe", "entfallen", "bisher", "prognose", "aktiv"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -2064,7 +2080,7 @@ impl Project {
             for (t, line) in dropped.iter().filter(|(t, _)| traits.iter().any(|(o, _)| o == t)) {
                 r.problem(*line, format!("'{t}' steht auch in 'merkmale', kann also nicht entfallen"));
             }
-            let earlier = r.earlier(&traits, &p.traits);
+            let (earlier, foresight) = (r.earlier(&traits, &p.traits), r.foresight());
             let off = r.one_of("aktiv", &[("ja", false), ("nein", true)]).unwrap_or(false);
             let (structure, mut filters) = (r.text("struktur"), r.filters());
             if let Some((s, line)) = structure.as_ref().and_then(|(s, line)| Some((p.structures.get(s)?, line))) {
@@ -2081,7 +2097,7 @@ impl Project {
                     r.problem(*line, "'planen' muss innerhalb von 'zeigen' liegen, sonst wäre nicht zu sehen, was geplant wird");
                 }
             }
-            Some(Planning { title: r.title("planung"), filters, structure, shown, open, dropped, earlier, off, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
+            Some(Planning { title: r.title("planung"), filters, structure, shown, open, dropped, earlier, foresight, off, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.functions = each(root, FUNCTIONS, (&mut problems, &mut belongs), |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);

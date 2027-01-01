@@ -236,6 +236,18 @@ szenarien: {vorsichtig: plan}
 freigabe: ja
 zeigen: {von: 202601, bis: 202712}
 planen: {von: 202701, bis: 202712}
+prognose: {je: [warengruppe]}
+```
+
+Mit `prognose` bekommt die Planung einen Knopf, der aus dem bisherigen Verlauf Werte vorschlägt und auffällige Ist-Werte zeigt. Hier wird jede Warengruppe für sich vorhergesagt und dann auf die Regionen verteilt, weil einzelne Zeilen zu stark schwanken. `prognose: ja` sagt jede Zeile für sich vorher. Was dabei herauskommt und wie gut es an bekannten Monaten gepasst hätte, zeigt auch ein Befehl:
+
+```console
+$ jssdb app prognose JSSDB-Beispiel umsatzplanung
+Prognose für Umsatzplanung 2027, Umsatz (€): 202701 bis 202712
+Grundlage sind Ist-Werte bis 202612.
+Im Test an bekannten Werten lag die Prognose um 24,5 % daneben, der Vorjahreswert um 28,9 %.
+…
+Espresso | Trend | 27,8 % | 30,0 % | 33.973,16 | ± 1.659,93
 ```
 
 Eine Funktion füllt sie mit dem Vorjahr plus einem Prozentsatz, den man auf der Seite eingibt:

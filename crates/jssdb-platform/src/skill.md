@@ -5,7 +5,7 @@ description: Datenmodell, Berichte und Dashboards dieses JSSDB-Projekts anlegen 
 <!-- Geschrieben von "jssdb app anleitung". Dieser Befehl ersetzt die Datei, eigene Regeln gehören nach .aica/regeln.md oder AGENTS.md. -->
 # Ein JSSDB-Projekt bearbeiten
 
-**Geht es um Planung, Planwerte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`).
+**Geht es um Planung, Planwerte, Prognosen, auffällige Werte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`).
 
 ## So gehst du vor
 

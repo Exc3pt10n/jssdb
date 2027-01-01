@@ -1,0 +1,7 @@
+tabelle: verlauf
+art: bestand
+schluessel: [region, monat]
+felder: []
+kennzahlen:
+  stueck: {typ: ganzzahl, aktualisieren: ueberschreiben, bezeichnung: Stück}
+aus: umrechnungen/verlauf.sql

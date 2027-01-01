@@ -4,6 +4,7 @@ mod admin;
 
 use crate::answers::Answers;
 use crate::functions;
+use crate::outlook::{self, Source as Foreseen, Wanted};
 use crate::http::{self, Hurried, attachment, Request, Response, list, text};
 use crate::locks::{LOCKS, Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
@@ -1515,6 +1516,7 @@ impl Web {
             // Without these nobody could sign in. They say nothing about the project.
             ("GET", "/") => ("text/html", include_str!("web/index.html").replacen("<html ", &format!("<html data-farben=\"{}\" ", colours(&self.app().project)), 1)),
             ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
+            ("GET", "/forecast.js") => ("text/javascript", include_str!("web/forecast.js").into()),
             ("GET", "/admin.js") => ("text/javascript", include_str!("web/admin.js").into()),
             ("GET", "/chart.js") => ("text/javascript", include_str!("web/chart.js").into()),
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
@@ -2013,6 +2015,43 @@ impl Web {
                 drop(app);
                 (JSON, self.changed(&done, &name, version, person)?)
             }
+            ("GET", "/api/prognose") => {
+                let name = value("name")?;
+                let (p, db, actual, reach) = {
+                    let mut app = self.app_with(name);
+                    let reach = planning_reach(&app.project, name, person, app.store.database())?;
+                    (app.project.clone(), app.store.database().clone(), app.actual(name).map_err(wrong)?, reach)
+                };
+                let _turn = self.turn()?;
+                let source = Foreseen { p: &p, name, actual: &actual, db: &db };
+                let found = source.outlook(r.value("bis"), &reach, today()).map_err(wrong)?;
+                (JSON, outlook::as_json(&source, &found).map_err(wrong)?)
+            }
+            ("POST", "/api/prognose") => {
+                let (name, version) = (value("name")?, &*version()?);
+                let wanted = Wanted::parse(value("wert")?).ok_or(wrong("'wert' ist mitte, unten oder oben".into()))?;
+                let (p, db, actual, reach) = {
+                    let mut app = self.app_with(name);
+                    change_reach(&app.project, name, person, app.store.database())?;
+                    let reach = planning_reach(&app.project, name, person, app.store.database())?;
+                    (app.project.clone(), app.store.database().clone(), app.actual(name).map_err(wrong)?, reach)
+                };
+                let found = {
+                    let _turn = self.turn()?;
+                    Foreseen { p: &p, name, actual: &actual, db: &db }.outlook(r.value("bis"), &reach, today()).map_err(wrong)?
+                };
+                let mut app = self.app_with(name);
+                // What is written must be what was on the screen, with the data that it came from.
+                if found.print() != value("gesehen")? || !Arc::ptr_eq(&actual, &app.actual(name).map_err(wrong)?) {
+                    return Err(refused(Refused::Changed("inzwischen sind neue Daten da, und die Prognose ist eine andere. Sieh sie dir noch einmal an".into())));
+                }
+                let change = change_reach(&app.project, name, person, app.store.database())?;
+                let App { project, store, .. } = &mut *app;
+                let done = outlook::apply(project, (name, version), &found, (wanted, r.value("ist").is_some()), &actual, &change, &person.name, store).map_err(refused)?;
+                let done = app.remember(name, version, person, done);
+                drop(app);
+                (JSON, self.changed(&done, name, version, person)?)
+            }
             ("POST", LOAD) => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app_with(name);
@@ -2325,8 +2364,8 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         let functions = p.functions.iter().filter(|(_, f)| f.planning.0 == *n);
         let functions = list(functions.map(|(name, f)| format!("[{},{},{}]", text(name), text(&f.label), list(f.inputs.iter().map(input)))));
         format!(
-            "{{\"name\":{},\"titel\":{},\"versionen\":{versions},\"szenarien\":{{{}}},\"aendern\":{some},\"uebernehmen\":{all},\"funktionen\":{functions}}}",
-            text(n), text(&plan.title), scenarios.join(","))
+            "{{\"name\":{},\"titel\":{},\"versionen\":{versions},\"szenarien\":{{{}}},\"aendern\":{some},\"uebernehmen\":{all},\"funktionen\":{functions}{}}}",
+            text(n), text(&plan.title), scenarios.join(","), if plan.foresight.is_some() { ",\"prognose\":true" } else { "" })
     };
     // Tiles that somebody may not see are left out, and so are pages without any others.
     // What somebody may not see is not named here either.

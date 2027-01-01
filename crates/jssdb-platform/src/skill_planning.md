@@ -1,6 +1,6 @@
 ---
 name: jssdb-planung
-description: Planungen mit Eingabemaske, Rechenfunktionen, Szenarien, Rollen und Rechte dieses JSSDB-Projekts anlegen oder ändern, Projekt auf einen Server bringen
+description: Planungen mit Eingabemaske, Prognosen, auffällige Werte, Rechenfunktionen, Szenarien, Rollen und Rechte dieses JSSDB-Projekts anlegen oder ändern, Projekt auf einen Server bringen
 ---
 <!-- Geschrieben von "jssdb app anleitung". Dieser Befehl ersetzt die Datei, eigene Regeln gehören nach .aica/regeln.md oder AGENTS.md. -->
 # Planungen und Rechte in einem JSSDB-Projekt
@@ -46,6 +46,21 @@ SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FR
 
 Die Abfrage liefert genau die Merkmale der Planung und ihre Kennzahl, höchstens eine Zeile je Kombination. `ist`, `aktuell` (die Version, die der Nutzer gerade bearbeitet) und jede Version unter ihrem Namen sind Tabellen mit diesen Spalten. Andere Tabellen des Modells gehen auch, aber ohne die Rechte des Nutzers.
 Was die Abfrage nicht liefert, bleibt. Gerundet wird auf die Stellen der Kennzahl. Ganzzahl durch Ganzzahl schneidet ab, teile dann durch `100.0`.
+
+**Prognose** (freiwillig): `prognose: ja` in der Datei der Planung. Das letzte Merkmal muss ein Monat oder Quartal sein.
+
+```yaml
+prognose: ja                 # je Zeile der Planung eine Reihe
+# oder prognose: {je: [produkt]}   # eine Reihe je Produkt, verteilt auf die Zeilen wie im letzten Jahr
+```
+
+- Auf der Seite gibt es dann den Knopf **Prognose**. JSSDB rechnet selbst, ohne dich: Es prüft vier Verfahren an bekannten Monaten und nimmt eines nur, wenn es den Vorjahreswert schlägt. Schreib dafür keine eigene Funktion und rechne keine Prognose im Chat aus.
+- Nimm `je`, wenn einzelne Zeilen wenige oder sehr schwankende Werte haben, etwa jeder Artikel bei jedem Kunden.
+- Sieh das Ergebnis mit `jssdb app prognose . PLANUNG` an (die Seite darf dabei nicht laufen) und erklär es: bis zu welchem Monat Werte zählen, den Fehler im Test neben dem des Vorjahreswerts, und die auffälligen Werte. Ist der Fehler kaum kleiner, sag das.
+- Ein angefangener letzter Monat zählt nicht mit. Das erkennt JSSDB, wenn die Sicht oder ihre Rohdaten den Tag haben. Gibt es nur den Monat, frag, ob der letzte vollständig ist. Wenn nicht: `--bis 202611`, auf der Seite „Ist-Werte zählen bis“.
+- Auffällige Werte sind Hinweise, keine Fehler. Ändere deshalb nie Daten.
+- In die Planung übernimmt sie der Nutzer auf der Seite. Die Werte lassen sich dort anpassen.
+- Ab anderthalb Jahren gibt es einen Test und eine Spanne, ab zwei Jahren zählt die Jahreszeit mit.
 
 **Rolle** (freiwillig): was jemand sehen und tun darf. Was keine Rolle erlaubt, ist verboten. Die Rolle `alles` gibt es immer.
 

@@ -3013,8 +3013,8 @@ fn assistants_shake_hands_and_see_only_tools_they_can_use() {
     assert_eq!(all[5]["result"], serde_json::json!({}));
     for (roles, want) in [
         (&[][..], &["modell", "suche", "verwendung", "datei"][..]),
-        (&["nord"], &["modell", "suche", "verwendung", "datei", "bericht"]),
-        (&["nord", "alles"], &["modell", "suche", "verwendung", "datei", "bericht", "tabellen", "abfrage"]),
+        (&["nord"], &["modell", "suche", "verwendung", "datei", "bericht", "prognose"]),
+        (&["nord", "alles"], &["modell", "suche", "verwendung", "datei", "bericht", "prognose", "tabellen", "abfrage"]),
     ] {
         let tools = talk(roles, "{\"id\":1,\"method\":\"tools/list\"}").remove(0)["result"]["tools"].take();
         assert_eq!(tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), want);

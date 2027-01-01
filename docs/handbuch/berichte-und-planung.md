@@ -72,6 +72,19 @@ Im Feld steht der Plan, darunter der Ist-Wert. Jede Eingabe ist gespeichert, sob
 
 Hat jemand anderes denselben Wert inzwischen geändert, wird deine Eingabe abgelehnt, und du siehst den neuen Wert. Es geht also nichts verloren.
 
+### Prognose
+
+Hat eine Planung den Knopf **Prognose**, schlägt JSSDB Werte aus dem bisherigen Verlauf vor:
+
+- **Wie gut passt sie?** JSSDB probiert mehrere Verfahren an Monaten aus, die schon bekannt sind, und zeigt den Fehler neben dem des Vorjahreswerts. Ein Verfahren, das den Vorjahreswert nicht schlägt, wird nicht genommen.
+- **Wie sicher ist sie?** Ein Klick auf eine Zeile zeigt ihren Verlauf. Zwischen der unteren und der oberen Grenze liegen etwa 80 von 100 Werten. Bei weniger als anderthalb Jahren Ist-Werten gibt es noch keinen Test und keine Grenzen.
+- **Welche Monate zählen?** Ein angefangener Monat zählt nicht mit, auch wenn eine Lieferung mitten im Monat endet. Das steht dann dabei. Oben wählst du einen anderen letzten Monat, wenn du es besser weißt.
+- **In die Planung übernehmen** füllt die offenen Monate. Danach änderst du einzelne Werte wie immer, oder nimmst mit **Rückgängig** alles zurück. Was vorher in diesen Monaten stand, wird ersetzt. Mit einem **Entwurf** sehen es andere erst, wenn du veröffentlichst.
+
+Darunter stehen **auffällige Ist-Werte**: Werte, die weit von dem abweichen, was in dieser Zeit und in anderen Jahren üblich war. Das kann ein Fehler in den Daten sein oder ein großer Auftrag. JSSDB ändert daran nichts. Die Prognose erwartet so einen Ausschlag aber nicht im nächsten Jahr noch einmal.
+
+Eine Prognose setzt den bisherigen Verlauf fort. Von einem neuen Kunden oder einer Preiserhöhung weiß sie nichts.
+
 ### Wenn Monate fehlen
 
 Im Januar gibt es vom neuen Jahr erst einen Monat Ist-Werte. Eine Jahressumme soll nicht dort landen. JSSDB sagt deshalb, was fehlt, und du wählst, wonach verteilt wird:
