@@ -37,6 +37,9 @@ pub struct Check {
 }
 
 pub const BACKUP: Check = Check { key: "sicherung", title: "Sicherung fehlt", late: "Es gibt keine neue tägliche Sicherung" };
+pub const POINTS: Check = Check { key: "sicherung_laufend", title: "Laufende Sicherung fehlt", late: "Seit über einer halben Stunde ist nicht gesichert, was sich geändert hat" };
+pub const SECOND_BACKUP: Check = Check { key: "sicherung_zweite", title: "Zweite Sicherung fehlt", late: "Seit über einer halben Stunde kommt auf dem zweiten Ziel keine Sicherung an" };
+pub const DISK_SECOND: Check = Check { key: "platte_zweite_sicherung", title: "Platte fast voll", late: "Wie viel Platz das zweite Ziel für Sicherungen noch hat, ist nicht festzustellen" };
 pub const DATABASE: Check = Check { key: "datenbank", title: "Datenbank beschädigt", late: "Die Dateien der Datenbank werden nicht mehr geprüft" };
 pub const WRITING: Check = Check { key: "speichern", title: "Speichern geht nicht", late: "Ob sich speichern lässt, ist nicht festzustellen" };
 pub const CERTIFICATE: Check = Check { key: "zertifikat", title: "Zertifikat läuft ab", late: "Das Zertifikat lässt sich nicht mehr prüfen" };
@@ -47,7 +50,7 @@ pub const DISK_BACKUPS: Check = Check { key: "platte_sicherungen", title: "Platt
 pub const DISK_TEMPORARY: Check = Check { key: "platte_zwischenstaende", title: "Platte fast voll", late: "Der Ordner für Zwischenstände antwortet nicht" };
 
 /// Everything that some part may report. Another check has to be added here.
-const ALL: [Check; 9] = [BACKUP, DATABASE, WRITING, CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW, DISK, DISK_BACKUPS, DISK_TEMPORARY];
+const ALL: [Check; 12] = [BACKUP, POINTS, SECOND_BACKUP, DISK_SECOND, DATABASE, WRITING, CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW, DISK, DISK_BACKUPS, DISK_TEMPORARY];
 
 /// Whether trouble with this key is reported to the board, and not worked out from the data.
 pub fn is_own(key: &str) -> bool {

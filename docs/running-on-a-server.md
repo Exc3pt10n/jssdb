@@ -1,6 +1,6 @@
 # Running on a server
 
-How to run a [project of the platform](platform.md) on a Linux server for several people: setting it up, shipping models to it, backups, updates, and what to do when something breaks. What was tried is at the end: [the package](#building-the-package), [the rest](#what-was-tried-before-there-was-a-package).
+How to run a [project of the platform](platform.md) on a Linux server for several people: setting it up, shipping models to it, backups, updates, and what to do when something breaks. What was tried is at the end: [the package](#building-the-package), [losing the server](#what-was-tried-with-a-lost-server), [the rest](#what-was-tried-before-there-was-a-package).
 
 The page is made for a company network or a VPN. Do not put it on the open internet.
 
@@ -23,7 +23,7 @@ The last command creates the project `verkauf`, prints the password of its first
 |---|---|
 | `/opt/jssdb` | the program, this version and the one before; `jssdb` and `jssdb-server` in `/usr/local` point there |
 | `/var/lib/jssdb/verkauf` | the project with its deliveries, `datenbank` and `zugang` |
-| `/var/backups/jssdb` | a backup of every day, the last 14; in `vor-update` one from before each update |
+| `/var/backups/jssdb` | a full backup of every day, the last 14; in `verkauf-laufend` [what changed every 10 minutes](platform.md#backups); in `vor-update` one from before each update |
 | `/etc/jssdb/verkauf.conf` | address, port and certificate |
 | account `jssdb` | runs the service and owns projects and backups. Nobody else can read them |
 
@@ -45,7 +45,21 @@ OPTIONEN="--adresse 0.0.0.0 --port 443 --zertifikat /etc/jssdb/kette.pem --schlu
 
 Without a certificate a developer with an account on the server can use a tunnel: `ssh -L 4080:127.0.0.1:4080 server.firma.de`, and then `http://localhost:4080` in the browser and for `ausliefern`.
 
-Backups on the same disk do not help when it fails. Copy `/var/backups/jssdb` to another machine every day, or mount a disk of another machine there. Folders that end in `.unfertig` are not complete.
+### A second backup on another machine
+
+Backups on the same disk do not help when it fails. Mount a folder of another machine as `/var/backups/jssdb-zweit`, for example with this line in `/etc/fstab`, where `nofail` lets the server start without the other machine:
+
+```
+sicherung.firma.de:/jssdb  /var/backups/jssdb-zweit  nfs  nofail,soft,timeo=100  0 0
+```
+
+Each server needs a folder of its own. The account `jssdb` must be able to write there, and nobody else should be able to read it, because backups are not encrypted. Then add the option to the line in `/etc/jssdb/verkauf.conf`, and restart the project:
+
+```sh
+OPTIONEN="--adresse 0.0.0.0 --port 443 ... --zweite-sicherung /var/backups/jssdb-zweit"
+```
+
+The service may write only to this folder besides its own. For another one use `systemctl edit jssdb@verkauf` with `ReadWritePaths=` in `[Service]`. The folder must exist when the service starts. What happens when the other machine is away: [backups](platform.md#backups).
 
 ## Bringing a model to it
 
@@ -86,13 +100,16 @@ It stops the projects, makes a backup of each, switches to the new version and s
 
 ## Moving to another machine or restoring
 
-Install the package on the new machine, copy the backup to `/var/backups/jssdb`, and give it to the account of the service. Restore it before the project is set up:
+Install the package on the new machine and mount the second backup there. Restore it before the project is set up:
 
 ```sh
-chown -R jssdb:jssdb /var/backups/jssdb/verkauf-2027-01-31-020000
-jssdb-server app wiederherstellen /var/backups/jssdb/verkauf-2027-01-31-020000 verkauf
+jssdb-server app wiederherstellen /var/backups/jssdb-zweit/verkauf-laufend verkauf
 jssdb-server projekt verkauf
 ```
+
+This takes the newest state, at most about 15 minutes old. `jssdb-server app staende FOLDER` lists the others, and `--zeitpunkt "2027-01-31 10:15"` takes the last one up to that minute. The folder has to belong to the account `jssdb` of this machine, which often has another number than on the old one: `chown -R jssdb:jssdb FOLDER`. A daily backup works the same way, with a name like `verkauf-2027-01-31-020000`.
+
+Write the options into `/etc/jssdb/verkauf.conf` again, also the one for the second backup. The new project continues the same folder if it has the same path as the old one, otherwise it begins `verkauf-laufend-2`.
 
 Users, passwords, entries and tables are as they were at the time of the backup. Not in it are the certificate, the [passwords of databases](platform.md#databases-as-sources) that are sources, and the one for the directory of the company. Point the name of the server to the new machine, and make sure that the old one does not run any more.
 
@@ -145,6 +162,17 @@ The check "Server package" (`.github/workflows/server-package.yml`) does all thi
 [jssdb_probe.py](../packaging/linux/probe/jssdb_probe.py) lets 200 made-up people read and plan for days while data are loaded and backups made, and computes each figure that they see once more. From a second machine it does the same while the server loses its power, and then looks for everything that was confirmed. It needs the package and Python, nothing else. How to use it, in German: [ANLEITUNG.md](../packaging/linux/probe/ANLEITUNG.md).
 
 **Tried** on 1 January 2027 in a container with AlmaLinux 8, on a file system of its own that was stopped without writing what was still in memory ([nachgestellter_ausfall.sh](../packaging/linux/probe/nachgestellter_ausfall.sh)): after 20 such cuts none of 9,726 confirmed entries was missing. In 20 minutes with 200 people, 20 deliveries and a backup every 2 minutes no figure was wrong and nothing failed. The program noticed a killed service, an entry that was changed behind its back, a delivery with another row, and a database from before the cut. **Not done yet:** 72 hours and real power cuts on a real machine.
+
+## What was tried with a lost server
+
+On 1 January 2027, with containers on one cloud machine and a folder outside them as the second backup:
+
+| Tried | Result |
+|---|---|
+| Server deleted with its disk, after 30 minutes in which 8 people confirmed 28,256 entries and all tables were computed anew every 97 seconds. The moment was the worst one, just before the next point | An empty container with nothing but the program had the project back from the second backup after 0.9 seconds. What people entered in the last 9.8 minutes was missing, everything before was there |
+| The same project of 10.6 GB, deleted, with nothing of the backup in memory | [back after 27 seconds](platform.md#points-every-10-minutes) |
+
+Not tried: a second machine with a real network drive in between, and a server with the package that is lost this way.
 
 ## What was tried before there was a package
 

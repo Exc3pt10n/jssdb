@@ -4,7 +4,8 @@
 Description=JSSDB, project %i
 Documentation=https://github.com/Exc3pt10n/jssdb/blob/main/docs/running-on-a-server.md
 Wants=network-online.target
-After=network-online.target
+# A second backup on another computer is mounted by then. Without it the project starts all the same.
+After=network-online.target remote-fs.target
 
 [Service]
 User=jssdb
@@ -23,7 +24,7 @@ ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 PrivateTmp=yes
-ReadWritePaths=/var/lib/jssdb /var/backups/jssdb
+ReadWritePaths=/var/lib/jssdb /var/backups/jssdb -/var/backups/jssdb-zweit
 
 [Install]
 WantedBy=multi-user.target

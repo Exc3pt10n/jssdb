@@ -14,4 +14,5 @@ mod packed;
 mod recover;
 mod salvage;
 mod sim;
+mod snapshot;
 mod survey;

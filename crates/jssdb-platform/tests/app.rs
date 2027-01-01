@@ -2552,6 +2552,8 @@ fn the_running_platform_makes_backups_and_keeps_some() {
     std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
     let names = || {
         let mut n: Vec<_> = fs::read_dir(&into).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        // Beside them is what is saved every few minutes.
+        n.retain(|n| n != "p-laufend");
         n.sort();
         n
     };
@@ -2563,6 +2565,63 @@ fn the_running_platform_makes_backups_and_keeps_some() {
     let names = names();
     assert!(names[..3] == ["p-2026-01-01-000000", "p-2026-01-02-000000", "p-2026-01-17-000000"] && names[16] == "p-2999-01-01-000000" && names[17].starts_with("p-alt"), "{names:?}");
     assert!(Store::check(into.join(&names[15]).join("datenbank")).unwrap().is_intact());
+}
+
+/// Everything is lost while people plan, and only what was saved a moment ago is left.
+#[test]
+fn the_platform_saves_what_changes_and_any_point_comes_back() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let root = f.0.join("p");
+    let enter_one = |product: &str, new: &str| {
+        let p = Project::read(&root).unwrap().0;
+        let entry = Entry { planning: "plan", version: "plan", key: vec![Some("A".into()), Some(product.into())], seen: "", new, user: "x" };
+        enter(&p, &entry, &Reach::All, &mut Store::open(root.join("datenbank")).unwrap()).unwrap();
+    };
+    enter_one("1", "5");
+    let before = (f.ok(&["bericht", "@p", "summe"]), f.query("SELECT produkt, differenz, nutzer FROM plan_journal"));
+    let (into, project) = (f.0.join("s"), root.clone());
+    let store = Store::open(root.join("datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&project).unwrap().0, store, Options { backups: Some(into), ..Options::default() }));
+    // The start saves at once.
+    let begin = std::time::Instant::now();
+    while f.app(&["staende", "@s/p-laufend"]).map_or(0, |t| t.lines().count()) < 2 {
+        assert!(begin.elapsed().as_secs() < 60);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let state = f.ok(&["staende", "@s/p-laufend"]);
+    assert!(state.contains("KB") && state.ends_with("entsteht kein neuer\n"), "{state}");
+
+    f.ok(&["wiederherstellen", "@s/p-laufend", "@neu"]);
+    assert_eq!(f.ok(&["bericht", "@neu", "summe"]), before.0);
+    // It works as any other project, also where `query` looks.
+    f.ok(&["wiederherstellen", "@s/p-laufend", "@q/p"]);
+    let back = Folder(f.0.join("q"));
+    assert_eq!((back.query("SELECT produkt, differenz, nutzer FROM plan_journal"), before.1.len()), (before.1, 1));
+
+    fs::create_dir(f.0.join("platz")).unwrap();
+    let trial = f.ok(&["probe", "@s/p-laufend", "@platz"]);
+    assert!(trial.contains("Letzte Eingabe in einer Planung: ") && trial.contains("Alle 2 Berichte lassen sich rechnen") && trial.contains("Die Probe ist gelungen"), "{trial}");
+    assert_eq!(fs::read_dir(f.0.join("platz")).unwrap().count(), 0);
+
+    // What people get wrong.
+    let wrong = |args: &[&str], part: &str| {
+        let e = f.app(args).unwrap_err();
+        assert!(e.contains(part), "{e}");
+    };
+    wrong(&["wiederherstellen", "@s/p-laufend", "@neu"], "gibt es schon");
+    wrong(&["wiederherstellen", "@s/p-laufend", "@neu2", "--zeitpunkt", "2020-01-01 10:00"], "der erste Stand ist vom");
+    wrong(&["wiederherstellen", "@s/p-laufend", "@neu2", "--zeitpunkt", "gestern"], "kein Zeitpunkt");
+    wrong(&["wiederherstellen", "@s", "@neu2"], "p-laufend");
+    wrong(&["wiederherstellen", "@platz", "@neu2"], "ist keine Sicherung");
+    wrong(&["staende", "@nirgends"], "gibt es nicht");
+    wrong(&["starten", "@p", "--zeitpunkt", "x"], "gehört nur zu");
+    let daily = fs::read_dir(f.0.join("s")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).find(|n| n.starts_with("p-20")).unwrap();
+    wrong(&["wiederherstellen", &format!("@s/{daily}"), "@neu2", "--zeitpunkt", "2027-01-01 10:00"], "eines einzigen Zeitpunkts");
+    assert!(!f.0.join("neu2").exists() && !f.0.join("neu2.unfertig").exists());
+    // The trial works with the other kind, too.
+    assert!(f.ok(&["probe", &format!("@s/{daily}"), "@platz"]).contains("Die Probe ist gelungen"));
 }
 
 /// Another table may call a column like a `Kennzahl` and store it in another way.
@@ -2698,7 +2757,7 @@ fn a_model_is_shipped_to_a_server() {
     assert!(!f.0.join("server/.alt").exists() && !f.0.join("server/.neu").exists() && f.0.join("server/zugang/nutzer.yaml").exists());
 
     // A backup from before is there, and it has the old model and the old data.
-    let before = fs::read_dir(f.0.join("vorher")).unwrap().map(|e| e.unwrap().path()).max().unwrap();
+    let before = fs::read_dir(f.0.join("vorher")).unwrap().map(|e| e.unwrap().path()).filter(|p| !p.ends_with("server-laufend")).max().unwrap();
     assert!(before.join("berichte/geheim.yaml").exists() && Store::check(before.join("datenbank")).unwrap().is_intact());
     // A model that does not work changes nothing.
     f.write("p/umrechnungen/a.sql", "SELECT produkt FROM a_roh");
