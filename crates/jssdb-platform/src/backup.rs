@@ -90,7 +90,9 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     if let Some(text) = mark {
         fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
     }
-    copy_files(outer, new, &left_out(outer))?;
+    if !copy_files(outer, new, &left_out(outer))? {
+        return Err(failed(outer, &"ist nicht mehr da"));
+    }
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);
     let mut copy = Store::open(&dir).map_err(store)?;
@@ -111,11 +113,16 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
 
 /// Everything but some paths. Files come and go while the project is in use, and one that is renamed meanwhile
 /// can be missing in the list under both names. So look again until there is nothing new.
-fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String> {
+/// Returns whether the folder was still there.
+fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<bool, String> {
     let mut copied = HashSet::new();
     for _ in 0..100 {
         let mut again = false;
-        for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
+        let entries = match fs::read_dir(from) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            all => all.map_err(|e| failed(from, &e))?,
+        };
+        for entry in entries {
             let entry = entry.map_err(|e| failed(from, &e))?;
             let (path, target) = (entry.path(), to.join(entry.file_name()));
             if left_out.contains(&path) || copied.contains(&path) {
@@ -138,7 +145,7 @@ fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String
             again = true;
         }
         if !again {
-            return Ok(());
+            return Ok(true);
         }
     }
     Err(failed(from, &"ändert sich ständig, deshalb ist keine Sicherung möglich"))
@@ -163,7 +170,7 @@ fn copy_entry(entry: &fs::DirEntry, target: &Path, left_out: &[PathBuf]) -> Resu
             return Err(failed(&path, &"Verknüpfungen auf Ordner werden nicht gesichert. Lege den Ordner selbst in das Projekt"));
         }
         create_private_dir(target).map_err(|e| failed(target, &e))?;
-        return copy_files(&path, target, left_out).map(|()| true);
+        return copy_files(&path, target, left_out);
     }
     match crate::users::patiently(|| copy_file(&path, target)) {
         Err(e) if gone(&e) => return Ok(false),
@@ -345,7 +352,7 @@ mod tests {
             let all: Result<Vec<_>, _> = (0..300).map(|i| {
                 let to = to.join(i.to_string());
                 fs::create_dir_all(&to).unwrap();
-                copy_files(&from, &to, &[]).map(|()| to.join("zugang/nutzer").exists())
+                copy_files(&from, &to, &[]).map(|there| there && to.join("zugang/nutzer").exists())
             }).collect();
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             assert!(all.unwrap().iter().all(|there| *there));
