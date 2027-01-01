@@ -10,6 +10,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// so that a short query cannot expand exponentially.
 const MAX_WORK: usize = 1_000_000;
 
+/// Names and types.
+type Columns = Vec<(String, Type)>;
+
 /// Where the columns of subqueries in HAVING start until the grouping has been built.
 const LATE: usize = 1 << 32;
 /// From here on, columns stand for the results of window functions.
@@ -369,6 +372,10 @@ fn never_null(b: &Bound, scope: &Scope) -> bool {
     }
 }
 
+fn together(mut nodes: Vec<Node>) -> Node {
+    if nodes.len() == 1 { nodes.remove(0) } else { Node::Union { inputs: nodes } }
+}
+
 fn columns_in_order(names: Vec<String>) -> Vec<(String, Expr)> {
     names.into_iter().enumerate().map(|(i, n)| (n, build::col(i))).collect()
 }
@@ -537,7 +544,7 @@ impl Compiler<'_> {
     }
 
     /// Give the columns of all parts common types and the names of the first part.
-    fn union(&mut self, pos: usize, parts: &[Select], distinct: usize, parent: Option<&Scope>) -> Res<Relation> {
+    fn aligned(&mut self, pos: usize, parts: &[Select], what: &str, parent: Option<&Scope>) -> Res<(Vec<Node>, Columns)> {
         let mut all = Vec::new();
         for s in parts {
             self.spend(pos, 1)?;
@@ -545,7 +552,7 @@ impl Compiler<'_> {
         }
         let width = all[0].columns.len();
         if let Some(r) = all.iter().find(|r| r.columns.len() != width) {
-            return semantic(pos, format!("the parts of a UNION have {width} and {} columns", r.columns.len()));
+            return semantic(pos, format!("the parts of {what} have {width} and {} columns", r.columns.len()));
         }
         self.spend(pos, width * all.len())?;
         let of = |r: &Relation, c: usize| {
@@ -568,8 +575,12 @@ impl Compiler<'_> {
             let same = r.hidden == 0 && exprs.iter().enumerate().all(|(i, (_, e))| *e == build::col(i));
             nodes.push(if same { r.node } else { Node::Project { exprs, input: r.node.into() } });
         }
+        Ok((nodes, columns))
+    }
+
+    fn union(&mut self, pos: usize, parts: &[Select], distinct: usize, parent: Option<&Scope>) -> Res<Relation> {
+        let (mut nodes, columns) = self.aligned(pos, parts, "a UNION", parent)?;
         let names = || columns.iter().map(|(n, _)| n.clone()).collect();
-        let together = |mut nodes: Vec<Node>| if nodes.len() == 1 { nodes.remove(0) } else { Node::Union { inputs: nodes } };
         if distinct > 0 {
             let rest = nodes.split_off(distinct);
             let keys = columns_in_order(names());
@@ -577,6 +588,52 @@ impl Compiler<'_> {
             nodes.extend(rest);
         }
         Ok(Relation { node: together(nodes), columns, hidden: 0, untyped: vec![] })
+    }
+
+    /// INTERSECT and EXCEPT. All rows go into one grouping, which also takes NULLs as equal, with the
+    /// number of their part. Equal rows of one part are numbered for ALL, so that each has its counterpart.
+    fn compared(&mut self, pos: usize, parts: &[Select], except: bool, all: bool, parent: Option<&Scope>) -> Res<Relation> {
+        let (mut nodes, columns) = self.aligned(pos, parts, if except { "an EXCEPT" } else { "an INTERSECT" }, parent)?;
+        let width = columns.len();
+        self.spend(pos, width * nodes.len())?;
+        let mut names: Vec<_> = columns.iter().map(|(n, _)| n.clone()).collect();
+        let extra = unused(&names, 4);
+        if except {
+            let rest = nodes.split_off(1);
+            nodes.push(together(rest));
+        }
+        if all {
+            let partition: Vec<_> = (0..width).collect();
+            let number = Windowed { name: extra[0].clone(), func: WindowFunc::RowNumber, arg: None };
+            nodes = nodes.into_iter().map(|n| n.window(&partition, vec![], vec![number.clone()])).collect();
+            names.push(extra[0].clone());
+        }
+        let count = nodes.len();
+        let part = names.len();
+        let tagged = |(i, n): (usize, Node)| {
+            let mut exprs = columns_in_order(names.clone());
+            exprs.push((extra[1].clone(), build::int(i as i64)));
+            Node::Project { exprs, input: n.into() }
+        };
+        let mut node = together(nodes.into_iter().enumerate().map(tagged).collect());
+        let keys = columns_in_order(names.clone());
+        let find = |name: &String, func| Aggregate { name: name.clone(), func, arg: Some(build::col(part)) };
+        let (aggs, keep) = if except {
+            (vec![find(&extra[2], AggFunc::Max)], build::cmp(CmpOp::Eq, build::col(part), build::int(0)))
+        } else if count == 2 {
+            let aggs = vec![find(&extra[2], AggFunc::Min), find(&extra[3], AggFunc::Max)];
+            (aggs, build::cmp(CmpOp::Lt, build::col(part), build::col(part + 1)))
+        } else {
+            let mut keys = keys.clone();
+            keys.push((extra[1].clone(), build::col(part)));
+            node = Node::Aggregate { keys, aggs: vec![], input: node.into() };
+            let aggs = vec![Aggregate { name: extra[2].clone(), func: AggFunc::Count, arg: None }];
+            (aggs, build::cmp(CmpOp::Eq, build::col(part), build::int(count as i64)))
+        };
+        node = Node::Aggregate { keys, aggs, input: node.into() }.filter(keep);
+        names.truncate(width);
+        node = Node::Project { exprs: columns_in_order(names), input: node.into() };
+        Ok(Relation { node, columns, hidden: 0, untyped: vec![] })
     }
 
     /// A scan of what a recursive definition has computed.
@@ -907,6 +964,7 @@ impl Compiler<'_> {
         let mut rel = match &src.input {
             Input::Subquery(s) => self.select(s, scope.parent)?,
             Input::Union { parts, distinct } => self.union(src.pos, parts, *distinct, scope.parent)?,
+            Input::Compared { parts, except, all } => self.compared(src.pos, parts, *except, *all, scope.parent)?,
             Input::Recursive(r) => self.recursion(src.pos, r)?,
             Input::Working(number) => self.computed(*number),
             Input::Table(t) => {
