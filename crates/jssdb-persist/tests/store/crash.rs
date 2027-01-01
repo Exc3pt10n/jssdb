@@ -1,7 +1,7 @@
 //! Every write, sync, rename and removal fails once in every way, and recovery
 //! must yield the acknowledged operations, or those and the interrupted one.
 
-use crate::data::{Op, Rng, content, op};
+use crate::data::{Op, Rng, beside, content, op};
 use crate::salvage::Lost;
 use crate::sim::{Fault, Sim};
 use jssdb_persist::{Error, Store};
@@ -82,9 +82,11 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
         store = Some(reopen(&disk, &mut r, kind));
     }
     let mut store = store.unwrap();
+    // A process that dies takes it along.
+    let mut open = None;
     let mut i = 0;
     while i < ops.len() {
-        let result = ops[i].run(&mut store);
+        let result = ops[i].run_beside(&mut store, &mut open);
         let before = content(&model);
         if result.is_ok() {
             ops[i].model(&mut model);
@@ -92,6 +94,11 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
             lost.verify(&disk, &store, &context);
             // Every acknowledged operation is in the copy of the manifest.
             assert_eq!(content(without_manifest(&disk).unwrap().database()), content(&model), "{context}");
+            i += 1;
+            continue;
+        }
+        if hit && matches!(ops[i], Op::Finish) && matches!(&result, Err(Error::Io(m)) if m.contains("given up")) {
+            assert_eq!(content(store.database()), before, "{context}");
             i += 1;
             continue;
         }
@@ -106,13 +113,16 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
                 assert_eq!(content(without_manifest(&disk).unwrap().database()), before, "{context}");
                 went_on.set(went_on.get() + 1);
                 // Later operations may need this one, unless it is a checkpoint.
-                i += if matches!(ops[i], Op::Checkpoint) { r.below(2) } else { 0 };
+                i += if matches!(ops[i], Op::Checkpoint | Op::Write | Op::Finish) { r.below(2) } else { 0 };
                 continue;
             }
         } else {
             assert_eq!(store.checkpoint(), Err(Error::Failed), "{context}");
-            assert_eq!(ops[i].run(&mut store), Err(Error::Failed), "{context}");
+            if !matches!(ops[i], Op::Finish) {
+                assert_eq!(ops[i].run(&mut store), Err(Error::Failed), "{context}");
+            }
         }
+        open = None;
         drop(store);
         restart(&disk, kind);
         let mut after = model.clone();
@@ -134,6 +144,7 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
         }
         lost.verify(&disk, &store, &context);
     }
+    assert!(open.is_none());
     drop(store);
     // A crash may also have hidden in an ignored removal.
     let steps = disk.state().steps - first;
@@ -153,10 +164,11 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
     steps >= at
 }
 
-fn every_step(kind: Kind, first_history: u64) {
+fn every_step(kind: Kind, first_history: u64, is_beside: bool) {
     let (mut runs, went_on) = (0, Cell::new(0));
     for h in 0..6 {
-        let ops = history(first_history + h, 14);
+        let ops = history(first_history + h, if is_beside { 9 } else { 14 });
+        let ops = if is_beside { beside(&mut Rng(h), ops) } else { ops };
         let (start, empty) = (Sim::new(0), Database::default());
         let go = |at, seed| run(&start, &empty, Lost::default(), &ops, at, kind, seed, &went_on);
         let mut at = 1;
@@ -172,17 +184,33 @@ fn every_step(kind: Kind, first_history: u64) {
 
 #[test]
 fn process_crash_at_every_step() {
-    every_step(Kind::Process, 0);
+    every_step(Kind::Process, 0, false);
 }
 
 #[test]
 fn power_loss_at_every_step() {
-    every_step(Kind::Power, 100);
+    every_step(Kind::Power, 100, false);
 }
 
 #[test]
 fn single_error_at_every_step() {
-    every_step(Kind::Error, 200);
+    every_step(Kind::Error, 200, false);
+}
+
+/// The same with checkpoints that are written beside other operations.
+#[test]
+fn process_crash_at_every_step_beside_a_checkpoint() {
+    every_step(Kind::Process, 400, true);
+}
+
+#[test]
+fn power_loss_at_every_step_beside_a_checkpoint() {
+    every_step(Kind::Power, 500, true);
+}
+
+#[test]
+fn single_error_at_every_step_beside_a_checkpoint() {
+    every_step(Kind::Error, 600, true);
 }
 
 /// The same with one or two damaged tables from the start.
@@ -193,6 +221,8 @@ fn every_step_with_damage(kind: Kind) {
         let mut r = Rng(300 + h);
         let (start, model, lost) = crate::salvage::damaged_start(&mut r, 1 + h as usize % 2);
         let ops = crate::salvage::history(&mut r, &model, &lost, 10);
+        // Every other history has checkpoints beside other operations.
+        let ops = if h % 4 < 2 { ops } else { beside(&mut r, ops) };
         settled += ops.iter().filter(|op| lost.concerns(op)).count();
         let go = |at, seed| run(&start, &model, lost.clone(), &ops, at, kind, seed, &went_on);
         let mut at = 1;

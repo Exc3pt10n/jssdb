@@ -1,6 +1,6 @@
 //! Random tables and histories, and an exact textual form of a database.
 
-use jssdb_persist::{Change, Result, Store};
+use jssdb_persist::{Change, Checkpoint, Result, Store};
 use jssdb_storage::{Column, ColumnData, Database, Table};
 use jssdb_types::{DataType, Field, Meaning, Value};
 use std::fmt::Write;
@@ -141,6 +141,27 @@ pub enum Op {
     /// Changes of some tables together with switching others.
     Both(Vec<(&'static str, Vec<Range<usize>>, Table)>, Vec<(&'static str, Option<Table>)>),
     Checkpoint,
+    /// The steps of a checkpoint, with other operations in between.
+    Begin,
+    Write,
+    Finish,
+}
+
+/// Put a checkpoint into a history whose steps have other operations in between, and then the next.
+pub fn beside(r: &mut Rng, ops: Vec<Op>) -> Vec<Op> {
+    let mut steps = [Op::Begin, Op::Write, Op::Finish].into_iter().cycle().peekable();
+    let mut out = Vec::new();
+    for o in ops {
+        // Without a log there is nothing to do, so the first one comes later.
+        if out.len() > 3 && r.below(3) > 0 {
+            out.extend(steps.next());
+        }
+        out.push(o);
+    }
+    while !matches!(steps.peek(), Some(Op::Begin)) {
+        out.extend(steps.next());
+    }
+    out
 }
 
 /// Rows to remove: valid ranges, and at least one if there are rows.
@@ -208,6 +229,10 @@ pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
 
 impl Op {
     pub fn run(&self, s: &mut Store) -> Result<()> {
+        self.run_beside(s, &mut None)
+    }
+    /// `open` is the checkpoint that is under way. After an error it is gone, and without one its other steps do nothing.
+    pub fn run_beside(&self, s: &mut Store, open: &mut Option<Checkpoint>) -> Result<()> {
         let change = |(n, removed, added): (&str, _, _)| Change { table: n.into(), removed, added };
         let switch = |(n, t): (&str, _)| (n.into(), t);
         match self.clone() {
@@ -222,7 +247,23 @@ impl Op {
                 let changes: Vec<_> = changes.into_iter().map(change).collect();
                 s.commit_with(&changes, switches.into_iter().map(switch).collect())
             }
-            Op::Checkpoint => s.checkpoint(),
+            Op::Checkpoint => {
+                *open = None;
+                s.checkpoint()
+            }
+            Op::Begin => {
+                *open = None;
+                *open = s.begin_checkpoint()?;
+                Ok(())
+            }
+            Op::Write => {
+                let done = open.as_mut().map_or(Ok(()), Checkpoint::write);
+                if done.is_err() {
+                    *open = None;
+                }
+                done
+            }
+            Op::Finish => open.take().map_or(Ok(()), |c| s.finish_checkpoint(c)),
         }
     }
     pub fn model(&self, db: &mut Database) {
@@ -246,7 +287,7 @@ impl Op {
                 Some(t) => db.insert(n, t),
                 None => drop(db.remove(n)),
             }),
-            Op::Checkpoint => {}
+            Op::Checkpoint | Op::Begin | Op::Write | Op::Finish => {}
         }
     }
 }

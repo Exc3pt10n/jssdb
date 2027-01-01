@@ -10,7 +10,7 @@ use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused,
 use crate::spread::Basis;
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
-use crate::build::{Change, Load, checksum, compute, load_own};
+use crate::build::{Change, Load, MAX_LOG, checksum, compute, is_log_long, load_own};
 use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_of, last_quick, last_whole, next_due, now, past, reason, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
@@ -60,6 +60,9 @@ pub const TESTS: &str = "/api/testdaten";
 const GO: &str = "/anmeldung/firma";
 /// How often the schedule is looked at.
 const TICK: Duration = Duration::from_secs(5);
+
+/// How often the length of the log is looked at.
+const LOOK_AT_LOG: Duration = Duration::from_millis(500);
 
 /// How the platform runs on this computer. Nothing of it belongs to the model.
 #[derive(Default)]
@@ -157,6 +160,8 @@ struct Web {
     summing: Mutex<()>,
     /// Held during a run, so that there is one at a time.
     running: Mutex<()>,
+    /// Held while the log is folded into the table files. Who waits for it must not have `app`.
+    folding: Mutex<()>,
     /// The run that is under way, for others to look at. Not those that only ask for new rows.
     current: Mutex<Option<Current>>,
     /// Whom to tell about failed runs, by name and kind, and why somebody could not be reached.
@@ -190,7 +195,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
     let gate = Gate::new(std::thread::available_parallelism().map_or(2, usize::from));
-    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -200,6 +205,8 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     std::thread::Builder::new().spawn(move || teller.keep_telling(before))?;
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
+    let folder = web.clone();
+    std::thread::Builder::new().spawn(move || folder.keep_folding())?;
     let keeper = web.clone();
     std::thread::Builder::new().spawn(move || keeper.keep_backups())?;
     // By itself Rust lets 128 wait. With more at once, Linux 6.18 lost the first bytes of some requests.
@@ -287,6 +294,54 @@ struct Person {
 impl Web {
     fn app(&self) -> MutexGuard<'_, App> {
         self.app.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For who is going to change much. If very much was written since the folding of the log began, this waits for its
+    /// end, because all of that stays in memory until then.
+    fn app_with_room(&self) -> MutexGuard<'_, App> {
+        loop {
+            let app = self.app();
+            if app.store.bytes_since_checkpoint() <= MAX_LOG {
+                return app;
+            }
+            drop(app);
+            drop(self.folding.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+    }
+
+    /// Fold the log into the table files whenever it is long, until the program ends.
+    fn keep_folding(&self) {
+        // After a failure, the length from which on it is worth another try.
+        let mut again = 0;
+        loop {
+            std::thread::sleep(LOOK_AT_LOG);
+            match self.fold(again) {
+                Ok(false) => continue,
+                Ok(true) => again = 0,
+                Err(e) => {
+                    again = self.app().store.log_bytes().saturating_mul(2);
+                    eprintln!("Das Log ließ sich nicht in die Tabellen übernehmen: {e}. Gespeichert ist trotzdem alles");
+                }
+            }
+            jssdb_hardware::give_back_memory();
+        }
+    }
+
+    /// Fold the log if it is long, and has at least `from` bytes. Everybody goes on working while the files are written.
+    fn fold(&self, from: u64) -> Result<bool, String> {
+        let _folding = self.folding.lock().unwrap_or_else(PoisonError::into_inner);
+        let begun = {
+            let mut app = self.app();
+            let store = &mut app.store;
+            if store.has_failed() || store.log_bytes() < from || !is_log_long(store) {
+                return Ok(false);
+            }
+            store.begin_checkpoint()
+        };
+        let Some(mut c) = begun.map_err(|e| e.to_string())? else { return Ok(false) };
+        let crashed = |_| Err(jssdb_persist::Error::Io("Absturz".into()));
+        let written = catch_unwind(AssertUnwindSafe(|| c.write())).unwrap_or_else(crashed);
+        written.and_then(|()| self.app().store.finish_checkpoint(c)).map(|()| true).map_err(|e| e.to_string())
     }
 
     /// The same with the sums of a planning at hand. Nobody has to wait while they are computed.
@@ -545,7 +600,7 @@ impl Web {
                 let changes = compute(&project, &db, Load::Quick, run.progress)?;
                 drop(db);
                 let nothing = changes.iter().all(Change::is_nothing);
-                let mut app = self.app();
+                let mut app = self.app_with_room();
                 if run.finish(changes, &mut app.store)?.is_some() {
                     if !nothing {
                         app.renew();
@@ -569,7 +624,7 @@ impl Web {
                 let changes = compute(&project, &db, load, run.progress)?;
                 drop(db);
                 let mut warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
-                let mut app = self.app();
+                let mut app = self.app_with_room();
                 if run.finish(changes, &mut app.store)?.is_some() {
                     app.renew();
                     app.print = print(&project, self.start);
@@ -788,6 +843,9 @@ impl Web {
             _ => {
                 let person = self.person(r)?;
                 load_own(self.app().store.database()).map_err(|e| ("500 Internal Server Error", e))?;
+                if r.method == "POST" {
+                    drop(self.app_with_room());
+                }
                 self.answer_person(r, &person)?
             }
         };

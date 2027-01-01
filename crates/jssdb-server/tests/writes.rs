@@ -328,18 +328,26 @@ fn old_log_is_gone(disk: &Disk) -> bool {
     !disk.list().unwrap().contains(&"log-1.wal".to_string())
 }
 
-#[test]
-fn queries_go_on_during_a_checkpoint_and_writes_wait_for_it() {
-    let disk = disk();
+/// Holds the thread that makes checkpoints before each file is durable, until what is returned second is told to
+/// go on or dropped. The first tells when it got there.
+fn hold_checkpoints(disk: &Disk) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (reached, syncs) = mpsc::channel();
     let (go, gone) = mpsc::channel::<()>();
     let gone = Mutex::new(gone);
     disk.on_sync(move || {
         if in_checkpoint() && reached.send(()).is_ok() {
-            gone.lock().unwrap().recv_timeout(SOON).unwrap();
+            let r = gone.lock().unwrap().recv_timeout(SOON);
+            assert_ne!(r, Err(mpsc::RecvTimeoutError::Timeout));
         }
         Ok(())
     });
+    (syncs, go)
+}
+
+#[test]
+fn queries_and_writes_go_on_during_a_checkpoint() {
+    let disk = disk();
+    let (syncs, go) = hold_checkpoints(&disk);
     // The first query is held until the checkpoint is over.
     let (started, starts) = mpsc::channel();
     let (finish, finished) = mpsc::channel::<()>();
@@ -361,22 +369,63 @@ fn queries_go_on_during_a_checkpoint_and_writes_wait_for_it() {
     assert_eq!(a.sql("UPDATE t SET v = v + 1"), ["DONE 4 updated"]);
     syncs.recv_timeout(SOON).expect("no checkpoint");
     assert_eq!(a.sql(SUM)[1], "ROW 4\t404");
-    let delete = "DELETE FROM t WHERE k = 1";
-    b.send(format!("SQL {}\n{delete}", delete.len()).as_bytes());
-    b.0.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-    assert!(b.0.get_ref().peek(&mut [0]).is_err(), "written during a checkpoint");
-    b.0.get_ref().set_read_timeout(Some(SOON)).unwrap();
-    assert_eq!(a.sql(SUM)[1], "ROW 4\t404");
+    // A transaction that began before the end sees no difference.
+    assert_eq!(b.sql("BEGIN"), ["DONE 0 begun"]);
+    assert_eq!(b.sql(SUM)[1], "ROW 4\t404");
+    assert_eq!(a.sql("DELETE FROM t WHERE k = 1"), ["DONE 1 deleted"]);
+    assert_eq!(a.sql("CREATE TABLE new AS SELECT k FROM t").len(), 1);
+    assert_eq!(a.sql(SUM)[1], "ROW 3\t303");
+    assert!(!old_log_is_gone(&disk), "the checkpoint is not over");
+    // What a crash would leave now.
+    let crashed = Disk::default();
+    *crashed.files.lock().unwrap() = disk.files.lock().unwrap().clone();
+    assert_eq!(crashed.store().database().table("t").unwrap().rows(), 3);
     drop(syncs);
-    go.send(()).unwrap();
-    assert_eq!(b.receive(), ["DONE 1 deleted"]);
-    assert!(old_log_is_gone(&disk));
+    drop(go);
+    wait_until("the checkpoint does not end", || old_log_is_gone(&disk));
+    assert_eq!(b.sql(SUM)[1], "ROW 4\t404");
+    assert_eq!(b.sql("UPDATE t SET v = 0 WHERE k = 2"), ["DONE 1 updated"]);
+    assert_eq!(b.sql("COMMIT").len(), 1);
     finish.send(()).unwrap();
     assert_eq!(old.receive()[1], "ROW 4\t400");
-    assert_eq!(old.sql(SUM)[1], "ROW 3\t303");
+    assert_eq!(old.sql(SUM)[1], "ROW 3\t202");
     s.shutdown();
     assert!(failures.try_recv().is_err());
     assert_eq!(disk.store().database().table("t").unwrap().rows(), 3);
+}
+
+#[test]
+fn writes_wait_once_very_much_was_written_during_a_checkpoint() {
+    let disk = disk();
+    let (syncs, go) = hold_checkpoints(&disk);
+    let (failed, failures) = mpsc::channel();
+    let s = start_with_checkpoints(&disk, vectorized(), failed);
+    let mut a = Client::new(&s);
+    assert_eq!(a.sql("UPDATE t SET v = v + 1"), ["DONE 4 updated"]);
+    syncs.recv_timeout(SOON).expect("no checkpoint");
+    // Each takes 3.2 MB.
+    let insert = "INSERT INTO big SELECT i, k FROM big WHERE i < 200000 LIMIT 200000";
+    a.0.get_ref().set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+    let mut done = 0;
+    loop {
+        a.send(format!("SQL {}\n{insert}", insert.len()).as_bytes());
+        if a.0.get_ref().peek(&mut [0]).is_err() {
+            break;
+        }
+        assert_eq!(a.receive(), ["DONE 200000 inserted"]);
+        done += 1;
+        assert!(done < 8, "nothing stops the writes");
+    }
+    assert!(done > 4, "stopped after {done}");
+    // Queries do not care.
+    assert_eq!(Client::new(&s).sql(SUM)[1], "ROW 4\t404");
+    a.0.get_ref().set_read_timeout(Some(SOON)).unwrap();
+    drop(syncs);
+    drop(go);
+    assert_eq!(a.receive(), ["DONE 200000 inserted"]);
+    s.shutdown();
+    assert!(failures.try_recv().is_err());
+    assert_eq!(disk.store().database().table("big").unwrap().rows(), 200_000 * (done + 2));
 }
 
 #[test]

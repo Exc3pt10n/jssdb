@@ -199,9 +199,26 @@ deleted rows in the table file is freed by the next checkpoint, and until then t
 
 **Checkpoint.** Tables with log entries are written to new files, a new empty log is created,
 and one manifest replacement switches to all of them. The old log is never emptied in place.
-Checkpoints happen only when `Store::checkpoint` is called; `log_bytes` helps to decide when, and [the server](server.md#checkpoints)
+Checkpoints happen only when somebody asks for one; `log_bytes` helps to decide when, and [the server](server.md#checkpoints)
 does it by itself. If a new file cannot be written, nothing has changed and the store goes on.
 Log entries of [damaged tables](#damaged-table-files) move along.
+
+`Store::checkpoint` does all of it at once. In three steps, the store can be used meanwhile:
+
+1. `Store::begin_checkpoint` takes a snapshot of the tables with log entries and reserves the ids of their new files.
+2. `Checkpoint::write` writes and syncs these files. Only this takes long. It needs no store, so it can run on another thread.
+   What is written meanwhile goes to the present log, as always, and is acknowledged once it is durable there. The store also
+   keeps these entries in memory.
+3. `Store::finish_checkpoint` writes the new log, which starts with those entries, and commits the manifest. In the
+   entries of tables with a new file, the file id is the new one and the number of entries before is smaller; positions and
+   the number of rows stay, because the file has the rows in the same order. Each is read back as opening would read it, and the number
+   of rows compared, before anything is switched.
+
+Until the manifest is renamed, the old files and the old log count, and from then on the new ones. Both have every
+acknowledged change, so a crash at any time loses none; the other files are removed by the next opening. The format of the files
+is the same as before. A table that is replaced or dropped meanwhile does not get its new file. There is one checkpoint at a time. It is given up,
+and nothing changes, if another operation fails to sync the directory meanwhile, because then nobody knows whether its files are there after a loss of power.
+Whoever writes without pause should wait once `bytes_since_checkpoint` is large.
 
 **Open.** The manifest and the log are read and checked completely, and each table file must exist and have the right size. Files up to
 1 MiB are also read and checked, larger ones stay open and are read [on demand](#loading-on-demand). Then the log is replayed.

@@ -73,6 +73,8 @@ pub(crate) struct Writer {
     /// Files are loaded one after the other. Each uses all cores, and nothing limits its memory.
     loading: Gate,
     checkpoint_at: Option<u64>,
+    /// Held while a checkpoint is made. Who waits for it must not have the writers' turn, which its end needs.
+    folding: Gate,
     checkpoint_failed: Box<dyn Fn(&Error) + Send + Sync>,
     /// After a failed checkpoint, the size of the log at which the next one is tried.
     retry_at: AtomicU64,
@@ -97,10 +99,25 @@ impl Current {
     }
 }
 
+/// What may be written during a checkpoint, unless the log may be larger anyway. It stays in memory until the end.
+const MAX_MEANWHILE: u64 = 16 << 20;
+
 impl Writer {
-    /// Wait until no other write is under way.
+    /// Wait until no other write is under way, and until the checkpoint is over if very much was written since it began.
     pub fn turn(&self, cancel: &Cancel) -> jssdb_types::Result<impl Drop + use<'_>> {
-        self.turn.enter(cancel)
+        loop {
+            let turn = self.turn.enter(cancel)?;
+            let most = self.checkpoint_at.unwrap_or(0).max(MAX_MEANWHILE);
+            if self.store().as_ref().is_none_or(|s| s.bytes_since_checkpoint() <= most) {
+                return Ok(turn);
+            }
+            drop(turn);
+            drop(self.folding.enter(cancel)?);
+        }
+    }
+
+    fn store(&self) -> MutexGuard<'_, Option<Store>> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Wait until no other file is being loaded.
@@ -139,20 +156,35 @@ impl Writer {
             && (log >= store.checkpoint_bytes() / 2 || store.is_log_too_large())
     }
 
-    /// Queries go on meanwhile, since the tables in memory stay as they are. Writes wait.
+    /// Queries and writes go on while the files are written. Writes wait while the store changes over to them.
     fn checkpoint(&self, shown: &Tables) {
-        let Ok(_turn) = self.turn.enter(&self.stop) else { return };
-        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(store) = store.as_mut().filter(|s| self.is_due(s)) else { return };
-        let done = catch_unwind(AssertUnwindSafe(|| store.checkpoint()));
-        if let Err(e) = done.unwrap_or_else(|_| Err(Error::Io("the checkpoint crashed".into()))) {
-            self.retry_at.store(store.log_bytes().saturating_mul(2), Ordering::Relaxed);
+        let Ok(_folding) = self.folding.enter(&self.stop) else { return };
+        let begun = {
+            let Ok(_turn) = self.turn.enter(&self.stop) else { return };
+            let mut store = self.store();
+            let Some(store) = store.as_mut().filter(|s| self.is_due(s)) else { return };
+            store.begin_checkpoint()
+        };
+        let crashed = |_| Err(Error::Io("the checkpoint crashed".into()));
+        let done = begun.and_then(|c| {
+            let Some(mut c) = c else { return Ok(()) };
+            catch_unwind(AssertUnwindSafe(|| c.write())).unwrap_or_else(crashed)?;
+            // Not even the end of the server stops this. Then no write takes long any more.
+            let _turn = self.turn.enter(&Cancel::new()).map_err(|e| Error::Io(e.to_string()))?;
+            let mut store = self.store();
+            let Some(store) = store.as_mut() else { return Ok(()) };
+            let done = catch_unwind(AssertUnwindSafe(|| store.finish_checkpoint(c))).unwrap_or_else(crashed);
+            // The same rows, but what was only in memory before can now be read again.
+            shown.replace(store);
+            done
+        });
+        if let Err(e) = done {
+            let log = self.store().as_ref().map_or(0, Store::log_bytes);
+            self.retry_at.store(log.saturating_mul(2), Ordering::Relaxed);
             (self.checkpoint_failed)(&e);
         } else {
             self.retry_at.store(0, Ordering::Relaxed);
         }
-        // The same rows, but what was only in memory before can now be read again.
-        shown.replace(store);
     }
 }
 
@@ -186,6 +218,7 @@ impl Tables {
             files,
             loading: Gate::new(1),
             checkpoint_at: w.checkpoint_at,
+            folding: Gate::new(1),
             checkpoint_failed: w.checkpoint_failed,
             retry_at: AtomicU64::new(0),
             wake: Mutex::new(Some(wake)),
@@ -290,7 +323,7 @@ impl Tables {
             drop(old);
             return;
         };
-        // During a checkpoint or a write, the next query can do it.
+        // During a write, the next query can do it.
         let Ok(mut store) = w.store.try_lock() else { return };
         if let Some(store) = store.as_mut() && store.release(limit) {
             self.replace(store);

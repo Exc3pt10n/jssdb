@@ -216,7 +216,10 @@ impl Dir for Sim {
         if s.denied.as_deref() == Some(name) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let i = *s.names.get(name).filter(|_| !s.crashed).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        if s.crashed {
+            return Err(failure());
+        }
+        let i = *s.names.get(name).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let bytes = s.inodes[i].seen.clone();
         let len = bytes.len() as u64;
         Ok((Box::new(Cursor::new(bytes)), len))

@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// A flat directory. Names never contain a path separator.
-pub trait Dir: Send {
+pub trait Dir: Send + Sync {
     fn list(&self) -> io::Result<Vec<String>>;
     /// A reader from the start of the file, and the file's length.
     fn read(&self, name: &str) -> io::Result<(Box<dyn Read>, u64)>;

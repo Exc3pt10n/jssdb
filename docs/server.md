@@ -177,8 +177,10 @@ A thread of the server makes a [checkpoint](storage-design.md#database-directory
 does not take longer and longer. It does so once the log has 64 MiB and at least half as many bytes as the changed tables, which
 have to be written completely, or once it is [too large for the memory](storage-design.md#loading-on-demand). `jssdb serve --write --checkpoint MIB` sets the size, and 0 switches checkpoints off.
 
-- **Queries go on** as if nothing happened. **Writes wait** until it is done, which counts towards `query_timeout`. The write that
-  brought the log to that size is answered first.
+- **Queries and writes go on** while the files are written. Writes wait only for the change to the new files at the end, which takes
+  a few syncs and the time to write down again what came meanwhile.
+- If more than the size above (at least 16 MiB) is written meanwhile, further writes wait until the checkpoint is over, because that
+  much is kept in memory. This counts towards `query_timeout`.
 - A crash at any time loses nothing that was acknowledged: until the new files are complete, the old ones and the log count.
 - If the new files cannot be written, for example on a full disk, they are removed, the server prints the reason, and writing goes on
   with the old log. The next attempt follows when the log has doubled. Only an error while switching to the new files
@@ -299,7 +301,7 @@ already being sent are completed.
 
 ## Known limits
 
-- A [checkpoint](#checkpoints) makes writes wait, and nobody can ask for one while the server runs. Until the log is large enough for
+- Nobody can ask for a [checkpoint](#checkpoints) while the server runs. Until the log is large enough for
   one, deleted rows stay on disk.
 - `max_result_rows` does not hold for the rows of a change. The memory limit holds for finding them.
 - A query stops at its next check, see [execution](execution-engine.md#stopping-a-query).

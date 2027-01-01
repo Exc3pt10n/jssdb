@@ -978,6 +978,68 @@ fn reports_show_what_is_planned() {
     }
 }
 
+/// A long log is folded into the table files while people plan, and no entry gets lost.
+#[test]
+fn people_plan_while_the_log_is_folded() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    let root = f.0.join("p");
+    let files = root.join("datenbank");
+    let mut store = Store::open(&files).unwrap();
+    let field = |n: &str| jssdb_types::Field::new(n, jssdb_types::DataType::Int64, false);
+    let many = |n: i64| {
+        let numbers = |f: i64| jssdb_storage::Column::from_values(jssdb_types::DataType::Int64, (0..n).map(|i| jssdb_types::Value::Int64(i.wrapping_mul(f) ^ 0x5bd1_e995_1234_5678))).unwrap();
+        jssdb_storage::Table::new(jssdb_types::Schema::new(vec![field("a"), field("b")]), vec![numbers(0x5851_f42d_4c95_7f2d >> 24), numbers(77_777_777_777)]).unwrap()
+    };
+    store.create_table("gross", many(0)).unwrap();
+    let part = many(900_000);
+    while store.log_bytes() < 65 << 20 {
+        store.append("gross", &part).unwrap();
+    }
+    let rows = store.database().table("gross").unwrap().rows();
+    let log = || {
+        let names = std::fs::read_dir(&files).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+        let mut logs: Vec<_> = names.filter(|n| n.starts_with("log-")).collect();
+        logs.sort();
+        logs
+    };
+    let before = log();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = root.clone();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&r).unwrap().0, store, Options::default()));
+    let ask = move |method: &str, path: &str, body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-JSSDB: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let at = "name=absatz_planung&version=plan";
+    let cell = |answer: &str| answer.split_once(r#"["110",""#).unwrap().1.split('"').next().unwrap().to_string();
+    let begin = std::time::Instant::now();
+    let (mut entries, mut left) = (0, 5);
+    // Some more after the end.
+    while left > 0 {
+        let seen = cell(&ask("GET", &format!("/api/planung?{at}"), ""));
+        entries += 1;
+        let answer = ask("POST", "/api/planung", &format!("{at}&merkmal=0010&merkmal=202701&gesehen={seen}&neu={entries}"));
+        assert!(answer.contains("200 OK"), "{answer}");
+        assert!(begin.elapsed().as_secs() < 60, "the log is still there");
+        left -= usize::from(log() != before);
+    }
+    assert_eq!(cell(&ask("GET", &format!("/api/planung?{at}"), "")), entries.to_string());
+    // What a new start would find, since the server has the original.
+    let copy = f.0.join("kopie");
+    std::fs::create_dir(&copy).unwrap();
+    for f in std::fs::read_dir(&files).unwrap().map(|f| f.unwrap()).filter(|f| f.file_name() != "LOCK") {
+        std::fs::copy(f.path(), copy.join(f.file_name())).unwrap();
+    }
+    let s = Store::open(&copy).unwrap();
+    assert_eq!(s.database().table("gross").unwrap().rows(), rows);
+    assert!(s.log_bytes() < 1 << 20, "{}", s.log_bytes());
+}
+
 /// Five people add to the same few cells at once, some in a draft that they publish. Whoever is
 /// refused looks again and repeats it. In the end nothing may be missing.
 #[test]

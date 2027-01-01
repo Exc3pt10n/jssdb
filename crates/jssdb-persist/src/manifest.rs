@@ -307,6 +307,25 @@ impl Manifest {
         Manifest::put_rows(out, added);
     }
 
+    /// The table that a log entry names, which is no group.
+    pub fn entry_id(payload: &[u8]) -> Result<u64> {
+        Ok(Bytes(payload).u64()? & !CHANGE)
+    }
+
+    /// A log entry, now that the first `folded` entries of its table are in the file `id`. Positions and the number
+    /// of rows stay as they are, because the file has the rows in the same order.
+    pub fn moved_entry(payload: &[u8], id: u64, folded: u64) -> Result<Vec<u8>> {
+        let mut out = payload.to_vec();
+        let mut b = Bytes(payload);
+        let mark = b.u64()? & CHANGE;
+        out[..8].copy_from_slice(&(id | mark).to_le_bytes());
+        if mark != 0 {
+            let Some(entries) = b.u64()?.checked_sub(folded) else { return corrupt("a log entry is out of order") };
+            out[8..16].copy_from_slice(&entries.to_le_bytes());
+        }
+        Ok(out)
+    }
+
     /// Payload of a log entry that consists of several. Each of `parts` writes one.
     pub fn put_group<T>(out: &mut Vec<u8>, parts: &[T], put: impl Fn(&mut Vec<u8>, &T)) {
         out.extend(GROUP.to_le_bytes());
