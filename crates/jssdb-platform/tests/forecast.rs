@@ -258,3 +258,16 @@ fn outliers_are_listed_and_a_run_mentions_new_ones_once() {
     let third = f.app("ausfuehren", &[]).unwrap();
     assert!(!third.contains("auffällig"), "{third}");
 }
+
+#[test]
+fn a_planning_that_is_turned_off_is_not_foreseen() {
+    let f = Folder::new(&[("B", 50)], 0..47, whole_months);
+    f.app("ausfuehren", &[]).unwrap();
+    f.plan("prognose: ja\naktiv: nein");
+    f.orders(&[("B", 50)], 0..47, whole_months, &[("B", 46, 4)]);
+    let run = f.app("ausfuehren", &[]).unwrap();
+    assert!(!run.contains("auffällig"), "{run}");
+    let p = Project::read(&f.0).unwrap().0;
+    let store = Store::open(f.0.join("datenbank")).unwrap();
+    assert_eq!(Rights::of(&p, &["nord".into()], "", store.database()).planning(&p, "plan"), Reach::Nothing);
+}
