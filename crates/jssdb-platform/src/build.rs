@@ -26,6 +26,7 @@ mod buckets;
 mod gather;
 mod repeated;
 pub mod stream;
+pub mod testdata;
 
 /// Columns that `Rohdaten` have besides those of the file.
 pub const DELIVERY: &str = "ladung";
@@ -189,7 +190,7 @@ type Bases = BTreeMap<String, Basis>;
 /// Load the tables of the platform itself. Reading them cannot fail from then on. They are small, and
 /// asking again costs nothing.
 pub fn load_own(db: &Database) -> Result<(), String> {
-    let own = [STATE, ERRORS, POSITIONS, crate::runs::RUNS, STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
+    let own = [STATE, ERRORS, testdata::TESTS, POSITIONS, crate::runs::RUNS, STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
     own.iter().filter_map(|n| db.table(n)).try_for_each(|t| t.load().map_err(storage))
 }
 
@@ -1305,7 +1306,18 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     }
     let order = p.order().map_err(|n| format!("diese Tabellen lesen sich im Kreis: {}", n.join(", ")))?;
     progress.begin(raw.len() + order.len());
+    let tests = testdata::names(&db);
     for (name, t) in raw {
+        if tests.contains(name) {
+            progress.start(name, "Testdaten".into());
+            errors.retain(|(table, _), _| table != name);
+            positions.remove(name);
+            let mut c = testdata::load(p, name, t, db.table(name), &mut bases, budget.left(&db))?;
+            progress.done(&mut c);
+            c.what.apply(name, &mut db)?;
+            changes.push(c);
+            continue;
+        }
         progress.start(name, origin(t));
         if t.origin.as_ref().is_some_and(|o| o.is_quick()) && db.table(name).is_some_and(|t| t.rows() <= KEPT) {
             // Runs every few seconds would read them from the file again, and there can be many small deliveries.

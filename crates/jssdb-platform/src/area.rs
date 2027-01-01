@@ -3,7 +3,7 @@
 //! can change everything else without asking.
 
 use crate::check::columns;
-use crate::model::{AREAS, Kind, Problem, Project, Selection, TABLES, TRAITS, hint};
+use crate::model::{AREAS, Kind, Problem, Project, SCHEDULE, Selection, TABLES, TRAITS, TestRules, hint};
 use crate::ship::Files;
 use crate::suggest::Suggestion;
 use crate::uses::{Part, Uses, What};
@@ -162,7 +162,9 @@ pub fn replaced(area: &str, (old, old_files): (&Project, &Files), (new, new_file
         out.extend(new_files.get(&name).map(|t| (name, t.clone())));
     }
     if area == SHARED {
-        out.extend(new_files.get("zeitplan.yaml").map(|t| ("zeitplan.yaml".to_string(), t.clone())));
+        for file in [SCHEDULE, TestRules::FILE] {
+            out.extend(new_files.get(file).map(|t| (file.to_string(), t.clone())));
+        }
     }
     Ok(out)
 }

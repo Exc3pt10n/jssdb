@@ -371,6 +371,7 @@ pub fn check(p: &Project, mut problems: Vec<Problem>) -> Vec<Problem> {
         c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab' und aus Strömen mit 'thema', und davon gibt es keine. Nimm 'alle_minuten'");
     }
     problems.extend(crate::area::check(p));
+    problems.extend(crate::testdata::check(p));
     problems.sort();
     problems.dedup();
     problems
@@ -935,6 +936,12 @@ impl Checker<'_> {
                     self.problem(&file, *line, format!("'{v}' ist kein Wert vom Typ {} für '{t}'", known.ty.name()));
                 }
             }
+        }
+        // Test data are parts of all tables, whatever the rest of the role says.
+        let limit = [("bereich", p.area(crate::uses::What::Role.folder(), name).is_some()), ("werte", !r.values.is_empty()), ("verborgen", !r.hidden.is_empty())];
+        if let Some((limit, _)) = limit.iter().find(|l| r.test_data && l.1) {
+            self.problem(&file, r.line, format!("'testdaten: ja' passt nicht zu '{limit}': Testdaten kommen aus allen Tabellen, mit allen Kennzahlen. \
+                Gib das Recht einer eigenen Rolle ohne Einschränkungen"));
         }
         // Whoever hides something should not be wrong about its name.
         let computed = p.reports.values().flat_map(|r| r.computed.iter().map(|c| c.name.clone()));

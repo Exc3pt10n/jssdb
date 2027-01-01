@@ -73,6 +73,14 @@ impl<'a> Rights<'a> {
         }
     }
 
+    /// Whether they may fetch test data.
+    pub fn test_data(&self) -> bool {
+        match self {
+            Rights::Everything => true,
+            Rights::Roles(roles) => roles.iter().any(|r| r.0.test_data && r.0.hidden.is_empty() && r.0.values.is_empty()),
+        }
+    }
+
     /// Whether they may lock a planning. A lock holds for everybody, so they must see all of it.
     pub fn lock(&self, p: &Project, name: &str) -> bool {
         self.whole(p, name, |r| r.lock)

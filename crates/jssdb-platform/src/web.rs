@@ -21,6 +21,7 @@ use crate::structure::Look;
 use crate::mqtt::Listeners;
 use crate::period::Period;
 use crate::protocol::{self, KINDS, Line};
+use crate::testdata;
 use crate::tls::Tls;
 use crate::workbook;
 use crate::company::{self, Company, Failed, Way};
@@ -40,7 +41,7 @@ use std::path::PathBuf;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// Each open page asks every few seconds, and an overview for all its tiles at once. Most systems let
 /// a program have 1,024 files and connections open, and the tables need some of them.
@@ -51,6 +52,10 @@ const WAITING: i32 = 4096;
 pub const SHIP: &str = "/api/ausliefern";
 /// Where a filled form is sent to.
 pub const LOAD: &str = "/api/einlesen";
+/// The answer to addresses that there are not.
+pub const UNKNOWN: &str = "das gibt es hier nicht";
+/// Where test data are fetched.
+pub const TESTS: &str = "/api/testdaten";
 /// Where the way to the provider of the company begins.
 const GO: &str = "/anmeldung/firma";
 /// How often the schedule is looked at.
@@ -155,6 +160,8 @@ struct Web {
     summing: Mutex<()>,
     /// Held during a run, so that there is one at a time.
     running: Mutex<()>,
+    /// Held while test data are put together.
+    fetching: Mutex<()>,
     /// Held while the log is folded into the table files. Who waits for it must not have `app`.
     folding: Mutex<()>,
     /// The run that is under way, for others to look at. Not those that only ask for new rows.
@@ -190,7 +197,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
     let gate = Gate::new(std::thread::available_parallelism().map_or(2, usize::from));
-    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -708,6 +715,37 @@ impl Web {
                      sonst kommt es beim nächsten Start zurück.\n")
         });
         Ok(format!("Ausgeliefert.\n{text}{warning}Die Sicherung davor: {}", backup.display()))
+    }
+
+    /// Say what test data would contain, or send them if whoever asks agrees to that.
+    fn test_data(&self, r: &Request, user: &str) -> Result<String, String> {
+        // They take much memory.
+        let _alone = match self.fetching.try_lock() {
+            Err(TryLockError::WouldBlock) => return Err("gerade holt schon jemand Testdaten. Versuch es gleich noch einmal".into()),
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Ok(alone) => alone,
+        };
+        let (p, db) = {
+            let app = self.app();
+            (app.project.clone(), app.store.database().clone())
+        };
+        let secret = testdata::secret(&p.root)?;
+        let taken = testdata::take(&p, &db, &secret)?;
+        let print = taken.print(&p);
+        let Some(agreed) = r.value("zustimmung") else {
+            return Ok(format!(
+                "Das würde der Server schicken, höchstens {} Zeilen je Tabelle:\n{}Ersetzte Werte sind überall dieselben, wo das Modell sie verbindet. Werte, die im Modell stehen, bleiben. \
+                 Planwerte, Nutzer und Protokoll kommen nicht mit.\nZum Holen denselben Befehl mit: --ja {print}", taken.limit(), taken.describe()));
+        };
+        if agreed != print {
+            return Err("seit der Vorschau hat sich auf dem Server geändert, was geschützt wird. Sieh dir die Vorschau noch einmal an".into());
+        }
+        let access = p.root.join("zugang");
+        let text = format!("Testdaten geholt, {} Zeilen\n{}", taken.rows(), taken.describe());
+        let data = taken.to_json()?;
+        // What cannot be written down does not leave.
+        crate::users::guarded(&access, || protocol::note(&access, user, "daten", &text))?;
+        Ok(data)
     }
 
     fn converse(&self, stream: &TcpStream) {
@@ -1252,6 +1290,12 @@ impl Web {
                 }
                 ("text/plain", self.ship(r, &person.name).map_err(wrong)?)
             }
+            ("POST", TESTS) => {
+                if person.token.is_empty() || !self.may(person, |r| r.test_data()) {
+                    return Err(forbidden("Testdaten holen darf nur, wer sich anmeldet und die Rolle 'alles' oder eine mit 'testdaten: ja' hat"));
+                }
+                ("text/plain", self.test_data(r, &person.name).map_err(wrong)?)
+            }
             ("POST", "/api/passwort") => {
                 if person.token.is_empty() {
                     return Err(wrong("es gibt keine Nutzer".into()));
@@ -1262,7 +1306,7 @@ impl Web {
                 self.sessions.change_password(&self.users, &person.token, &person.name, value("alt")?, value("neu")?).map_err(wrong)?;
                 (JSON, "{}".into())
             }
-            _ => return Err(("404 Not Found", "das gibt es hier nicht".into())),
+            _ => return Err(("404 Not Found", UNKNOWN.into())),
         })
     }
 }

@@ -2,11 +2,11 @@
 //! through here, so that another database could take its place.
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute_with};
-use jssdb_jqir::{AggFunc, Aggregate, Expr, JoinKind, Node, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CmpOp, Expr, JoinKind, Node, TextFn, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
 use jssdb_optimizer::Planner;
 use jssdb_sql::{Content, SqlError, Statement};
 use jssdb_storage::{Database, Room, Table};
-use jssdb_types::{Cancel, DataType, Error, Field};
+use jssdb_types::{Cancel, DataType, Error, Field, Meaning, Value};
 use std::collections::{BTreeSet, HashMap};
 
 /// A name in SQL. Names of models contain nothing that needs escaping.
@@ -84,9 +84,26 @@ pub struct Origins {
 
 /// Where the columns of a query come from. `None` for a wrong query.
 pub fn origins(sql: &str, db: &Database) -> Option<Origins> {
+    trace(sql, db).map(|t| t.0)
+}
+
+/// How a query deals with the content of columns.
+#[derive(Debug, Default)]
+pub struct Looks {
+    /// Values that it compares columns with, for being equal or not.
+    pub values: Vec<(Value, Places)>,
+    /// Columns whose order, parts or size matter to it.
+    pub inside: Places,
+}
+
+pub fn looks(sql: &str, db: &Database) -> Option<Looks> {
+    trace(sql, db).map(|t| t.1)
+}
+
+fn trace(sql: &str, db: &Database) -> Option<(Origins, Looks)> {
     let q = jssdb_sql::compile(sql, db).ok()?;
     let plan = validate(q.plan.clone(), db).ok()?;
-    let mut t = Tracer { db, own: HashMap::new(), rows: Places::new() };
+    let mut t = Tracer { db, own: HashMap::new(), rows: Places::new(), looks: Looks::default(), beside: Places::new() };
     for r in &q.plan.recursions {
         let mut all = t.node(&r.first);
         // Each round can only add columns, and there are few of them.
@@ -104,7 +121,170 @@ pub fn origins(sql: &str, db: &Database) -> Option<Origins> {
     found.truncate(found.len() - q.hidden);
     let names = plan.output_schema().fields.iter().map(|f| f.name.clone());
     let tables = q.plan.tables.iter().map(|t| t.0.clone()).filter(|t| !t.is_empty()).collect();
-    Some(Origins { columns: names.zip(found).collect(), rows: t.rows, tables })
+    Some((Origins { columns: names.zip(found).collect(), rows: t.rows, tables }, Looks { inside: &t.looks.inside - &t.beside, ..t.looks }))
+}
+
+/// What a column of a query has of the values of others.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Made {
+    /// Columns whose values it takes over, perhaps written in another way.
+    pub copied: Places,
+    /// Columns whose values are parts of its own, or of which its own are parts.
+    pub built: Places,
+}
+
+impl Made {
+    fn with(mut self, other: Made) -> Made {
+        self.copied.extend(other.copied);
+        self.built.extend(other.built);
+        self
+    }
+
+    /// The same, but no longer as it was.
+    fn changed(self) -> Made {
+        Made { built: &self.copied | &self.built, copied: Places::new() }
+    }
+}
+
+/// Which columns have the same values in common.
+#[derive(Debug, Default)]
+pub struct Shared {
+    pub columns: Vec<(String, Made)>,
+    /// Columns that are compared with each other, or added to each other.
+    pub together: Vec<Places>,
+}
+
+/// `None` for a wrong query.
+pub fn shared(sql: &str, db: &Database) -> Option<Shared> {
+    let q = jssdb_sql::compile(sql, db).ok()?;
+    let plan = validate(q.plan.clone(), db).ok()?;
+    let mut s = Sharer { db, own: HashMap::new(), together: Vec::new() };
+    for r in &q.plan.recursions {
+        let mut all = s.node(&r.first);
+        loop {
+            s.own.insert(&r.name, all.clone());
+            let more: Vec<Made> = all.iter().cloned().zip(s.node(&r.step)).map(|(a, b)| a.with(b)).collect();
+            if more == all {
+                break;
+            }
+            all = more;
+        }
+    }
+    let found = s.node(&q.plan.root);
+    let names = plan.output_schema().fields.iter().map(|f| f.name.clone());
+    Some(Shared { columns: names.zip(found).take(plan.output_schema().fields.len() - q.hidden).collect(), together: s.together })
+}
+
+struct Sharer<'a> {
+    db: &'a Database,
+    own: HashMap<&'a str, Vec<Made>>,
+    together: Vec<Places>,
+}
+
+impl<'a> Sharer<'a> {
+    fn meet(&mut self, a: &Made, b: &Made) {
+        if !a.copied.is_empty() && !b.copied.is_empty() {
+            self.together.push(&a.copied | &b.copied);
+        }
+    }
+
+    fn of(&mut self, e: &Expr, from: &[Made]) -> Made {
+        match e {
+            Expr::Column(c) => from.get(*c).cloned().unwrap_or_default(),
+            Expr::Literal(..) => Made::default(),
+            Expr::Text(TextFn::Pad { .. }, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::ToF64(a) | Expr::Round(_, a) => self.of(a, from),
+            Expr::Text(_, a) => self.of(a, from).changed(),
+            Expr::Concat(a, b) => self.of(a, from).with(self.of(b, from)).changed(),
+            Expr::Arith(op, a, b) => {
+                let (a, b) = (self.of(a, from), self.of(b, from));
+                let sum = matches!(op, ArithOp::Add | ArithOp::Sub);
+                if sum {
+                    self.meet(&a, &b);
+                }
+                // A product of two figures is another one, but one with a fixed number is the same in another unit.
+                if sum || a == Made::default() || b == Made::default() { a.with(b) } else { a.with(b).changed() }
+            }
+            Expr::Compare(_, a, b) => {
+                let (a, b) = (self.of(a, from), self.of(b, from));
+                self.meet(&a, &b);
+                Made::default()
+            }
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                self.of(a, from);
+                self.of(b, from);
+                Made::default()
+            }
+            Expr::Not(a) | Expr::IsNull(a) | Expr::DatePart(_, a) => {
+                self.of(a, from);
+                Made::default()
+            }
+            Expr::If(a, b, c) => {
+                self.of(a, from);
+                self.of(b, from).with(self.of(c, from))
+            }
+        }
+    }
+
+    fn node(&mut self, n: &Node) -> Vec<Made> {
+        match n {
+            Node::Scan { table, columns } => {
+                if let Some(own) = self.own.get(table.as_str()) {
+                    return columns.iter().map(|c| own.get(*c).cloned().unwrap_or_default()).collect();
+                }
+                let fields = self.db.table(table).map_or(&[][..], |t| &t.schema().fields);
+                let one = |c: &usize| fields.get(*c).map(|f| (table.clone(), f.name.clone())).into_iter().collect();
+                columns.iter().map(|c| Made { copied: one(c), built: Places::new() }).collect()
+            }
+            Node::Filter { predicate, input } => {
+                let from = self.node(input);
+                self.of(predicate, &from);
+                from
+            }
+            Node::Project { exprs, input } => {
+                let from = self.node(input);
+                exprs.iter().map(|(_, e)| self.of(e, &from)).collect()
+            }
+            Node::Aggregate { keys, aggs, input } => {
+                let from = self.node(input);
+                let mut out: Vec<Made> = keys.iter().map(|(_, e)| self.of(e, &from)).collect();
+                for a in aggs {
+                    let made = a.arg.as_ref().map_or_else(Made::default, |e| self.of(e, &from));
+                    out.push(if a.func == AggFunc::Count { Made::default() } else { made });
+                }
+                out
+            }
+            Node::Join { kind, on, condition, left, right } => {
+                let mut from = self.node(left);
+                let wide = from.len();
+                from.extend(self.node(right));
+                for (l, r) in on {
+                    self.meet(&from[*l].clone(), &from[wide + r].clone());
+                }
+                if let Some(c) = condition {
+                    self.of(c, &from);
+                }
+                if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+                    from.truncate(wide);
+                }
+                from
+            }
+            Node::Union { inputs } => {
+                let mut all = inputs.iter().map(|i| self.node(i)).collect::<Vec<_>>().into_iter();
+                let first = all.next().unwrap_or_default();
+                all.fold(first, |out, o| out.into_iter().zip(o).map(|(a, b)| a.with(b)).collect())
+            }
+            Node::Window { funcs, input, .. } => {
+                let mut from = self.node(input);
+                for f in funcs {
+                    let counts = matches!(f.func, WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank
+                        | WindowFunc::Aggregate(AggFunc::Count) | WindowFunc::Running(AggFunc::Count));
+                    from.push(f.arg.filter(|_| !counts).map_or_else(Made::default, |c| from[c].clone()));
+                }
+                from
+            }
+            Node::Sort { input, .. } | Node::Limit { input, .. } => self.node(input),
+        }
+    }
 }
 
 /// The columns of a query that computes each row from one row of the only table it reads, in the same
@@ -138,9 +318,43 @@ struct Tracer<'a> {
     /// Tables that the query computes by itself.
     own: HashMap<&'a str, Vec<Places>>,
     rows: Places,
+    looks: Looks,
+    /// Columns by which windows are divided.
+    beside: Places,
 }
 
 impl<'a> Tracer<'a> {
+    /// Remember what an expression does with columns of these origins, and return its own.
+    fn of(&mut self, e: &Expr, from: &[Places]) -> Places {
+        match e {
+            Expr::Column(_) | Expr::Literal(..) => {}
+            Expr::Compare(CmpOp::Eq | CmpOp::Ne, a, b) => {
+                for (one, other) in [(a, b), (b, a)] {
+                    if let Expr::Literal(_, v) = &**other {
+                        self.looks.values.push((v.clone(), of(one, from)));
+                    }
+                }
+                self.of(a, from);
+                self.of(b, from);
+            }
+            Expr::Compare(_, a, b) | Expr::Arith(_, a, b) => {
+                let both = &self.of(a, from) | &self.of(b, from);
+                self.looks.inside.extend(both);
+            }
+            // Zeros in front and digits that become a number do not depend on which digits these are.
+            Expr::Text(TextFn::Pad { .. }, a) => drop(self.of(a, from)),
+            Expr::FromText(r, a) if r.ty == DataType::Int64 && r.meaning == Meaning::Plain => drop(self.of(a, from)),
+            Expr::Text(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => {
+                let all = self.of(a, from);
+                self.looks.inside.extend(all);
+            }
+            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => drop(self.of(a, from)),
+            Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => [a, b].into_iter().for_each(|e| drop(self.of(e, from))),
+            Expr::If(a, b, c) => [a, b, c].into_iter().for_each(|e| drop(self.of(e, from))),
+        }
+        of(e, from)
+    }
+
     /// The origins of each column that a node yields.
     fn node(&mut self, n: &Node) -> Vec<Places> {
         match n {
@@ -153,17 +367,18 @@ impl<'a> Tracer<'a> {
             }
             Node::Filter { predicate, input } => {
                 let from = self.node(input);
-                self.rows.extend(of(predicate, &from));
+                let found = self.of(predicate, &from);
+                self.rows.extend(found);
                 from
             }
             Node::Project { exprs, input } => {
                 let from = self.node(input);
-                exprs.iter().map(|(_, e)| of(e, &from)).collect()
+                exprs.iter().map(|(_, e)| self.of(e, &from)).collect()
             }
             Node::Aggregate { keys, aggs, input } => {
                 let from = self.node(input);
-                let values = aggs.iter().map(|a| a.arg.as_ref().map_or_else(Places::new, |e| of(e, &from)));
-                keys.iter().map(|(_, e)| of(e, &from)).chain(values).collect()
+                let args = keys.iter().map(|(_, e)| Some(e)).chain(aggs.iter().map(|a| a.arg.as_ref()));
+                args.map(|e| e.map_or_else(Places::new, |e| self.of(e, &from))).collect()
             }
             Node::Join { kind, on, condition, left, right } => {
                 let mut from = self.node(left);
@@ -172,7 +387,10 @@ impl<'a> Tracer<'a> {
                 for i in on.iter().flat_map(|(l, r)| [*l, wide + r]) {
                     self.rows.extend(from[i].iter().cloned());
                 }
-                self.rows.extend(condition.iter().flat_map(|c| of(c, &from)));
+                if let Some(c) = condition {
+                    let found = self.of(c, &from);
+                    self.rows.extend(found);
+                }
                 if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
                     from.truncate(wide);
                 }
@@ -186,6 +404,8 @@ impl<'a> Tracer<'a> {
             }
             Node::Window { partition, order, funcs, input } => {
                 let mut from = self.node(input);
+                // They decide which row a value comes from, but are no part of it.
+                self.beside.extend(partition.iter().flat_map(|c| from[*c].clone()));
                 let frame: Vec<usize> = partition.iter().copied().chain(order.iter().map(|k| k.column)).collect();
                 for f in funcs {
                     let new = frame.iter().copied().chain(f.arg).flat_map(|c| from[c].clone()).collect();
@@ -286,7 +506,6 @@ pub fn rows_within(table: &str, columns: &[String], sql: &str, db: &Database, ro
 #[cfg(test)]
 mod improved {
     use super::*;
-    use jssdb_types::Value;
 
     /// 30,000 sales of 50 products, of which `shift` have no master data.
     fn sales(shift: i64) -> Database {
@@ -383,5 +602,26 @@ mod tests {
             assert_eq!(trace(sql), want, "{sql}");
         }
         assert_eq!(origins("SELECT nothing FROM a", &db), None);
+
+        let look = |sql: &str| {
+            let l = looks(sql, &db).unwrap();
+            let values: Vec<_> = l.values.iter().map(|(v, p)| format!("{v}={}", show(p))).collect();
+            format!("{} | {}", values.join(" "), show(&l.inside))
+        };
+        assert_eq!(look("SELECT k FROM a WHERE x = 7 AND y IN (1, 2) AND k > 5"), "7=a.x 1=a.y 2=a.y | a.k");
+        assert_eq!(look("SELECT CASE WHEN x <> 3 THEN y * 100 END AS c FROM a"), "3=a.x | a.y");
+        assert_eq!(look("SELECT a.k FROM a LEFT JOIN b ON b.k = a.k AND b.z = 4 WHERE CAST(a.x AS TEXT) LIKE '1%'"), "4=b.z | a.x");
+        let share = |sql: &str| {
+            let s = shared(sql, &db).unwrap();
+            let columns: Vec<_> = s.columns.iter().map(|(n, m)| format!("{n}={}/{}", show(&m.copied), show(&m.built))).collect();
+            format!("{} | {}", columns.join(" "), s.together.iter().map(show).collect::<Vec<_>>().join(", "))
+        };
+        assert_eq!(share("SELECT a.k, b.z AS t FROM a JOIN b ON b.k = a.k WHERE a.x = b.z"), "k=a.k/ t=b.z/ | a.k b.k, a.x b.z");
+        assert_eq!(share("SELECT LPAD(CAST(k AS TEXT), 8, '0') AS l, CAST(x AS TEXT) || '-' || CAST(y AS TEXT) AS m, x * y AS p, x * 100 AS h, x - y AS d FROM a"),
+            "l=a.k/ m=/a.x a.y p=/a.x a.y h=a.x/ d=a.x a.y/ | a.x a.y");
+        assert_eq!(share("SELECT CASE WHEN x = 1 THEN k ELSE y END AS c, COUNT(x) AS n, SUM(x) AS s FROM a GROUP BY 1"), "c=a.k a.y/ n=/ s=a.x/ | ");
+        assert_eq!(share("SELECT k FROM a WHERE x IN (SELECT z FROM b) UNION ALL SELECT z FROM b"), "k=a.k b.z/ | a.x b.z");
+        // Neither zeros in front nor dividing a window depend on which values these are.
+        assert_eq!(look("SELECT LPAD(CAST(k AS TEXT), 8, '0') AS l, SUM(y) OVER (PARTITION BY x ORDER BY k) AS s FROM a"), " | ");
     }
 }

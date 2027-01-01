@@ -16,6 +16,8 @@ use crate::post::{self, Mail, check_webhook};
 use crate::setup;
 use crate::ship;
 use crate::source::{Look, fits};
+use crate::testdata;
+use crate::build::testdata as tests;
 use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
 use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
@@ -80,6 +82,13 @@ jssdb app - Anwendungen aus Textdateien
                                                   verschlüsselt und auch für andere Rechner; dafür
                                                   muss es Nutzer geben. 0.0.0.0 steht für alle Adressen
            [--sicherungen ORDNER]                 jeden Tag dort sichern, die letzten 14 bleiben
+  jssdb app testdaten  PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
+                                                  zeigen, welchen Ausschnitt der Daten auf dem Server man
+                                                  zum Entwickeln bekäme und wie er geschützt ist, und mit
+                                                  --ja und dem gezeigten STAND holen. Er ersetzt hier die
+                                                  Rohdaten. Regeln dazu stehen in testdaten.yaml
+  jssdb app testdaten  PROJEKT [--loeschen]       zeigen, welche Tabellen Testdaten sind; mit --loeschen
+                                                  laden sie wieder aus ihren eigenen Quellen
   jssdb app sichern    PROJEKT ORDNER             jetzt eine Sicherung in diesem Ordner anlegen
   jssdb app wiederherstellen SICHERUNG PROJEKT    aus einer Sicherung ein neues Projekt machen
   jssdb app einrichten PROJEKT                    zeigen, was auf diesem Rechner noch fehlt, etwa nach dem
@@ -110,13 +119,14 @@ const IGNORED: &str = "/daten/\n/datenbank/\n";
 
 /// Tells an assistant how to work on a project. It matches this version of the program.
 /// Two parts, because AICA loads at most 16,000 characters of one at once.
-const SKILLS: [(&str, &str); 6] = [
+const SKILLS: [(&str, &str); 7] = [
     (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md")),
     // What only some projects need.
     (".agents/skills/jssdb-modell/quellen.md", include_str!("quellen.md")),
     (".agents/skills/jssdb-modell/stichtage.md", include_str!("stichtage.md")),
     (".agents/skills/jssdb-modell/bereiche.md", include_str!("bereiche.md")),
     (".agents/skills/jssdb-modell/strukturen.md", include_str!("strukturen.md")),
+    (".agents/skills/jssdb-modell/testdaten.md", include_str!("testdaten.md")),
     (".agents/skills/jssdb-planung/SKILL.md", include_str!("skill_planning.md")),
 ];
 
@@ -239,8 +249,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if renew && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--neues-passwort gehört nur zu 'nutzer PROJEKT NAME'".into());
     }
-    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _]) {
-        return Err("--loeschen gehört nur zu 'nutzer', 'quelle', 'nachricht' und 'anmeldung' mit PROJEKT NAME".into());
+    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _] | ["testdaten", _]) {
+        return Err("--loeschen gehört nur zu 'nutzer', 'quelle', 'nachricht' und 'anmeldung' mit PROJEKT NAME und zu 'testdaten PROJEKT'".into());
     }
     if (secret || guided) && !matches!(positional[..], ["anmeldung", _]) {
         return Err("--geheimnis und --einrichten gehören nur zu 'anmeldung PROJEKT'".into());
@@ -248,11 +258,12 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if secret && guided {
         return Err("--einrichten fragt schon nach dem Geheimnis. Nimm eines von beiden".into());
     }
-    if (login.is_some() || agreed.is_some()) && positional.first() != Some(&"ausliefern") {
-        return Err("--nutzer und --ja gehören nur zu 'ausliefern'".into());
+    let asks_server = matches!(positional[..], ["ausliefern", ..] | ["testdaten", _, _]);
+    if (login.is_some() || agreed.is_some()) && !asks_server {
+        return Err("--nutzer und --ja gehören nur zu 'ausliefern' und 'testdaten' mit der Adresse eines Servers".into());
     }
-    if authority.is_some() && !connects && positional.first() != Some(&"ausliefern") {
-        return Err("--ca gehört nur zu 'ausliefern' und zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
+    if authority.is_some() && !connects && !asks_server {
+        return Err("--ca gehört nur zu 'ausliefern', 'testdaten' und zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
     }
     // The others only read files that are no secrets.
     let folders = match positional[..] {
@@ -482,6 +493,23 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             let password = ask_password(&login)?;
             say(out, client.ship(&login, &password, &version, (&files, area.as_deref()), agreed.as_deref())?.trim_end())
         }
+        ["testdaten", project] => {
+            let mut store = open(&existing(&database(project))?)?;
+            if delete {
+                let gone = tests::remove(&mut store)?;
+                if gone.is_empty() {
+                    return say(out, "Hier sind keine Testdaten");
+                }
+                return say(out, &format!("Gelöscht: {}. Der nächste Lauf lädt wieder aus den eigenen Quellen: jssdb app ausfuehren {project}", gone.into_iter().collect::<Vec<_>>().join(", ")));
+            }
+            crate::build::load_own(store.database())?;
+            let all = tests::read(store.database());
+            if all.is_empty() {
+                return say(out, "Hier sind keine Testdaten");
+            }
+            all.iter().try_for_each(|(name, server, time)| say(out, &format!("{name}: Testdaten von {server}, geholt {}", show_time(*time))))
+        }
+        ["testdaten", project, url] => fetch_tests(project, url, &database(project), (login, authority, agreed), out),
         ["sichern", project, into] => {
             let dir = existing(&database(project))?;
             let made = back_up(Path::new(project), open(&dir)?.database(), Path::new(into))?;
@@ -866,6 +894,44 @@ fn ask_secret(prompt: &str) -> Result<String, String> {
         Err(_) => rpassword::prompt_password(prompt)
             .map_err(|e| format!("kein Passwort: {e}. Es kann auch in der Umgebungsvariable JSSDB_PASSWORT stehen")),
     }
+}
+
+/// Fetch test data from a server, or only show what that would be.
+fn fetch_tests(
+    project: &str, url: &str, dir: &Path, (login, authority, agreed): (Option<String>, Option<String>, Option<String>), out: &mut dyn Write,
+) -> Done {
+    let p = checked(project)?;
+    let mut client = ship::Client::new(url, authority.as_deref().map(Path::new))?;
+    let login = login.ok_or("es fehlt --nutzer NAME, jemand mit der Rolle 'alles' oder einer mit 'testdaten: ja' auf dem Server")?;
+    // Whoever cannot store them need not fetch them. Only a preview must not create a database.
+    let mut store = if agreed.is_some() || dir.is_dir() { Some(open(dir)?) } else { None };
+    let own: Vec<String> = store.as_ref().map_or(Vec::new(), |s| {
+        let tests = tests::names(s.database());
+        let raw = p.tables.iter().filter(|(n, t)| t.kind == Kind::Raw && !tests.contains(*n));
+        raw.filter_map(|(n, _)| s.database().table(n).filter(|t| t.rows() > 0).map(|t| format!("{n} ({} Zeilen)", t.rows()))).collect()
+    });
+    let answer = client.test_data(&login, &ask_password(&login)?, agreed.as_deref())?;
+    let (Some(store), Some(_)) = (&mut store, &agreed) else {
+        if !own.is_empty() {
+            say(out, &format!("Achtung: Das ersetzt hier geladene Daten, die keine Testdaten sind: {}. Lieferungen, deren Dateien es nicht mehr gibt, wären verloren.", own.join(", ")))?;
+        }
+        return say(out, answer.trim_end());
+    };
+    let (tables, notes) = testdata::received(&p, &answer)?;
+    if tables.is_empty() {
+        return Err("nichts von dem, was der Server hat, gibt es in diesem Modell. Es ist nichts geändert".into());
+    }
+    let rows: usize = tables.iter().map(|t| t.1.rows()).sum();
+    let count = tables.len();
+    tests::put(tables, url, store)?;
+    say(out, &format!("Geholt: {rows} Zeilen in {count} Tabellen. Sie gelten hier statt der eigenen Quellen."))?;
+    notes.iter().try_for_each(|n| say(out, &format!("Hinweis: {n}")))?;
+    let user = user();
+    let run = Run { begin: now(), reason: "Testdaten", user: &user, progress: &Progress::default() };
+    run.alone(&p, store, Load::All, &mut |changes| drop(show(changes, out))).map_err(|e| format!(
+        "die Testdaten sind da, aber das Modell lässt sich damit nicht berechnen: {e}\nLiegt es daran, wie ein Feld geschützt ist, dann ändere das in {} und liefere \
+         es aus. Danach: jssdb app ausfuehren {project}", crate::model::TestRules::FILE))?;
+    say(out, "Gespeichert.")
 }
 
 /// Remember a database once it has answered.
