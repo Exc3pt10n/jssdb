@@ -33,6 +33,10 @@ WizardStyle=modern
 ShowLanguageDialog=no
 CloseApplications=yes
 RestartApplications=no
+VersionInfoVersion={#AppVersion}
+#ifdef Signieren
+SignTool=signieren
+#endif
 
 [Languages]
 Name: "german"; MessagesFile: "compiler:Languages\German.isl"
@@ -44,8 +48,14 @@ FinishedLabel=JSSDB ist installiert. Starte AICA neu, falls es gerade läuft, da
 [Tasks]
 Name: "beispiel"; Description: "Beispielprojekt mit erfundenen Daten anlegen (Ordner JSSDB-Beispiel in deinem Benutzerordner)"
 
+#ifdef Signieren
+  #define Signiert " sign"
+#else
+  #define Signiert ""
+#endif
+
 [Files]
-Source: "{#Paket}\jssdb.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "{#Paket}\jssdb.exe"; DestDir: "{app}\bin"; Flags: ignoreversion{#Signiert}
 Source: "{#Paket}\Anleitung.html"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Paket}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Paket}\Lizenzen-Dritter.txt"; DestDir: "{app}"; Flags: ignoreversion

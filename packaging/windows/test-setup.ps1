@@ -1,8 +1,9 @@
-# Tries the setup on a real Windows: test-setup.ps1 FOLDER, with the two files that build.sh wrote there.
+# Tries the setup on a real Windows: test-setup.ps1 FOLDER [PREVIOUS], with the files that build.sh wrote there.
+# PREVIOUS is the setup of the previous version in a ZIP. Without it the setup is installed over itself.
 #
 # Only for a computer that is thrown away afterwards, such as a runner of GitHub: it installs JSSDB for the current
 # user and removes it again. An installation or example project that is already there stops it.
-param([Parameter(Mandatory)][string]$Folder)
+param([Parameter(Mandatory)][string]$Folder, [string]$Previous)
 $ErrorActionPreference = 'Stop'
 
 $here = $PSScriptRoot
@@ -52,8 +53,8 @@ Check (-not (Test-Path $app) -and -not (Test-Path $example)) 'nothing is install
 New-Item -ItemType Directory $temp | Out-Null
 $before = UserPath
 
-# There is no published version to update from. So the older one is this setup with a program that does not start,
-# which is what the first installer was. Any program that dislikes the word `version` will do.
+# First over a setup with a program that does not start, which is what the first installer was. Any program that
+# dislikes the word `version` will do. It is signed, to try the place for that, by a certificate that nobody trusts.
 $old = "$temp\old"
 New-Item -ItemType Directory $old | Out-Null
 Copy-Item "$env:SystemRoot\System32\hostname.exe" "$old\jssdb.exe"
@@ -62,10 +63,23 @@ Set-Content "$old\LICENSE.txt" 'old'
 Set-Content "$old\Lizenzen-Dritter.txt" 'old'
 Copy-Item -Recurse "$here\beispiel" "$old\beispiel"
 $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-& $iscc /Qp /DAppVersion=0.0.1 /DAppStand=old /DAppCommit=old "/DPaket=$old" "/DAusgabe=$temp" "$here\setup.iss"
+$certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=JSSDB Test' -CertStoreLocation Cert:\CurrentUser\My
+Set-Content "$temp\sign.ps1" @"
+param([string]`$file)
+`$signed = Set-AuthenticodeSignature `$file (Get-Item Cert:\CurrentUser\My\$($certificate.Thumbprint)) -HashAlgorithm SHA256
+if (-not `$signed.SignerCertificate) { exit 1 }
+"@
+# Inno Setup puts the file, in quotation marks, in place of $f.
+& $iscc /Qp /DSignieren ('/Ssignieren=pwsh.exe -NoProfile -File {0}\sign.ps1 $f' -f $temp) /DAppVersion=0.0.1 /DAppStand=old /DAppCommit=old "/DPaket=$old" "/DAusgabe=$temp" "$here\setup.iss"
 Check ($LASTEXITCODE -eq 0) 'the older setup is built'
 Check ((Setup "$temp\JSSDB-Setup-0.0.1-old.exe" 'old.log') -eq 100) 'a setup whose program does not start says so'
 Check (Test-Path "$example\berichte") 'the example project is there'
+foreach ($file in "$temp\JSSDB-Setup-0.0.1-old.exe", "$bin\jssdb.exe", "$app\unins000.exe") {
+    # What is in the file itself. Get-AuthenticodeSignature would name Microsoft for a program of Windows.
+    $signer = [Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($file)
+    Check ($signer.GetCertHashString() -eq $certificate.Thumbprint) "signed: $(Split-Path $file -Leaf)"
+}
+Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)"
 # Its database is one that the first version handed out (873244d9b1) has written: the example, loaded, and two plan values.
 Copy-Item -Recurse "$here\altes-projekt\*" $example
 Add-Content "$example\berichte\umsatz_monat.yaml" '# mine'
@@ -116,13 +130,39 @@ Check ($kept.Count -eq $old.Count -and $same.Count -eq $old.Count) 'the database
 
 $mine = Files
 Check ($mine.Contains("$example\datenbank\") -and $mine.Contains("$example\mine.txt")) 'the example has a database now'
-$uninstall = @(Get-ChildItem $app -Filter 'unins*.exe')
-Check ($uninstall.Count -eq 1) 'there is one uninstaller'
-Check ((Run $uninstall[0].FullName '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -eq 0) 'it uninstalls'
-# The last files go a moment later.
-foreach ($wait in 1..30) { if (Test-Path $app) { Start-Sleep 1 } }
-Check (-not (Test-Path $app)) 'the program is gone'
+function Uninstall {
+    $uninstall = @(Get-ChildItem $app -Filter 'unins*.exe')
+    Check ($uninstall.Count -eq 1) 'there is one uninstaller'
+    Check ((Run $uninstall[0].FullName '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -eq 0) 'it uninstalls'
+    # The last files go a moment later.
+    foreach ($wait in 1..30) { if (Test-Path $app) { Start-Sleep 1 } }
+    Check (-not (Test-Path $app)) 'the program is gone'
+}
+Uninstall
 Write-Host "Path before: $before`nPath now:    $(UserPath)"
 Check ((UserPath) -eq $before) 'Path is as before'
 Check ((Files) -eq $mine) 'the example project with its database is still untouched'
+Remove-Item -Recurse -Force $example
+
+# The previous version, as it was published, and the example that it has loaded.
+$from = $setup[0].FullName
+if ($Previous) {
+    Expand-Archive $Previous "$temp\previous"
+    $from = (Get-ChildItem "$temp\previous" -Filter 'JSSDB-Setup-*.exe').FullName
+}
+Check ((Setup $from 'previous.log') -eq 0) "the previous version installs: $(Split-Path $from -Leaf)"
+Write-Host (Call $exe 'version')
+Call $exe 'app', 'ausfuehren', $example | Out-Host
+$report = Report
+Check ($report.Contains('164.084,70')) 'it loads the example'
+$mine = Files
+Check ((Setup $setup[0].FullName 'update.log') -eq 0) 'the setup installs over the previous version'
+Check ((Call $exe 'version') -eq $version) 'the program is the new one'
+Check ((Files) -eq $mine) 'the example project is untouched'
+Check ((InPath) -eq 1) 'the program is in Path once'
+Check ((Report) -eq $report) 'the report is the same as before'
+Call $exe 'app', 'ausfuehren', $example | Out-Host
+Check ((Report) -eq $report) 'also after a run'
+Uninstall
+Check ((UserPath) -eq $before) 'Path is as before'
 Remove-Item -Recurse -Force $temp, $example

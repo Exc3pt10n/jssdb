@@ -35,7 +35,7 @@ fn commands_in_the_handbook_do_what_it_says() {
     copy(&root.join("packaging/windows/beispiel"), &dir.0.join("JSSDB-Beispiel"));
     let mut ran = 0;
     // The third part begins where the second one ends.
-    for (page, project) in [("berichte-und-planung.md", "JSSDB-Beispiel"), ("bauen-mit-aica.md", "JSSDB-Beispiel"), ("betreiben.md", "JSSDB-Beispiel"), ("eigenes-projekt.md", "wohnen")] {
+    for (page, project) in [("berichte-und-planung.md", "JSSDB-Beispiel"), ("bauen-mit-aica.md", "JSSDB-Beispiel"), ("betreiben.md", "JSSDB-Beispiel"), ("versionen.md", "JSSDB-Beispiel"), ("eigenes-projekt.md", "wohnen")] {
         let project = dir.0.join(project);
         let text = fs::read_to_string(root.join("docs/handbuch").join(page)).unwrap().replace("\r\n", "\n");
         let mut lines = text.lines();

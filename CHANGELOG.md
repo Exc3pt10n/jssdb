@@ -1,0 +1,41 @@
+# Änderungen
+
+Was sich für Nutzer und Betreiber ändert, die neueste Version zuerst. Was die Nummern bedeuten und was bei einem Update sicher ist: [Versionen und Updates](docs/handbuch/versionen.md).
+
+## 0.2.0
+
+Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup vom 31. Dezember 2026 (`0.1.0`, Stand 873244d9b1).
+
+**Vor dem Update**
+
+- Die Datenbank wird beim ersten Speichern in ein neues, komprimiertes Format gebracht. Das erste Setup (Stand 873244d9b1) kann sie danach nicht mehr öffnen. Der alte Stand bleibt im Ordner `datenbank/format-1`, das Linux-Paket macht außerdem vorher eine Sicherung.
+- Rufe danach in jedem Projekt, an dem mit AICA gebaut wird, einmal `jssdb app anleitung PROJEKT` auf.
+
+**Neu**
+
+- Paket für Linux-Server: Installieren, Aktualisieren und Zurückgehen mit je einem Befehl.
+- Neue Dateien im Browser oder mit `jssdb app hochladen` auf den Server bringen, mit Vorschau.
+- Verfälschte Testdaten vom Server auf den Entwicklungs-PC holen: `jssdb app testdaten`.
+- Die `merkmale` einer Planung lassen sich ändern, auch wenn schon Werte eingetragen sind.
+- Vorschau, bevor eine Excel-Datei in eine Planung übernommen wird.
+- `vorschlag` übersetzt Namen in einer Datei in die Schlüssel der Stammdaten und fragt bei ähnlichen Namen nach.
+- `jssdb app einrichten` zeigt, was nach einem Wiederherstellen noch fehlt. Das Firmenkonto lässt sich mit Fragen einrichten.
+- Warnung, wenn eine Lieferung frühere Zeilen wiederholt, und wenn ein Ausliefern die Änderung eines anderen rückgängig machen würde.
+
+**Besser**
+
+- Datenbanken brauchen viel weniger Platz, im Test mit TPC-H rund ein Viertel.
+- Tabellen und Lieferungen dürfen größer sein als der Arbeitsspeicher, und Berichte darauf sind schneller.
+- Hunderte Nutzer gleichzeitig. Gemessen sind 200, auch wenn alle verschieden filtern.
+- Nach einer vollen Festplatte geht es ohne Neustart weiter, sobald wieder Platz ist.
+- Alle können weiterarbeiten, während das Änderungsprotokoll der Datenbank in die Tabellen übernommen wird.
+
+**Behoben**
+
+- Abfragen konnten Teile verwechseln, die sich nur in `0.0` und `-0.0` unterscheiden, und dann falsch rechnen.
+- Eine Excel-Datei konnte verraten, ob ein geratener Planwert außerhalb der eigenen Rechte stimmt.
+- SAP HR: Die Ausprägung an der Planstelle gilt jetzt vor der an der Stelle.
+
+## 0.1.0
+
+Alles, was vor den Versionsnummern weitergegeben wurde, zuerst am 31. Dezember 2026. Mehrere Stände tragen diese Nummer. Welcher es ist, sagt die Kennung in Klammern, die `jssdb version` zeigt.

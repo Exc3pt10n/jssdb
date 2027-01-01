@@ -5,6 +5,9 @@
 #
 # Needs Rust with the target below, mingw-w64 (gcc-mingw-w64-x86-64, mingw-w64-x86-64-dev), clang, lld, llvm, Python and Inno Setup 6
 # installed in Wine (64 and 32 bit). See docs/windows-installer.md.
+#
+# JSSDB_SIGN signs the program, the setup and the uninstaller: a command of Windows, with $f for the file and $q for a
+# quotation mark. Without it nothing is signed.
 set -euo pipefail
 
 out=$(mkdir -p "$1" && cd "$1" && pwd)
@@ -64,8 +67,11 @@ $wine "$pack/jssdb.exe" app pruefen "$($winepath -w "$pack/beispiel")"
 
 # Without this Wine hides .gitignore from Inno Setup.
 [[ -n ${WSL_DISTRO_NAME:-} ]] || wine reg add 'HKCU\Software\Wine' /v ShowDotFiles /d Y /f > /dev/null
-$wine "$iscc" /Qp "/DAppVersion=$number" "/DAppStand=$build" "/DAppCommit=$commit" \
+sign=()
+if [[ -n ${JSSDB_SIGN:-} ]]; then sign=(/DSignieren "/Ssignieren=$JSSDB_SIGN"); fi
+$wine "$iscc" /Qp "${sign[@]}" "/DAppVersion=$number" "/DAppStand=$build" "/DAppCommit=$commit" \
   "/DPaket=$($winepath -w "$pack")" "/DAusgabe=$($winepath -w "$out")" "$($winepath -w "$here/setup.iss")"
 cp "$pack/jssdb.exe" "$out/jssdb-$number-$commit.exe"
+python3 "$here/lizenzen.py" $target --liste "$commit" > "$out/JSSDB-Setup-$number-$commit.cdx.json"
 ls -l "$out"
 sha256sum "$out"/*"$number-$commit".exe

@@ -70,7 +70,7 @@ Windows, including the comparison with DuckDB and loading from PostgreSQL. The c
   `cargo test -p jssdb-gpu -- --nocapture` on a machine with a GPU; `SKIPPED` shows that none was found.
 - **Speed.** Nothing is benchmarked. Four tests of how quickly a query stops are run, but their
   failure does not fail the checks, because shared runners are too uneven.
-- **Release builds** and formatting. Only the [Windows setup](docs/windows-installer.md) and the [server package](docs/running-on-a-server.md#building-the-package) are built and tried, when their packaging or a dependency changes, and the package on main too.
+- **Release builds** and formatting. Only the [Windows setup](docs/windows-installer.md) and the [server package](docs/running-on-a-server.md#building-the-package) are built that way and tried, with the update from earlier versions.
 
 If the platform or the command line changes, a second workflow uses its pages in a real browser. How to run
 these tests is in [platform.md](docs/platform.md#testing-the-pages). They cover Chromium only.
@@ -85,6 +85,8 @@ these tests is in [platform.md](docs/platform.md#testing-the-pages). They cover 
 [Handbuch](docs/handbuch/README.md) (German) ·
 [Running on a server](docs/running-on-a-server.md) ·
 [Installer for Windows](docs/windows-installer.md) ·
+[Making a new version](docs/releasing.md) ·
+[Changes](CHANGELOG.md) (German) ·
 [PostgreSQL clients](docs/postgres.md) ·
 [JQIR specification](docs/jqir-specification.md) ·
 [Execution](docs/execution-engine.md) ·
