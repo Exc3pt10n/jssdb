@@ -11,7 +11,7 @@ What a version number means and what an update keeps is promised to users [in th
 
 ## The button
 
-1. Wait until the checks of the last commit on `main` are green.
+1. Wait until the workflow "Checks" is green for the commit on `main` that shall be the version. The newest green one is taken, and the run names it.
 2. On GitHub: Actions, **New version**, Run workflow, with the number. Or `gh workflow run release.yml -f version=0.2.0`.
 3. After about 20 minutes there is a draft under Releases. Only people who may write to the repository see it. Download both packages from there and try them.
 4. **Publish** it there. Only now everybody can see it, and GitHub sets the tag `v0.2.0` on the commit it was built from. This step is never done by a workflow.
@@ -19,7 +19,7 @@ What a version number means and what an update keeps is promised to users [in th
 
 To give up a draft, delete it. Running the workflow again replaces a draft of the same number, never a published version.
 
-The workflow (`.github/workflows/release.yml`) refuses to start from another branch, if `Cargo.toml` or the change log does not fit, if the version is out already, or if the check "Checks" has not passed for the commit. It builds and tries both packages with the same steps as for a pull request, so what is handed out is exactly what was tried. Every file gets its checksum where it is built, and the last job compares them with what has arrived in the draft. The work is done by `packaging/release.sh`.
+The workflow (`.github/workflows/release.yml`) refuses to start from another branch, if `Cargo.toml` or the change log does not fit, or if the version is out already. It builds and tries both packages with the same steps as for a pull request, so what is handed out is exactly what was tried. Every file gets its checksum where it is built, and the last job compares them with what has arrived in the draft. The work is done by `packaging/release.sh`.
 
 | File | Content |
 |---|---|
