@@ -1,5 +1,6 @@
 //! Reads deliveries of all kinds as lines of texts, which `csv` then turns into values.
 
+use crate::model::Project;
 use crate::csv::{Decoder, Format, Record, Splitter, decode, records};
 use calamine::{Data, Reader, Sheets};
 use jssdb_types::Value;
@@ -7,7 +8,7 @@ use jssdb_storage::{Room, Table};
 use std::fs::File;
 use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -74,6 +75,26 @@ pub fn find(root: &Path, file: &str) -> Result<Vec<Found>, String> {
     }
     out.sort_by_cached_key(|f| (f.name.to_ascii_lowercase(), f.name.clone()));
     Ok(out)
+}
+
+impl Project {
+    /// The files that a path stands for, also those that are only on their way there.
+    pub fn deliveries(&self, file: &str) -> Result<Vec<Found>, String> {
+        let mut all = find(&self.root, file)?;
+        for name in self.brought.keys() {
+            let star = if name == file { Some("") } else { fits(file, name) };
+            if let Some(star) = star.filter(|_| !all.iter().any(|f| f.name == *name)) {
+                all.push(Found { name: name.clone(), star: star.into() });
+            }
+        }
+        all.sort_by_cached_key(|f| (f.name.to_ascii_lowercase(), f.name.clone()));
+        Ok(all)
+    }
+
+    /// Where a file is that `deliveries` has found.
+    pub fn place_of(&self, f: &Found) -> PathBuf {
+        self.brought.get(&f.name).cloned().unwrap_or_else(|| self.root.join(&f.name))
+    }
 }
 
 /// Which part of a file to read.

@@ -949,6 +949,10 @@ impl Checker<'_> {
             self.problem(&file, r.line, format!("'testdaten: ja' passt nicht zu '{limit}': Testdaten kommen aus allen Tabellen, mit allen Kennzahlen. \
                 Gib das Recht einer eigenen Rolle ohne Einschränkungen"));
         }
+        if let Selection::These(names) = &r.uploads {
+            let all: Vec<String> = p.tables.iter().filter(|(_, t)| crate::upload::takes(t)).map(|(n, _)| n.clone()).collect();
+            names.iter().for_each(|n| self.known(&file, "unter den Rohdaten mit 'datei' die Tabelle", n, &all));
+        }
         // Whoever hides something should not be wrong about its name.
         let computed = p.reports.values().flat_map(|r| r.computed.iter().map(|c| c.name.clone()));
         let figures: Vec<String> = p.views.keys().flat_map(|v| p.view_columns(v).measures).chain(computed).collect();

@@ -156,6 +156,11 @@ pub fn records(text: &str, separator: char) -> Result<Vec<Record>, String> {
     Ok(out)
 }
 
+/// As many columns as in Excel. Each takes memory, even if it is empty.
+const MAX_FIELDS: usize = 16_384;
+/// Bytes of one line. More is no line, but a file of another kind or a quote that nobody closed.
+const MAX_LINE: usize = 16 << 20;
+
 /// Splits a text that comes in pieces.
 pub struct Splitter {
     separator: char,
@@ -163,6 +168,8 @@ pub struct Splitter {
     start: usize,
     values: Vec<String>,
     value: String,
+    /// Bytes since the line began.
+    long: usize,
     quoted: bool,
     /// The last character, whose meaning depends on the next one.
     last: Option<char>,
@@ -172,7 +179,7 @@ type Each<'a> = &'a mut dyn FnMut(Record) -> Result<(), String>;
 
 impl Splitter {
     pub fn new(separator: char) -> Splitter {
-        Splitter { separator, line: 1, start: 1, values: Vec::new(), value: String::new(), quoted: false, last: None }
+        Splitter { separator, line: 1, start: 1, values: Vec::new(), value: String::new(), long: 0, quoted: false, last: None }
     }
 
     pub fn feed(&mut self, text: &str, each: Each) -> Result<(), String> {
@@ -198,6 +205,7 @@ impl Splitter {
 
     fn end(&mut self, each: Each) -> Result<(), String> {
         self.values.push(std::mem::take(&mut self.value));
+        self.long = 0;
         let width = self.values.len();
         let values = std::mem::replace(&mut self.values, Vec::with_capacity(width));
         if values.iter().any(|v| !v.is_empty()) { each(Record { line: self.start, values }) } else { Ok(()) }
@@ -206,6 +214,11 @@ impl Splitter {
     /// Whether `next` is done, too.
     fn take(&mut self, c: char, next: Option<char>, each: Each) -> Result<bool, String> {
         self.line += usize::from(c == '\n');
+        self.long += c.len_utf8();
+        if self.long > MAX_LINE {
+            let why = if self.quoted { ", vielleicht wird ein Anführungszeichen nicht geschlossen" } else { "" };
+            return Err(format!("Zeile {}: sie ist länger als {} MB{why}", self.start, MAX_LINE >> 20));
+        }
         match c {
             '"' if self.quoted && next == Some('"') => {
                 self.value.push('"');
@@ -224,7 +237,12 @@ impl Splitter {
                 self.end(each)?;
                 self.start = self.line;
             }
-            c if c == self.separator => self.values.push(std::mem::take(&mut self.value)),
+            c if c == self.separator => {
+                self.values.push(std::mem::take(&mut self.value));
+                if self.values.len() >= MAX_FIELDS {
+                    return Err(format!("Zeile {}: sie hat mehr als {MAX_FIELDS} Spalten", self.start));
+                }
+            }
             c => self.value.push(c),
         }
         Ok(false)
@@ -292,6 +310,20 @@ pub struct Bad {
     pub reason: String,
 }
 
+/// More wrong lines than this say that the file is wrong. All of them are in memory.
+const MAX_BAD: usize = 1_000_000;
+
+fn keep(bad: &mut Vec<Bad>, b: Bad) -> Result<(), String> {
+    bad.push(b);
+    if bad.len() > MAX_BAD { Err(format!("mehr als {MAX_BAD} Zeilen passen nicht. {}", bad[0])) } else { Ok(()) }
+}
+
+/// The beginning of a long text, for messages.
+fn short(s: &str) -> String {
+    const MOST: usize = 200;
+    s.char_indices().nth(MOST).map_or(s.into(), |(i, _)| format!("{}…", &s[..i]))
+}
+
 impl std::fmt::Display for Bad {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.column.is_empty() {
@@ -332,8 +364,11 @@ impl<'a> Reading<'a> {
                 (Some((i, _)), None) => Ok(i),
                 (Some(_), Some(_)) => Err(format!("die Spalte \"{heading}\" kommt in der Datei mehrfach vor")),
                 (None, _) => {
-                    let names: Vec<_> = head.values.iter().map(|h| format!("\"{}\"", h.trim())).collect();
-                    Err(format!("die Spalte \"{heading}\" fehlt in der Datei. Dort stehen: {}", names.join(", ")))
+                    const MOST: usize = 100;
+                    let names: Vec<_> = head.values.iter().take(MOST).map(|h| format!("\"{}\"", short(h.trim()))).collect();
+                    let more = head.values.len() - names.len();
+                    let more = if more > 0 { format!(" und {more} weitere") } else { String::new() };
+                    Err(format!("die Spalte \"{heading}\" fehlt in der Datei. Dort stehen: {}{more}", names.join(", ")))
                 }
             }
         };
@@ -359,14 +394,13 @@ impl<'a> Reading<'a> {
         let (t, format, bad) = (self.t, &self.format, &mut self.bad);
         if r.values.len() != self.width {
             let reason = format!("{} Werte statt {}", r.values.len(), self.width);
-            bad.push(Bad { line: r.line, column: String::new(), value: String::new(), reason });
-            return Ok(());
+            return keep(bad, Bad { line: r.line, column: String::new(), value: String::new(), reason });
         }
         let read = |f: &Field, i: usize, heading: &str| {
             let v = &r.values[i];
             value(v, f.ty, format).ok_or_else(|| {
                 let reason = format!("ist kein Wert vom Typ {}", f.ty.name());
-                Bad { line: r.line, column: heading.into(), value: v.clone(), reason }
+                Bad { line: r.line, column: heading.into(), value: short(v), reason }
             })
         };
         // What all rows of this line share is read, and found to be wrong, only once.
@@ -377,10 +411,7 @@ impl<'a> Reading<'a> {
         };
         let shared: Vec<Value> = match t.fields.iter().zip(&self.places).map(shared).collect() {
             Ok(row) => row,
-            Err(b) => {
-                bad.push(b);
-                return Ok(());
-            }
+            Err(b) => return keep(bad, b),
         };
         for (i, heading, meaning) in &self.turned {
             let mut row = shared.clone();
@@ -397,7 +428,7 @@ impl<'a> Reading<'a> {
             }
             match wrong {
                 None => each(row)?,
-                Some(b) => bad.push(b),
+                Some(b) => keep(bad, b)?,
             }
         }
         Ok(())
@@ -443,6 +474,17 @@ mod tests {
         ] {
             assert_eq!(format.parse(s), want, "{s:?}");
         }
+    }
+
+    #[test]
+    fn one_line_cannot_take_all_memory() {
+        let all = |text: &str| records(text, ',').map(|r| r.len());
+        assert_eq!(all(&format!("a{}\nb\n", ",".repeat(MAX_FIELDS - 1))), Ok(2));
+        assert!(all(&format!("a\nb{}", ",".repeat(MAX_FIELDS))).unwrap_err().starts_with("Zeile 2: sie hat mehr als 16384"));
+        let long = "x".repeat(MAX_LINE / 2);
+        assert_eq!(all(&format!("{long}\n{long}\n{long}\n")), Ok(3));
+        assert!(all(&format!("\"{long}{long}")).unwrap_err().contains("Anführungszeichen"));
+        assert_eq!((short("äb"), short(&"ä".repeat(500)).chars().count()), ("äb".into(), 201));
     }
 
     #[test]

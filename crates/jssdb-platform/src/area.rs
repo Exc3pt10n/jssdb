@@ -58,6 +58,9 @@ pub fn limit_roles(p: &mut Project) {
         if let Selection::All(line) = r.reports {
             r.reports = all(p, p.reports.keys().collect(), What::Report.folder(), &area, line);
         }
+        if let Selection::All(line) = r.uploads {
+            r.uploads = all(p, p.tables.keys().collect(), What::Table.folder(), &area, line);
+        }
         for s in [&mut r.plannings, &mut r.views] {
             if let Selection::All(line) = *s {
                 *s = all(p, p.plannings.keys().collect(), What::Planning.folder(), &area, line);

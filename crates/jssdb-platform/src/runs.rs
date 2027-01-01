@@ -50,6 +50,7 @@ pub fn reason(why: &str, load: Load) -> String {
         Load::Table(t) => format!("{why}{ONLY}{t}"),
         // No table has a capital letter in its name.
         Load::Area(a) => format!("{why}{ONLY}Bereich {a}"),
+        Load::Only(names) => format!("{why}{ONLY}{}", names.join(", ")),
         _ => why.into(),
     }
 }

@@ -321,6 +321,7 @@ fn changed(p: &Project, (name, version): (&str, &str), file: &[u8], (gate, form)
     let plan = planning::planning(p, name, version)?;
     let (fields, planned) = planning::planned(name, plan, version, db)?;
     let (measure, traits) = fields.split_last().ok_or("die Kennzahl fehlt".to_string())?;
+    crate::unpack::parts(file, crate::unpack::budget().min(512 << 20))?;
     let mut book: Xlsx<_> = Xlsx::new(Cursor::new(file)).map_err(|e| format!("das ist keine lesbare Excel-Datei (.xlsx): {e}"))?;
     let (sheet, before) = (cells(&mut book, PLAN)?, cells(&mut book, BEFORE)?);
 

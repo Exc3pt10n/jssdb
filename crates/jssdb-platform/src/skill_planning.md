@@ -59,6 +59,7 @@ werte:                       # freiwillig: nur Zeilen mit diesen Werten
   produktgruppe: [Obst]
 laden: nein                  # ja: darf Daten laden
 freigeben: nein              # ja: darf Planungen freigeben, die sie ganz sieht
+hochladen: [absatz_roh]      # oder alle: Rohdaten, für die sie auf der Seite Dateien hochladen darf
 sperren: nein                # ebenso
 ```
 

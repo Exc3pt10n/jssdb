@@ -734,6 +734,8 @@ pub struct Role {
     pub approve: bool,
     /// Whether they may fetch test data, in which everything is protected as the model says.
     pub test_data: bool,
+    /// The `Rohdaten` for which they may send files.
+    pub uploads: Selection,
     /// What `alle` leaves out because it lacks a `Merkmal` of `values`: what it is, its name, the `Merkmal` and the line.
     pub left_out: Vec<(&'static str, String, String, usize)>,
     pub line: usize,
@@ -899,6 +901,8 @@ pub struct Project {
     pub areas: BTreeMap<String, Area>,
     /// The area of each part that has one, by folder and name, with the line that says so.
     pub belongs: Belongs,
+    /// Files with data that take part before they are in their place, with where they are.
+    pub brought: BTreeMap<String, PathBuf>,
 }
 
 pub type Belongs = BTreeMap<(String, String), (String, usize)>;
@@ -2063,18 +2067,19 @@ impl Project {
             }
         }
         p.roles = each(root, ROLES, (&mut problems, &mut belongs), |r| {
-            r.only(&["rolle", "berichte", "planungen", "ansehen", "verborgen", "werte", "laden", "sperren", "freigeben", "testdaten"]);
+            r.only(&["rolle", "berichte", "planungen", "ansehen", "verborgen", "werte", "laden", "sperren", "freigeben", "testdaten", "hochladen"]);
             let mut selection = |key| match r.list(key) {
                 names if names.len() == 1 && names[0].0 == Selection::ALL => Selection::All(names[0].1),
                 names => Selection::These(names),
             };
             let (reports, plannings, views) = (selection("berichte"), selection("planungen"), selection("ansehen"));
+            let uploads = selection("hochladen");
             let hidden = r.list("verborgen");
             let load = r.one_of("laden", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let lock = r.one_of("sperren", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let approve = r.one_of("freigeben", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let test_data = r.one_of("testdaten", &[("ja", true), ("nein", false)]).unwrap_or(false);
-            Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, test_data, left_out: Vec::new(), line: r.line })
+            Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, test_data, uploads, left_out: Vec::new(), line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
         p.test_data = read_test_rules(root, &mut problems)?;

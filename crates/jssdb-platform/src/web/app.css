@@ -207,6 +207,7 @@ dialog::backdrop { background: rgb(0 0 0 / 40%); }
 dialog h2 { margin: 0 0 8px; font-size: 18px; }
 dialog label { display: flex; align-items: center; gap: 8px; padding: 5px 0; }
 dialog:has(.vorschau) { max-width: min(900px, calc(100vw - 32px)); }
+dialog td.links { text-align: left; }
 dialog .liste { max-height: 40vh; overflow: auto; }
 dialog h3 { margin: 16px 0 0; font-size: 15px; }
 dialog .fehler { color: var(--fehler); }

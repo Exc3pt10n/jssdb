@@ -151,6 +151,8 @@ pub enum Load<'a> {
     Quick,
     /// The sources of one area, and every table that follows from them, whatever area it is in.
     Area(&'a str),
+    /// The sources of these tables, and every table that follows from them.
+    Only(&'a [String]),
 }
 
 impl What {
@@ -669,8 +671,28 @@ impl Delivered {
     }
 }
 
-fn deliver(root: &Path, t: &Table, file: Found) -> Result<Delivered, String> {
-    let path = root.join(&file.name);
+/// The `checksum` of all bytes of a file.
+pub fn file_checksum(path: &Path) -> std::io::Result<String> {
+    let mut from = std::fs::File::open(path)?;
+    let (mut sum, mut bytes) = (hash(&[]), vec![0; 1 << 18]);
+    loop {
+        match from.read(&mut bytes) {
+            Ok(0) => return Ok(format!("{sum:032x}")),
+            Ok(n) => sum = hash_on(sum, &bytes[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether the rows of a file that is there are in the database, so that the file can go.
+pub fn holds(p: &Project, name: &str, file: Found, db: &Database) -> Result<bool, String> {
+    let Some(old) = db.table(name) else { return Ok(false) };
+    Ok(before_change(&deliver(p, &p.tables[name], file)?, &deliveries(old)?, &BTreeMap::<i64, ()>::new()).is_some())
+}
+
+fn deliver(p: &Project, t: &Table, file: Found) -> Result<Delivered, String> {
+    let path = p.place_of(&file);
     let wrong = |e: std::io::Error| format!("{}: nicht lesbar: {e}", file.name);
     let state = state(&path).map_err(wrong)?;
     let content = match source::kind(&file.name) {
@@ -680,18 +702,7 @@ fn deliver(root: &Path, t: &Table, file: Found) -> Result<Delivered, String> {
             let (lines, _) = source::lines(&file.name, &bytes, &t.part, &t.format).map_err(|e| format!("{}: {e}", file.name))?;
             checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes())
         }
-        _ => {
-            let mut from = std::fs::File::open(&path).map_err(wrong)?;
-            let (mut sum, mut bytes) = (hash(&[]), vec![0; 1 << 18]);
-            loop {
-                match from.read(&mut bytes) {
-                    Ok(0) => break format!("{sum:032x}"),
-                    Ok(n) => sum = hash_on(sum, &bytes[..n]),
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(e) => return Err(wrong(e)),
-                }
-            }
-        }
+        _ => file_checksum(&path).map_err(wrong)?,
     };
     // Under another name the same content means something else.
     let named = t.fields.iter().any(|f| f.from_name);
@@ -716,14 +727,14 @@ fn replace_delivery(
         bases.insert(name.into(), Basis { definition: new_definition.clone(), version, delivery, reads: String::new(), rows: after as i64 });
         Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), work: Work::default(), what })
     };
-    let Some(file) = source::find(&p.root, &t.file)?.pop() else {
+    let Some(file) = p.deliveries(&t.file)?.pop() else {
         return match old {
             Some(old) if same => done("keine Datei da, die letzte Lieferung bleibt".into(), version, last, old.rows(), What::Nothing),
             Some(_) => Err(format!("{}: die Beschreibung hat sich geändert, deshalb wird die Datei noch einmal gebraucht, aber es gibt sie nicht", t.file)),
             None => Err(format!("{}: die Datei gibt es nicht", t.file)),
         };
     };
-    let d = deliver(&p.root, t, file)?;
+    let d = deliver(p, t, file)?;
     let from = &d.file.name;
     if let (Some(old), true) = (old, same && known.last().is_some_and(|k| k.2 == d.sums[0])) {
         return done("die Datei ist unverändert".into(), version, last, old.rows(), What::Nothing);
@@ -770,7 +781,7 @@ fn load_delivery(
     }
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let many = t.file.contains('*');
-    let files = source::find(&p.root, &t.file)?;
+    let files = p.deliveries(&t.file)?;
     if files.is_empty() && old.is_none() {
         return Err(match many {
             true => format!("{}: dazu gibt es keine Datei", t.file),
@@ -803,7 +814,7 @@ fn load_delivery(
     let mut there: BTreeMap<i64, Option<Delivered>> = BTreeMap::new();
     let mut sums = HashSet::new();
     for file in files {
-        let d = deliver(&p.root, t, file)?;
+        let d = deliver(p, t, file)?;
         let named = |sum: &String| known.iter().find(|k| k.2 == *sum).map(|k| k.1);
         let same = if same_model { None } else { before_change(&d, &known, &there) }.or_else(|| named(&d.sums[0]));
         if let Some(number) = same {
@@ -929,6 +940,7 @@ impl<'a> State<'a> {
         self
     }
 
+    /// Add rows of a delivery. Without `reihenfolge` they may come in several parts.
     fn add(&mut self, new: &Stored, delivery: usize) -> Result<(), String> {
         let (keys, wide) = (self.t.key.len(), self.schema.len());
         let first_measure = keys + self.t.attributes.len();
@@ -1011,7 +1023,9 @@ impl<'a> State<'a> {
                 }
             }
         }
-        self.seen.push(Seen { rows: new.rows(), met, others });
+        self.seen.resize(self.seen.len().max(delivery + 1), Seen::default());
+        let seen = &mut self.seen[delivery];
+        (seen.rows, seen.met, seen.others) = (seen.rows + new.rows(), seen.met + met, seen.others + others);
         Ok(())
     }
 
@@ -1294,7 +1308,7 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         Load::Anew => bases.values_mut().for_each(anew),
         Load::Table(name) if !p.tables.contains_key(name) => return Err(format!("die Tabelle '{name}' gibt es im Modell nicht")),
         Load::Table(name) => bases.get_mut(name).into_iter().for_each(anew),
-        Load::All | Load::Quick | Load::Area(_) => {}
+        Load::All | Load::Quick | Load::Area(_) | Load::Only(_) => {}
     }
     let mut changes: Vec<Change> = Vec::new();
     let mut budget = Budget::of(&db);
@@ -1306,6 +1320,9 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     if let Load::Area(area) = load {
         let ours = |name: &str| p.area("tabellen", name).unwrap_or(crate::area::SHARED) == area;
         raw.retain(|(name, t)| ours(name) || !is_present(p, name, t, &db, &bases));
+    }
+    if let Load::Only(names) = load {
+        raw.retain(|(name, t)| names.contains(name) || !is_present(p, name, t, &db, &bases));
     }
     let order = p.order().map_err(|n| format!("diese Tabellen lesen sich im Kreis: {}", n.join(", ")))?;
     progress.begin(raw.len() + order.len());

@@ -3,7 +3,8 @@
 
 use crate::disk::Reason;
 use crate::tls::client;
-use crate::web::{SHIP, TESTS, UNKNOWN};
+use crate::upload::PIECE;
+use crate::web::{SHIP, TAKE, TESTS, UNKNOWN, UPLOAD};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
@@ -325,6 +326,11 @@ impl Client {
 
     /// The answer of the server, which may be a refusal, or why there is none.
     fn post(&mut self, path: &str, values: &[(&str, &str)]) -> Result<Result<String, String>, String> {
+        let body: Vec<_> = values.iter().map(|(n, v)| format!("{n}={}", encode(v))).collect();
+        self.send(path, body.join("&").as_bytes())
+    }
+
+    fn send(&mut self, path: &str, body: &[u8]) -> Result<Result<String, String>, String> {
         let at = format!("{}:{}", self.server.name, self.server.port);
         let lost = |e: std::io::Error| {
             let e = e.to_string();
@@ -338,11 +344,10 @@ impl Client {
         };
         let stream = TcpStream::connect(&at).map_err(lost)?;
         stream.set_read_timeout(Some(PATIENCE)).map_err(lost)?;
-        let body: Vec<_> = values.iter().map(|(n, v)| format!("{n}={}", encode(v))).collect();
-        let body = body.join("&");
-        let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nX-JSSDB: 1\r\nAccept: text/plain\r\nCookie: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nX-JSSDB: 1\r\nAccept: text/plain\r\nCookie: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.server.host, self.cookie, body.len());
+        let request = [head.as_bytes(), body].concat();
         let answer = match &self.tls {
             None => exchange(stream, &request),
             Some(config) => {
@@ -366,12 +371,66 @@ impl Client {
         done?.map_err(|e| if e == UNKNOWN { "der Server kennt noch keine Testdaten. Dort läuft eine ältere Version von JSSDB".into() } else { e })
     }
 
-    /// Send the model. Without `agreed` the server only says what would change.
-    pub fn ship(&mut self, project: &Path, (user, password): (&str, &str), version: &str, (files, area): (&Files, Option<&str>), agreed: Option<&str>) -> Result<String, String> {
+    /// Send a file in pieces. `to` says what it is for. Returns the name it waits under.
+    fn upload(&mut self, file: &Path, to: &[(&str, &str)]) -> Result<String, String> {
+        let wrong = |e: std::io::Error| failed(file, &e);
+        let mut from = File::open(file).map_err(wrong)?;
+        let size = from.metadata().map_err(wrong)?.len().to_string();
+        let mut begin = vec![("groesse", size.as_str())];
+        begin.extend(to);
+        let begin: Vec<_> = begin.iter().map(|(n, v)| format!("{n}={}", encode(v))).collect();
+        let answer = self.send(&format!("{UPLOAD}?{}", begin.join("&")), b"")?
+            .map_err(|e| if e == UNKNOWN { "der Server nimmt noch keine Dateien an. Dort läuft eine ältere Version von JSSDB".into() } else { format!("{}: {e}", file.display()) })?;
+        let id = json(&answer)?["lieferung"].as_str().unwrap_or("").to_string();
+        let mut at = 0;
+        loop {
+            let mut piece = Vec::new();
+            Read::by_ref(&mut from).take(PIECE as u64).read_to_end(&mut piece).map_err(wrong)?;
+            if piece.is_empty() {
+                return Ok(id);
+            }
+            self.send(&format!("{UPLOAD}?lieferung={id}&ab={at}"), &piece)??;
+            at += piece.len();
+        }
+    }
+
+    /// Send a file for a table. Without `agreed` the server only says what would change.
+    pub fn deliver(&mut self, (user, password): (&str, &str), table: &str, file: &Path, agreed: Option<&str>) -> Result<String, String> {
+        let name = file.file_name().ok_or_else(|| format!("{}: das ist keine Datei", file.display()))?.to_string_lossy().into_owned();
         self.post("/api/anmelden", &[("name", user), ("passwort", password)])??;
+        let done = (|| {
+            let id = self.upload(file, &[("tabelle", table), ("name", &name)])?;
+            let mut values = vec![("lieferung", id.as_str())];
+            values.extend(agreed.map(|a| ("zustimmung", a)));
+            let answer = self.post(TAKE, &values).map_err(|e| match agreed {
+                Some(_) => format!("die Verbindung ist abgebrochen ({e}). Der Server kann die Datei trotzdem übernommen haben. Sieh auf der Seite unter Ladeläufe nach"),
+                None => e,
+            })??;
+            if agreed.is_none() {
+                // It comes again with the agreement.
+                let _ = self.post(TAKE, &[("lieferung", &id), ("verwerfen", "ja")]);
+            }
+            Ok::<_, String>(answer)
+        })();
+        let _ = self.post("/api/abmelden", &[]);
+        described(&json(&done?)?)
+    }
+
+    /// Send the model. Without `agreed` the server only says what would change.
+    pub fn ship(&mut self, project: &Path, (user, password): (&str, &str), version: &str, (files, area): (&Files, Option<&str>), agreed: Option<&str>, deliveries: &[String]) -> Result<String, String> {
+        self.post("/api/anmelden", &[("name", user), ("passwort", password)])??;
+        let sent = deliveries.iter().map(|d| self.upload(&project.join(d), &[("ziel", d)])).collect::<Result<Vec<_>, _>>();
+        let sent = match sent {
+            Ok(ids) => ids,
+            Err(e) => {
+                let _ = self.post("/api/abmelden", &[]);
+                return Err(e);
+            }
+        };
         let mut values = vec![("version", version), ("vorhanden", "ja")];
         values.extend(agreed.map(|a| ("zustimmung", a)));
         values.extend(area.map(|a| ("bereich", a)));
+        values.extend(sent.iter().map(|id| ("lieferung", id.as_str())));
         for (name, text) in files {
             values.extend([("datei", name.as_str()), ("inhalt", text)]);
         }
@@ -398,8 +457,40 @@ impl Client {
     }
 }
 
-fn exchange(mut stream: impl Read + Write, request: &str) -> std::io::Result<String> {
-    stream.write_all(request.as_bytes())?;
+fn json(text: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(text).map_err(|_| "der Server antwortet unverständlich".into())
+}
+
+/// What the server says about a file, for the terminal.
+fn described(v: &serde_json::Value) -> Result<String, String> {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
+    let mut out = String::new();
+    let Some(print) = v["stand"].as_str() else {
+        let _ = writeln!(out, "Übernommen und geladen: {}", text(&v["datei"]));
+        for w in list(&v["hinweise"]) {
+            let _ = writeln!(out, "  Achtung: {}", text(&w));
+        }
+        return Ok(out);
+    };
+    let _ = writeln!(out, "Noch ist nichts geändert.\nDatei auf dem Server: {}, {}", text(&v["datei"]), text(&v["groesse"]));
+    if let Some(size) = v["ersetzt"].as_str() {
+        let _ = writeln!(out, "  Sie ersetzt die Datei dort mit {size}, die schon geladen ist");
+    }
+    out.push_str("Daten:\n");
+    for t in list(&v["tabellen"]) {
+        let before = t[1].as_u64().map_or("neu".into(), |n| format!("vorher {n}"));
+        let _ = writeln!(out, "{}: {} Zeilen ({before}), {}", text(&t[0]), t[2], text(&t[3]));
+        for w in list(&t[4]) {
+            let _ = writeln!(out, "  Achtung: {}", text(&w));
+        }
+    }
+    let _ = write!(out, "Zum Übernehmen denselben Befehl mit: --ja {print}");
+    Ok(out)
+}
+
+fn exchange(mut stream: impl Read + Write, request: &[u8]) -> std::io::Result<String> {
+    stream.write_all(request)?;
     stream.flush()?;
     let mut answer = String::new();
     stream.read_to_string(&mut answer)?;

@@ -81,6 +81,14 @@ impl<'a> Rights<'a> {
         }
     }
 
+    /// Whether they may send files for this table.
+    pub fn upload(&self, table: &str) -> bool {
+        match self {
+            Rights::Everything => true,
+            Rights::Roles(roles) => roles.iter().any(|r| r.0.uploads.has(table)),
+        }
+    }
+
     /// Whether they may lock a planning. A lock holds for everybody, so they must see all of it.
     pub fn lock(&self, p: &Project, name: &str) -> bool {
         self.whole(p, name, |r| r.lock)
