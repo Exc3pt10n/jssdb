@@ -141,6 +141,7 @@ function showApp() {
   $("nutzer").textContent = app.nutzer ?? "";
   $("laden").hidden = !app.laden;
   $("zum_protokoll").hidden = !app.protokoll;
+  $("zur_freigabe").hidden = !app.freigabe;
   $("zu_laeufen").hidden = !app.laden;
   $("zum_hochladen").hidden = !app.hochladen;
   $("neuer").hidden = !app.neuer;
@@ -238,7 +239,7 @@ async function openPage() {
   parts = [];
   mark();
   say("");
-  const title = kind === "protokoll" ? "Protokoll" : kind === "hochladen" ? "Dateien hochladen" : kind === "laeufe" ? (name === "alle" ? "Ladeläufe" : `Ladeläufe: ${name}`) : kind === "planung" ? entry?.titel : entry?.[1];
+  const title = kind === "protokoll" ? "Protokoll" : kind === "freigabe" ? "Freigabe für den nächsten Server" : kind === "hochladen" ? "Dateien hochladen" : kind === "laeufe" ? (name === "alle" ? "Ladeläufe" : `Ladeläufe: ${name}`) : kind === "planung" ? entry?.titel : entry?.[1];
   $("titel").textContent = title ?? name ?? "Noch nichts da";
   document.title = title ? `${title} · ${app.name}` : app.name;
   menu(false);
@@ -254,6 +255,8 @@ async function openPage() {
     await showRuns(name === "alle" ? "" : name, mine);
   } else if (kind === "hochladen") {
     await showUploads(mine);
+  } else if (kind === "freigabe") {
+    await showRelease(name === "alles" ? "" : name, mine);
   } else if (kind === "protokoll") {
     await showProtocol(name, mine);
   } else if (kind === "uebersicht") {
@@ -697,6 +700,35 @@ function showOverview([page, , tiles, limits, today], chosen) {
     renew(part);
     return tile;
   })));
+}
+
+/** The model that runs here, and its release for the next server. */
+async function showRelease(area, mine) {
+  const show = (r) => {
+    const button = el("button", { type: "button", textContent: "Diesen Stand freigeben" });
+    button.addEventListener("click", () => attempt(async () => {
+      button.disabled = true;
+      try {
+        const done = await ask("/api/stand", { bereich: area, zustimmung: r.kennung }, true);
+        if (mine === turn) show(done);
+      } finally {
+        button.disabled = false;
+      }
+    }));
+    const save = ({ name, datei }) => el("p", {}, el("a", { href: URL.createObjectURL(new Blob([datei], { type: "application/json" })), download: name, textContent: "Freigabe herunterladen" }));
+    const select = el("select", {}, el("option", { value: "alles", textContent: "Ganzes Modell" }), ...r.bereiche.map(([n, label]) => el("option", { value: n, textContent: label, selected: n === area })));
+    select.addEventListener("change", () => { location.hash = address("freigabe", select.value); });
+    $("aktionen").replaceChildren(...(r.bereiche.length ? [el("label", {}, "Umfang ", select)] : []));
+    $("hinweis").textContent = "Mit der Freigabe sagst du, dass dieser Stand hier geprüft ist. Der nächste Server nimmt dann genau ihn an.";
+    $("inhalt").replaceChildren(
+      el("p", { textContent: `Hier läuft Stand ${r.stand}, ausgeliefert von ${r.von} am ${r.am}. Den Namen des Stands hat ${r.von} angegeben, maßgeblich sind die Änderungen hier.` }),
+      el("h3", { textContent: r.erste ? "Davon wurde hier bisher nichts freigegeben. Alles darin" : "Seit der letzten Freigabe geändert" }),
+      el("pre", { textContent: r.unterschied.trimEnd() || "nichts" }),
+      ...(r.freigabe ? [el("p", { textContent: `Freigegeben von ${r.freigabe.von} am ${r.freigabe.am}.` }), save(r.freigabe)]
+        : r.gehtnicht ? [el("p", { textContent: r.gehtnicht })] : [button]));
+  };
+  const first = await ask("/api/stand", area ? { bereich: area } : {}, true);
+  if (mine === turn) show(first);
 }
 
 const ABOUT = [["alle", "Alles"], ["rechte", "Rechte"], ["modell", "Modell"], ["daten", "Daten"], ["planung", "Planung"]];

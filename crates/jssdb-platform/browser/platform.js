@@ -1,19 +1,25 @@
 "use strict";
 
 const { test: base, expect } = require("playwright/test");
-const { spawn } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
 
 const test = base.extend({
+  /** More arguments for the server, and a command to run before it starts. PROJEKT stands for the folder. */
+  args: [[], { option: true }],
+  before: [[], { option: true }],
+
   /** A running platform with a loaded project that belongs to this test alone. */
-  platform: async ({ browser }, use, info) => {
+  platform: async ({ browser, args, before }, use, info) => {
     const { binary, root, project: template, passwords } = JSON.parse(process.env.JSSDB_BROWSER_TESTS);
     const project = path.join(root, info.testId);
     fs.cpSync(template, project, { recursive: true });
-    const server = spawn(binary, ["app", "starten", project, "--port", "0", "--ohne-versionshinweis"], { stdio: ["ignore", "pipe", "inherit"] });
+    const named = (all) => all.map((a) => a.replace("PROJEKT", project));
+    if (before.length) execFileSync(binary, ["app", ...named(before)]);
+    const server = spawn(binary, ["app", "starten", project, "--port", "0", "--ohne-versionshinweis", ...named(args)], { stdio: ["ignore", "pipe", "inherit"] });
     const ended = once(server, "exit");
     const lines = readline.createInterface({ input: server.stdout });
     const [first] = await Promise.race([once(lines, "line"), ended.then(([code]) => { throw new Error(`the platform ended with ${code}`); })]);
@@ -35,7 +41,7 @@ const test = base.extend({
       await expect(page.locator("#nutzer")).toHaveText(name);
       return page;
     };
-    await use({ project, passwords, visit, signIn });
+    await use({ binary, project, url, passwords, visit, signIn });
     await Promise.all(contexts.map((c) => c.close()));
     server.kill();
     await ended;

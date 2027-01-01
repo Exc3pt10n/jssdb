@@ -160,16 +160,15 @@ pub fn replaced(area: &str, (old, old_files): (&Project, &Files), (new, new_file
     let others = |p: &Project| p.areas.keys().map(String::as_str).chain([SHARED]).filter(|a| *a != area).flat_map(|a| files_of(p, a)).collect::<BTreeSet<_>>();
     let (gone, stay) = (files_of(old, area), others(old));
     let mut out: Files = old_files.iter().filter(|(n, _)| !gone.contains(*n) || stay.contains(*n)).map(|(n, t)| (n.clone(), t.clone())).collect();
-    for name in files_of(new, area) {
-        // Whoever moves a part from one area to another has to ship both.
-        out.extend(new_files.get(&name).map(|t| (name, t.clone())));
-    }
-    if area == SHARED {
-        for file in [SCHEDULE, TestRules::FILE] {
-            out.extend(new_files.get(file).map(|t| (file.to_string(), t.clone())));
-        }
-    }
+    // Whoever moves a part from one area to another has to ship both.
+    out.extend(part(area, new, new_files));
     Ok(out)
+}
+
+/// Everything that goes along when this area is shipped.
+pub fn part(area: &str, p: &Project, files: &Files) -> Files {
+    let general = [SCHEDULE, TestRules::FILE].into_iter().filter(|_| area == SHARED).map(String::from);
+    files_of(p, area).into_iter().chain(general).filter_map(|n| files.get(&n).map(|t| (n.clone(), t.clone()))).collect()
 }
 
 /// The project as a proposal for an area should see it: new tables cannot go into views of others.
