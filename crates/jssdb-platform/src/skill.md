@@ -233,6 +233,7 @@ titel: Absatz nach Produkt   # freiwillig, auch bei Planungen
 aufriss: [produktname]       # freiwillig: danach dürfen Leser aufteilen und filtern
 filter:                      # freiwillig: gilt immer
   monat: {von: 202601, bis: 202712}   # oder eine Liste: region: [Nord, West]
+  # alle außer wenigen: region: {ausser: [Nord]}. Zähl nie alle anderen auf, sonst fehlen neue Werte
   # {zeitraum: monat} ist dieser Monat, {zeitraum: jahr, bis: stichtag} das laufende Jahr, mit vor: 1 das Vorjahr, {zeitraum: monat, letzte: 12} zwölf Monate
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]

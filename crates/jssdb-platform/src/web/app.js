@@ -247,6 +247,7 @@ async function openPage() {
   // Most answers come at once, and a flicker helps nobody.
   const waits = el("p", { className: "leise", textContent: "Wird geladen …" });
   setTimeout(() => { if (mine === turn && !$("inhalt").firstChild && !$("meldung").textContent) $("inhalt").append(waits); }, 300);
+  $("hinweis").title = "";
   $("hinweis").textContent = name ? "" : "Es gibt keine Berichte oder Planungen, die du sehen darfst.";
   $("aktionen").replaceChildren();
   $("inhalt").replaceChildren();
@@ -373,7 +374,7 @@ function pin(box) {
 
 /** What a reader chose for a report: `[["zeile", …], …, ["filter", …], ["wert", …], …]` taken apart. */
 /** What says how a filter limits its `Merkmal`. */
-const LIMITS = ["wert", "von", "bis", "zeitraum", "vor", "letzte"];
+const LIMITS = ["wert", "ausser", "von", "bis", "zeitraum", "vor", "letzte"];
 
 function choiceOf(chosen) {
   const filters = new Map();
@@ -580,9 +581,11 @@ function filterBox(names, of, label, kind, periods, filters, day, go) {
     if (names.length > 1 && kind !== "knoten") werte.sort(([a, x], [b, y]) => (a === "(leer)") - (b === "(leer)") || x.localeCompare(y, "de", { numeric: true }));
     const ends = kind === "bereich" ? ["von", "bis"].map((end) => el("input", { name: end, placeholder: end, ariaLabel: `${label} ${end}`, value: (period ? null : now.find(([n]) => n === end)?.[1]) ?? "" })) : [];
     const boxes = werte.map(([value, shown]) => {
-      const tick = el("input", { type: "checkbox", value, checked: now.some(([n, v]) => n === "wert" && v === value) });
+      const tick = el("input", { type: "checkbox", value, checked: now.some(([n, v]) => (n === "wert" || n === "ausser") && v === value) });
       return el("label", {}, tick, ` ${shown}`);
     });
+    // Whoever leaves out a few sees what comes later, too.
+    const way = el("select", { ariaLabel: `Was angekreuzt ist bei ${label}` }, ...[["wert", "nur angekreuzte"], ["ausser", "alle außer angekreuzten"]].map(([value, textContent]) => el("option", { value, textContent, selected: now.some(([n]) => n === value) })));
     const find = el("input", { type: "search", placeholder: "Suchen", ariaLabel: `${label} suchen` });
     find.addEventListener("input", () => boxes.forEach((b) => { b.hidden = !b.textContent.toLowerCase().includes(find.value.trim().toLowerCase()); }));
     const clear = el("button", { type: "button", textContent: "Entfernen", hidden: !now.length });
@@ -595,13 +598,13 @@ function filterBox(names, of, label, kind, periods, filters, day, go) {
       else filters.delete(of);
       go();
     });
-    const form = el("form", {}, ...(periods.length ? [times] : []), ...ends, ...(boxes.length > 12 ? [find] : []), el("div", { className: kind === "knoten" ? "werte baum" : "werte" }, ...boxes),
+    const form = el("form", {}, ...(periods.length ? [times] : []), ...ends, ...(boxes.length ? [way] : []), ...(boxes.length > 12 ? [find] : []), el("div", { className: kind === "knoten" ? "werte baum" : "werte" }, ...boxes),
       ...(mehr ? [el("p", { textContent: "Es gibt noch mehr Werte." })] : []), el("button", { textContent: "Anwenden" }), clear);
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       const limits = ends.filter((i) => i.value.trim()).map((i) => [i.name, i.value.trim()]);
       if (!limits.length && !boxes.some((b) => b.firstChild.checked) && period) return go();
-      const ticked = boxes.map((b) => b.firstChild).filter((t) => t.checked).map((t) => ["wert", t.value]);
+      const ticked = boxes.map((b) => b.firstChild).filter((t) => t.checked).map((t) => [way.value, t.value]);
       if (limits.length && ticked.length) return say("Wähle entweder von und bis oder einzelne Werte.", true);
       filters.delete(of);
       if (limits.length || ticked.length) filters.set(of, [...limits, ...ticked]);
@@ -686,7 +689,7 @@ function showOverview([page, , tiles, limits, today], chosen) {
         const r = await ask(total ? "/api/gesamt" : "/api/bericht", [["name", name], ...now]);
         if (mine !== turn || !renewed(part, r)) return;
         redraw(tile, () => {
-          about.textContent = r.filter.join(" · ");
+          Object.assign(about, { textContent: r.filter.join(" · "), title: r.filter_ganz ?? "" });
           if (!(total ? r.summen : r.daten).length) put(el("div", { className: "leise", textContent: now.length ? "Dazu gibt es keine Daten." : "Noch keine Daten." }));
           else if (total) put(el("dl", {}, ...r.summen.map(([label, sum, exact]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: short(sum, exact) || "–", title: sum })))));
           else put(kind === "tabelle" ? el("div", { className: "rahmen" }, tableOf(r)) : chart(kind, name, r, { open: drills(name, now, r), one: JSON.stringify([page, at]) }));
@@ -771,8 +774,9 @@ function showReport(name, chosen, first) {
   const count = (n) => n.toLocaleString("de-DE");
   const show = (r) => {
     $("hinweis").textContent = [r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : ""), ...r.filter].join(" · ");
+    $("hinweis").title = r.filter_ganz ?? "";
     // A filter that somebody is choosing stays.
-    const now = JSON.stringify({ ...r, zustand: null, filter: null, werte: null, daten: null });
+    const now = JSON.stringify({ ...r, zustand: null, filter: null, filter_ganz: null, werte: null, daten: null });
     if (now !== fields) $("aktionen").replaceChildren(...reportActions(name, chosen, r));
     fields = now;
     say("");

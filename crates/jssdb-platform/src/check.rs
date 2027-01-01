@@ -312,10 +312,22 @@ fn calendar_years(p: &Project) -> Vec<Problem> {
     out
 }
 
-/// Overviews whose readers cannot choose the day although every report allows it, and tiles with
+/// A filter that lists more is probably meant the other way round.
+const MANY_VALUES: usize = 15;
+
+/// Filters that list very many values, overviews whose readers cannot choose the day although every report allows it, and tiles with
 /// tables that are far wider than the page.
 fn hard_to_use(p: &Project) -> Vec<Problem> {
     let mut out = Vec::new();
+    // Whoever lists nearly all of them will miss the next one.
+    let of_reports = p.reports.iter().flat_map(|(n, r)| r.filters.iter().map(move |f| (format!("berichte/{n}.yaml"), f)));
+    let of_tiles = p.overviews.iter().flat_map(|(n, o)| o.tiles.iter().flat_map(|t| &t.filters).map(move |f| (format!("uebersichten/{n}.yaml"), f)));
+    for (file, (of, line, limit)) in of_reports.chain(of_tiles) {
+        if let Limit::Values(all) = limit && all.len() > MANY_VALUES {
+            let message = format!("der Filter zählt {} Werte von '{of}' auf. Sind das alle außer wenigen, dann nenne nur diese: {{ausser: [...]}}. Sonst fehlen neue Werte", all.len());
+            out.push(Problem { file, line: *line, message });
+        }
+    }
     for (name, o) in &p.overviews {
         let file = format!("uebersichten/{name}.yaml");
         let reports: Vec<_> = o.tiles.iter().filter_map(|t| Some((t, p.reports.get(&t.report.0)?))).collect();
@@ -812,7 +824,7 @@ impl Checker<'_> {
         if let Some(h) = p.hierarchies.get(t) {
             match (limit, &h.source) {
                 (Limit::Range(..) | Limit::Period(_), _) => self.problem(file, line, format!("'{t}' ist eine Hierarchie. Nenne Knoten, 'von', 'bis' und 'zeitraum' gibt es dort nicht")),
-                (Limit::Values(names), Source::Items(items)) => {
+                (Limit::Values(names) | Limit::Except(names), Source::Items(items)) => {
                     for (n, line) in names.iter().filter(|(n, _)| !hierarchy::has_node(items, n)) {
                         self.problem(file, *line, format!("die Hierarchie '{t}' hat keinen Knoten '{n}'"));
                     }
@@ -1357,6 +1369,16 @@ pub fn limit_sql(p: &Project, of: &str, limit: &Limit, day: i64) -> Result<Strin
             let one = |v: &(String, usize)| Ok(if v.0 == Limit::NOTHING { format!("{column} IS NULL") } else { format!("{column} = {}", literal(v)?) });
             let all: Vec<_> = values.iter().map(one).collect::<Result<_, _>>()?;
             return Ok(if all.is_empty() { "1 = 0".into() } else { format!("({})", all.join(" OR ")) });
+        }
+        Limit::Except(values) => {
+            let (nothing, named): (Vec<_>, Vec<_>) = values.iter().partition(|v| v.0 == Limit::NOTHING);
+            let mut all: Vec<_> = named.into_iter().map(|v| Ok(format!("{column} <> {}", literal(v)?))).collect::<Result<_, _>>()?;
+            return Ok(if nothing.is_empty() {
+                if all.is_empty() { "1 = 1".into() } else { format!("({column} IS NULL OR ({}))", all.join(" AND ")) }
+            } else {
+                all.insert(0, format!("{column} IS NOT NULL"));
+                format!("({})", all.join(" AND "))
+            });
         }
         Limit::Range(from, to) => [(from, ">="), (to, "<=")],
         Limit::Period(period) => return limit_sql(p, of, &period.limit(p, of, day)?, day),

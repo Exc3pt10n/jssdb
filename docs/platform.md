@@ -537,6 +537,7 @@ aufriss: [region, kunde]     # optional: more Merkmale to choose from
 filter:                      # optional: always holds, readers can only narrow it further
   region: [Nord, West]       # '(leer)' stands for rows without a value
   monat: {von: 202601, bis: 202612}
+  land: {ausser: [Deutschland]}   # all but these
 ```
 
 ```yaml
@@ -548,6 +549,8 @@ sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 - `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. Charts leave that line out, because it would dwarf the others, and say so. In an Excel file the first column is then text.
 - Readers can choose the order and the number, too. A hierarchy in the rows keeps its own order.
 - Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
+- `ausser` keeps everything that it does not name: values that only come with a later delivery, and rows without a value unless `(leer)` is named, too. It works wherever a `filter` does, in the `auswahl` of a [structure](#lines-of-your-own) and with nodes of a hierarchy, but not for the rates of a currency. Readers choose it beside the values. `pruefen` mentions it where a filter lists more than 15 values.
+- Of long lists the page shows only the first values and how many more there are. The pointer shows them all, and so does the Excel file.
 - A filter counts for plan values too. Plannings beside a report must know all `Merkmale` in `aufriss` and `filter`.
 - The Excel file has numbers and dates as such, and a second sheet with title, time and filters. The CSV file has semicolons and decimal commas. A text in it that a spreadsheet would compute, because it begins with `=`, `+`, `-`, `@` or a control character, gets a `'` in front; numbers stay as they are. The Excel file keeps such texts unchanged, because there they are texts anyway.
 - `bezeichnung` of a `Merkmal` or `Kennzahl` and `einheit` are the headings on the page and in the files. `jssdb app bericht` prints the names of the model.

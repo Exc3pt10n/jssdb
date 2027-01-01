@@ -36,6 +36,22 @@ test("a report is filtered, taken back and laid out anew", async ({ platform }) 
   await expectRows(page, ALL);
 });
 
+test("a filter can leave out instead", async ({ platform }) => {
+  const page = await platform.signIn("anna", "#bericht/produkte_bericht");
+  await page.getByText("Aufteilen, filtern und sortieren").click();
+  const line = page.locator("#aktionen .merkmal").filter({ has: page.locator("strong", { hasText: "Produkt" }) }).first();
+  await line.locator("summary").click();
+  await line.getByLabel("Was angekreuzt ist").selectOption("alle außer angekreuzten");
+  await line.getByRole("checkbox", { name: "Apfel" }).check();
+  await line.getByRole("button", { name: "Anwenden" }).click();
+  await expectRows(page, [ALL[0], ALL[1], ALL[3]]);
+  await expect(page.locator("#hinweis")).toContainText("alle außer A");
+  // Opened again, it says what was chosen.
+  await line.locator("summary").click();
+  await expect(line.getByLabel("Was angekreuzt ist")).toHaveValue("ausser");
+  await expect(line.getByRole("checkbox", { name: "Apfel" })).toBeChecked();
+});
+
 test("a report is sorted and saved as it is shown", async ({ platform }) => {
   const page = await platform.signIn("anna", "#bericht/regionen");
   await page.getByText("Aufteilen, filtern und sortieren").click();

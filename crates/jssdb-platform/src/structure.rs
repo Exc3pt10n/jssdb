@@ -158,6 +158,11 @@ fn common(p: &Project, name: &str, a: &Limit, b: &Limit) -> Option<String> {
         (Limit::Values(all), other) | (other, Limit::Values(all)) => {
             all.into_iter().map(|v| v.0).find(|v| if v == Limit::NOTHING { other.has(None, ty) } else { value(v).is_some_and(|v| other.has(Some(&v), ty)) })
         }
+        (Limit::Range(Some(a), Some(b)), other @ Limit::Except(_)) | (other @ Limit::Except(_), Limit::Range(Some(a), Some(b))) if a.0 == b.0 => {
+            value(&a.0).filter(|v| other.has(Some(v), ty)).map(|_| a.0)
+        }
+        // There is nearly always something that they do not name.
+        (Limit::Except(all), _) | (_, Limit::Except(all)) => Some(format!("außer {}", all.into_iter().map(|v| v.0).collect::<Vec<_>>().join(", "))),
         (Limit::Range(a, b), Limit::Range(c, d)) => {
             // Both begin at the later beginning and end at the earlier end.
             let ends = |x: Option<(String, usize)>, y: Option<(String, usize)>, other| match (x, y) {

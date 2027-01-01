@@ -27,11 +27,20 @@ pub fn measure_label(p: &Project, view: &str, computed: &[Computed], name: &str)
     format!("{label}{more}{unit}")
 }
 
-/// What a report is limited to, one text for each filter.
-pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
+/// More would be read by nobody on the page.
+const FEW: usize = 5;
+
+/// What a report is limited to, one text for each filter. If `short`, long lists say only how they begin.
+pub fn filters_text(p: &Project, r: &Report, short: bool) -> Vec<String> {
+    let names = |all: &[(String, usize)]| {
+        let shown = if short && all.len() > FEW { FEW - 2 } else { all.len() };
+        let text = all[..shown].iter().map(|v| v.0.as_str()).collect::<Vec<_>>().join(", ");
+        if shown < all.len() { format!("{text} und {} weitere", all.len() - shown) } else { text }
+    };
     let one = |(of, _, limit): &(String, usize, Limit)| {
         let what = match limit {
-            Limit::Values(all) => all.iter().map(|v| v.0.as_str()).collect::<Vec<_>>().join(", "),
+            Limit::Values(all) => names(all),
+            Limit::Except(all) => format!("alle außer {}", names(all)),
             Limit::Period(period) if r.course.is_some() => return format!("{}: {} zu jedem Stichtag", trait_label(p, of), period.of.0),
             Limit::Period(period) => match period.limit(p, of, r.day.unwrap_or_else(today)) {
                 Ok(Limit::Range(Some(from), Some(to))) if from.0 == to.0 => from.0,
@@ -172,7 +181,7 @@ fn write(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, XlsxError> {
     about.set_name("Angaben")?;
     about.write_string_with_format(0, 0, &of.title, &head)?;
     about.write_string(1, 0, format!("Stand: {}", crate::runs::show_time(crate::runs::now())))?;
-    for (row, f) in (2..).zip(filters_text(p, of)) {
+    for (row, f) in (2..).zip(filters_text(p, of, false)) {
         about.write_string(row, 0, f)?;
     }
     about.autofit();
