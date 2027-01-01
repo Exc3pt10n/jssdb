@@ -16,7 +16,7 @@
 
 use crate::backup::{DATABASE, MARK, failed, failed_store, is_time, left_out, name, origin, outside};
 use crate::runs::{now, show_time};
-use crate::users::{create_private, create_private_dir};
+use crate::users::{create_private, create_private_dir, patiently};
 use aws_lc_rs::digest::{SHA256, digest};
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use jssdb_persist::{Snapshot, Store};
@@ -254,7 +254,7 @@ impl Pieces {
     fn settle(&mut self) -> Result<(), String> {
         let fresh = std::mem::take(&mut self.fresh);
         let sync = |(new, path): &(PathBuf, PathBuf)| {
-            let done = File::options().append(true).open(new).and_then(|f| f.sync_all()).and_then(|()| fs::rename(new, path));
+            let done = File::options().append(true).open(new).and_then(|f| f.sync_all()).and_then(|()| patiently(|| fs::rename(new, path)));
             done.map_err(|e| failed(new, &e))
         };
         std::thread::scope(|s| {
@@ -749,7 +749,7 @@ impl Target {
         let write = |mut f: File| f.write_all(point.write().as_bytes()).and_then(|()| f.sync_all());
         // Before it has its name: a network drive can report a failure although it was given.
         self.newest = time_of(&path);
-        create_private(&new).and_then(write).and_then(|()| fs::rename(&new, &path)).map_err(|e| failed(&new, &e))?;
+        create_private(&new).and_then(write).and_then(|()| patiently(|| fs::rename(&new, &path))).map_err(|e| failed(&new, &e))?;
         sync_folder(&folder);
         self.last = Some((path.clone(), point));
         Ok(Some(path))
