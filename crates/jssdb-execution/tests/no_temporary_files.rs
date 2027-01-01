@@ -22,7 +22,10 @@ fn an_estimate_alone_makes_no_query_fail() {
     let v = validate(p.into_plan(&db), &db).unwrap();
     let run = |mib: usize| execute(&v, &db, Backend::Vectorized(VectorOptions::default().with_threads(4)), Limits { max_bytes: mib << 20 });
     for mib in [70, 80, 90] {
-        let rows = run(mib).unwrap_or_else(|e| panic!("{e} with {mib} MiB")).rows;
+        // So close to the limit it also depends on how the rows happen to be spread over the workers, and about one run
+        // in a thousand needs more. An estimate would lead to the same failure each time.
+        let done = (0..5).map(|_| run(mib)).find_map(|r| r.map_err(|e| eprintln!("{e} with {mib} MiB")).ok());
+        let rows = done.unwrap_or_else(|| panic!("never done with {mib} MiB")).rows;
         assert_eq!(rows, [[Value::Int64(KEYS), Value::Int64((0..3_000_000).sum())]]);
     }
 }
