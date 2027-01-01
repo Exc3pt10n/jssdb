@@ -7,7 +7,7 @@ pub fn children(e: &Expr) -> Vec<&Expr> {
     match e {
         Expr::Column(_) | Expr::Literal(..) => vec![],
         Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => vec![a, b],
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => vec![a],
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => vec![a],
         Expr::If(c, a, b) => vec![c, a, b],
     }
 }
@@ -27,6 +27,7 @@ pub fn map_children(e: &Expr, f: &mut impl FnMut(&Expr) -> Expr) -> Expr {
         Expr::If(c, a, b) => Expr::If(g(c), g(a), g(b)),
         Expr::Text(f, a) => Expr::Text(f.clone(), g(a)),
         Expr::DatePart(p, a) => Expr::DatePart(*p, g(a)),
+        Expr::Zone(z, a) => Expr::Zone(*z, g(a)),
         Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
         Expr::ToText(m, a) => Expr::ToText(*m, g(a)),
         Expr::FromText(r, a) => Expr::FromText(*r, g(a)),
@@ -165,6 +166,10 @@ pub fn eval(e: &Expr, row: &[Value]) -> Option<Value> {
             _ => Value::Null,
         },
         Expr::Text(f, a) => f.apply(&eval(a, row)?),
+        Expr::Zone(z, a) => match eval(a, row)? {
+            Value::Int64(t) => Value::Int64(z.of(t)),
+            _ => Value::Null,
+        },
         Expr::DatePart(p, a) => match eval(a, row)? {
             Value::Int64(d) => Value::Int64(p.of(d)),
             _ => Value::Null,

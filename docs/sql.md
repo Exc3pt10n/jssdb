@@ -52,7 +52,7 @@ LIMIT n [OFFSET m]
   `ROUND(x, places)` of an f64 stays an f64 and looks at its exact value: 2.675 as an f64 is a little less, so it becomes 2.67. `CAST` to
   `DECIMAL(18, 2)` multiplies first and gives 2.68. All of this is the same in DuckDB. A result that does not fit is an integer overflow.
 - `CAST(x AS VARCHAR)` or `TEXT` of every type: `2027-01-31`, `2027-01-31 10:00:00.25`, `1.50` for a decimal with two places, `true`, `1.0` and `1e+20` for f64.
-- `CAST(text AS type)` to `BIGINT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP` and `BOOLEAN`, spaces around it aside. Too many decimal
+- `CAST(text AS type)` to `BIGINT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` and `BOOLEAN`, spaces around it aside. Too many decimal
   places are rounded. A text that is no such value stops the query and is named in the message; `TRY_CAST` gives NULL instead.
   Stricter than DuckDB: `1.5` is no `BIGINT`, a date has the form `2027-01-31`, a boolean is `true`, `t`, `1`, `false`, `f` or `0`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
@@ -175,7 +175,7 @@ DROP TABLE [IF EXISTS] table [CASCADE | RESTRICT]
 `jssdb sql "CREATE TABLE ..." --data DIR` makes, replaces or drops a stored table, completely or not at all, also if the machine
 crashes. DIR must exist, but may be empty. A server accepts these statements [if told to](server.md#creating-and-replacing-tables).
 
-- Types are `BIGINT`, `DOUBLE`, `VARCHAR` or `TEXT`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `DECIMAL(digits, places)`. `INTEGER`, `FLOAT` and
+- Types are `BIGINT`, `DOUBLE`, `VARCHAR` or `TEXT`, `BOOLEAN`, `DATE`, `TIMESTAMP`, [`TIMESTAMPTZ`](#rules) and `DECIMAL(digits, places)`. `INTEGER`, `FLOAT` and
   `VARCHAR(20)` are refused here, because the limits they promise would not be kept.
 - `AS SELECT` takes any query. Its output names become the column names. **Every column can then be NULL**, as in DuckDB and
   PostgreSQL, even if the query yields none. To have `NOT NULL`, create the table with columns and fill it with `INSERT ... SELECT`.
@@ -338,6 +338,16 @@ query is compiled, and a date that meets a timestamp becomes its midnight. Forms
 `YYYY-MM-DD HH:MM[:SS[.ffffff]]` are errors. Adding months to a day that the new month
 lacks gives its last day. A date plus an interval stays a date, where DuckDB makes it a timestamp. Sums that leave the i64 range
 are integer overflows.
+
+**Points in time.** A `TIMESTAMP` is what a clock showed, and nothing says where. A `TIMESTAMPTZ`, also written `TIMESTAMP WITH TIME ZONE`, is a point in time, kept as microseconds in UTC. Its text
+can end with what the clocks there were ahead: `'2027-07-01 12:00+02'`, also `+02:00`, `+0200` and `Z`. It is always shown in UTC, as `2027-07-01 10:00:00+00`.
+
+- `x AT TIME ZONE 'Europe/Berlin'` tells what clocks showed there at a `TIMESTAMPTZ`, which gives a `TIMESTAMP`. Of a `TIMESTAMP` it tells when clocks there showed it, which gives a `TIMESTAMPTZ`.
+  A time that they skipped counts as if they had not been changed, and of one that they showed twice the second is meant, as in PostgreSQL.
+- **Everything else is in UTC**: `CAST` to `DATE` or `TIMESTAMP`, `EXTRACT`, `DATE_TRUNC`, a text without `+02`, and a comparison with a `DATE` or `TIMESTAMP`. So for the day in Berlin write
+  `CAST(x AT TIME ZONE 'Europe/Berlin' AS DATE)`. There is no time zone of the session, hence the same query gives the same result for everybody.
+- Names are those of the IANA database, which comes with the program. Abbreviations such as `CEST` and offsets such as `+02` are no names.
+- A database with such a column has [format version 3](storage-design.md#views-constraints-and-format-version-3).
 
 **Division.** `/` on two integers truncates, and dividing by zero is an error, as in
 PostgreSQL. In DuckDB `7 / 2` is 3.5 and `1 / 0` is infinity. Write

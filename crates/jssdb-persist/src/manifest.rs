@@ -36,6 +36,9 @@ pub(crate) const PART_HEAD: usize = 8;
 /// The byte of a decimal type is this plus the scale.
 const DECIMAL: u8 = 6;
 
+/// Only from format version 3 on, because 0.2 takes it for damage.
+const INSTANT: u8 = DECIMAL + decimal::MAX_SCALE + 1;
+
 fn type_byte(f: &Field) -> u8 {
     match (f.ty, f.meaning) {
         (DataType::Bool, _) => 0,
@@ -45,6 +48,7 @@ fn type_byte(f: &Field) -> u8 {
         (DataType::Int64, Meaning::Date) => 4,
         (DataType::Int64, Meaning::Timestamp) => 5,
         (DataType::Int64, Meaning::Decimal(scale)) => DECIMAL + scale,
+        (DataType::Int64, Meaning::Instant) => INSTANT,
     }
 }
 
@@ -57,6 +61,7 @@ fn type_of(byte: u8) -> Option<(DataType, Meaning)> {
         3 => (DataType::Utf8, Meaning::Plain),
         4 => (DataType::Int64, Meaning::Date),
         5 => (DataType::Int64, Meaning::Timestamp),
+        INSTANT => (DataType::Int64, Meaning::Instant),
         _ => (DataType::Int64, Meaning::Decimal(byte.checked_sub(DECIMAL).filter(|s| *s <= decimal::MAX_SCALE)?)),
     })
 }
@@ -205,10 +210,14 @@ impl Manifest {
     /// The lowest format version that can hold this.
     pub fn version(&self) -> u32 {
         match self.is_packed() {
-            _ if !self.views.is_empty() || self.has_rules() => VERSION_SECTIONS,
+            _ if !self.views.is_empty() || self.has_rules() || self.has_instants() => VERSION_SECTIONS,
             true => VERSION_PACKED,
             false => VERSION,
         }
+    }
+
+    fn has_instants(&self) -> bool {
+        self.tables.values().flat_map(|t| &t.schema.fields).any(|f| f.meaning == Meaning::Instant)
     }
 
     fn has_rules(&self) -> bool {
@@ -576,9 +585,10 @@ mod tests {
     fn type_bytes() {
         let bytes = |b: u8| type_of(b).map(|(ty, m)| type_byte(&Field::new("a", ty, true).meaning(m)));
         for b in 0..=u8::MAX {
-            assert_eq!(bytes(b), (b < 25).then_some(b));
+            assert_eq!(bytes(b), (b < 26).then_some(b));
         }
         assert_eq!(type_of(8), Some((DataType::Int64, Meaning::Decimal(2))));
+        assert_eq!(type_of(25), Some((DataType::Int64, Meaning::Instant)));
         assert_eq!(type_of(4), Some((DataType::Int64, Meaning::Date)));
     }
 }

@@ -12,6 +12,7 @@ pub use text::{parse, print};
 pub use textfn::{Like, MAX_PAD, MAX_REGEXES, Replace, Slots, TextFn, lower, pad, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
+use jssdb_types::zone::Zone;
 use jssdb_types::{DataType, Meaning, Reading, Rounding, Rules, Schema, Value, View};
 
 pub const JQIR_VERSION: u32 = 1;
@@ -196,6 +197,8 @@ pub enum Expr {
     Text(TextFn, Box<Expr>),
     /// The i64 are days since 1970-01-01. Cannot fail.
     DatePart(DatePart, Box<Expr>),
+    /// Between timestamps in UTC and what clocks in a place show then. Cannot fail.
+    Zone(ZoneFn, Box<Expr>),
     /// One text after the other, NULL if one of them is. Cannot fail, except for want of memory.
     Concat(Box<Expr>, Box<Expr>),
     /// As `jssdb_types::to_text`. Only an i64 has another meaning than `Plain`. Cannot fail.
@@ -222,13 +225,14 @@ impl PartialEq for Expr {
             (If(a, b, c), If(d, e, f)) => a == d && b == e && c == f,
             (Text(f, a), Text(g, b)) => f == g && a == b,
             (DatePart(p, a), DatePart(q, b)) => p == q && a == b,
+            (Zone(z, a), Zone(y, b)) => z == y && a == b,
             (ToText(m, a), ToText(n, b)) => m == n && a == b,
             (FromText(r, a), FromText(q, b)) => r == q && a == b,
             (Round(m, a), Round(n, b)) => m == n && a == b,
             // Every kind is above, so these are different ones.
             (
                 Column(_) | Literal(..) | Arith(..) | Compare(..) | And(..) | Or(..) | Not(_) | IsNull(_) | ToF64(_) | If(..)
-                | Text(..) | DatePart(..) | Concat(..) | ToText(..) | FromText(..) | Round(..),
+                | Text(..) | DatePart(..) | Zone(..) | Concat(..) | ToText(..) | FromText(..) | Round(..),
                 _,
             ) => false,
         }
@@ -287,6 +291,20 @@ named_enum!(DatePart {
     YearStart = "year-start",
 });
 named_enum!(AggFunc { Count = "count", Sum = "sum", Min = "min", Max = "max" });
+
+/// A time zone and the direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ZoneFn {
+    pub zone: Zone,
+    /// From what clocks there show to UTC. Otherwise from UTC.
+    pub to_utc: bool,
+}
+
+impl ZoneFn {
+    pub fn of(self, micros: i64) -> i64 {
+        if self.to_utc { self.zone.to_utc(micros) } else { self.zone.from_utc(micros) }
+    }
+}
 
 impl DatePart {
     pub fn of(self, days: i64) -> i64 {
@@ -359,6 +377,7 @@ pub mod build {
     pub fn to_text(m: Meaning, a: Expr) -> Expr { Expr::ToText(m, a.into()) }
     pub fn from_text(r: Reading, a: Expr) -> Expr { Expr::FromText(r, a.into()) }
     pub fn round(r: Rounding, a: Expr) -> Expr { Expr::Round(r, a.into()) }
+    pub fn zone(z: ZoneFn, a: Expr) -> Expr { Expr::Zone(z, a.into()) }
     pub fn date_part(p: DatePart, a: Expr) -> Expr { Expr::DatePart(p, a.into()) }
     pub fn text_fn(f: TextFn, a: Expr) -> Expr { Expr::Text(f, a.into()) }
     pub fn scan(table: &str, columns: &[usize]) -> Node {

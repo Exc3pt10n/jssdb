@@ -216,7 +216,7 @@ fn typed(text: &str, ty: Type) -> Option<Value> {
         }
     }
     match ty.meaning {
-        Meaning::Timestamp => moment(text.trim()),
+        Meaning::Timestamp | Meaning::Instant => moment(text.trim()),
         Meaning::Date => match moment(text.trim())? {
             Value::Int64(t) => Some(Value::Int64(t.div_euclid(86_400_000_000))),
             _ => None,

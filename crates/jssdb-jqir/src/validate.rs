@@ -335,6 +335,10 @@ impl Checker<'_> {
                 (DataType::Int64, n) => (DataType::Int64, n),
                 (t, _) => return bad(format!("{} needs i64, found {t}", p.name())),
             },
+            Expr::Zone(_, a) => match sub(a)? {
+                (DataType::Int64, n) => (DataType::Int64, n),
+                (t, _) => return bad(format!("a time zone needs i64, found {t}")),
+            },
             Expr::Concat(a, b) => match (sub(a)?, sub(b)?) {
                 ((DataType::Utf8, na), (DataType::Utf8, nb)) => (DataType::Utf8, na || nb),
                 ((ta, _), (tb, _)) => return bad(format!("concat needs utf8 operands, found {ta} and {tb}")),

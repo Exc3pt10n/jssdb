@@ -349,6 +349,11 @@ fn expr(s: &Sexp) -> Result<Expr> {
         ("to-text", [a]) => build::to_text(Meaning::Plain, expr(a)?),
         ("date-to-text", [a]) => build::to_text(Meaning::Date, expr(a)?),
         ("timestamp-to-text", [a]) => build::to_text(Meaning::Timestamp, expr(a)?),
+        ("timestamptz-to-text", [a]) => build::to_text(Meaning::Instant, expr(a)?),
+        ("from-utc" | "to-utc", [a, name]) => match Zone::find(&name.string()?) {
+            Some(zone) => build::zone(ZoneFn { zone, to_utc: head == "to-utc" }, expr(a)?),
+            None => return err("unknown time zone"),
+        },
         ("decimal-to-text", [a, scale]) => build::to_text(Meaning::Decimal(scale.number()?), expr(a)?),
         ("text-to-decimal" | "try-text-to-decimal", [a, scale]) => {
             let meaning = Meaning::Decimal(scale.number()?);
@@ -360,6 +365,7 @@ fn expr(s: &Sexp) -> Result<Expr> {
                 Some("i64") => (DataType::Int64, Meaning::Plain),
                 Some("date") => (DataType::Int64, Meaning::Date),
                 Some("timestamp") => (DataType::Int64, Meaning::Timestamp),
+                Some("timestamptz") => (DataType::Int64, Meaning::Instant),
                 Some("f64") => (DataType::Float64, Meaning::Plain),
                 Some("bool") => (DataType::Bool, Meaning::Plain),
                 _ => return err(format!("unknown expression ({head})")),
@@ -425,12 +431,14 @@ fn show(e: &Expr) -> String {
         Expr::IsNull(a) => format!("(is-null {})", show(a)),
         Expr::ToF64(a) => format!("(to-f64 {})", show(a)),
         Expr::DatePart(p, a) => format!("({} {})", p.name(), show(a)),
+        Expr::Zone(z, a) => format!("({} {} {})", if z.to_utc { "to-utc" } else { "from-utc" }, show(a), quote(z.zone.name())),
         Expr::If(c, a, b) => format!("(if {} {} {})", show(c), show(a), show(b)),
         Expr::Concat(a, b) => format!("(concat {} {})", show(a), show(b)),
         Expr::ToText(m, a) => match m {
             Meaning::Plain => format!("(to-text {})", show(a)),
             Meaning::Date => format!("(date-to-text {})", show(a)),
             Meaning::Timestamp => format!("(timestamp-to-text {})", show(a)),
+            Meaning::Instant => format!("(timestamptz-to-text {})", show(a)),
             Meaning::Decimal(scale) => format!("(decimal-to-text {} {scale})", show(a)),
         },
         Expr::Round(r, a) => match r {
@@ -444,6 +452,7 @@ fn show(e: &Expr) -> String {
                 Meaning::Plain => format!("({attempt}text-to-{} {})", r.ty, show(a)),
                 Meaning::Date => format!("({attempt}text-to-date {})", show(a)),
                 Meaning::Timestamp => format!("({attempt}text-to-timestamp {})", show(a)),
+                Meaning::Instant => format!("({attempt}text-to-timestamptz {})", show(a)),
                 Meaning::Decimal(scale) => format!("({attempt}text-to-decimal {} {scale})", show(a)),
             }
         }

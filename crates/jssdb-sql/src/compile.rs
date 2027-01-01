@@ -1,6 +1,6 @@
 use crate::parser::{Ast, Distance, Edge, Func, Input, Item, Join, Kind, Order, Recursive, Select, Share, Source, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, ZoneFn, build};
 use crate::lexer::lex;
 use crate::params::Inferred;
 use crate::types::{Step, Type, Unit};
@@ -225,7 +225,7 @@ fn node_weight(n: &Node) -> usize {
         1 + match e {
             Expr::Column(_) => 0,
             Expr::Literal(_, v) => weight(v),
-            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => expr(a),
+            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => expr(a),
             Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => expr(a) + expr(b),
             Expr::If(c, a, b) => expr(c) + expr(a) + expr(b),
         }
@@ -338,6 +338,7 @@ fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
         Expr::If(c, a, b) => Expr::If(g(c), g(a), g(b)),
         Expr::Text(t, a) => Expr::Text(t, g(a)),
         Expr::DatePart(p, a) => Expr::DatePart(p, g(a)),
+        Expr::Zone(z, a) => Expr::Zone(z, g(a)),
         Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
         Expr::ToText(m, a) => Expr::ToText(m, g(a)),
         Expr::FromText(r, a) => Expr::FromText(r, g(a)),
@@ -1104,7 +1105,7 @@ impl Compiler<'_> {
             }
             let zero = match k.ty.expect("keys are typed") {
                 Type::Bool => build::boolean(false),
-                Type::Int64 | Type::Date | Type::Timestamp | Type::Decimal(_) => build::int(0),
+                Type::Int64 | Type::Date | Type::Timestamp | Type::Instant | Type::Decimal(_) => build::int(0),
                 Type::Float64 => build::float(0.0),
                 Type::Utf8 => build::text(""),
             };
@@ -1918,7 +1919,7 @@ impl Compiler<'_> {
                     Some(Type::Float64) => {
                         arith(pos, ArithOp::Mul, literal(Value::Float64(-1.0)), x)?
                     }
-                    Some(t @ (Type::Date | Type::Timestamp)) => return semantic(pos, format!("arithmetic on {t}")),
+                    Some(t @ (Type::Date | Type::Timestamp | Type::Instant)) => return semantic(pos, format!("arithmetic on {t}")),
                     _ => arith(pos, ArithOp::Sub, literal(Value::Int64(0)), x)?,
                 }
             }
@@ -2047,23 +2048,38 @@ impl Compiler<'_> {
             }
             Kind::DatePart(part, x) => {
                 let x = self.bind(x, ctx)?;
-                let days = match x.ty {
-                    Some(Type::Date) => x,
-                    None => x.adopt(Type::Date),
-                    Some(Type::Timestamp) => {
-                        self.copies(pos, &x, 3)?;
-                        whole_units(pos, x, Unit::Day)?
-                    }
-                    Some(t) => return semantic(pos, format!("expected a date or timestamp, found {t}")),
+                self.date_part(pos, *part, x)?
+            }
+            Kind::Begin(part, x) => {
+                let x = self.bind(x, ctx)?;
+                let ty = if x.ty == Some(Type::Instant) { Type::Instant } else { Type::Timestamp };
+                let day = self.date_part(pos, *part, x)?;
+                Bound { ty: Some(ty), ..to_timestamp(pos, day)? }
+            }
+            Kind::Zone(zone, x) => {
+                let x = match self.bind(x, ctx)? {
+                    x if x.ty.is_none() => x.adopt(Type::Instant),
+                    x if x.ty == Some(Type::Utf8) && matches!(x.expr, Expr::Literal(..)) => parse_time(pos, x, Type::Instant)?,
+                    x if x.ty == Some(Type::Date) => to_timestamp(pos, x)?,
+                    x => x,
                 };
-                let ty = if matches!(part, DatePart::Year | DatePart::Month | DatePart::Day) { Type::Int64 } else { Type::Date };
-                new(ty, build::date_part(*part, days.expr.clone()), &[&days])
+                let to_utc = match x.ty {
+                    Some(Type::Instant) => false,
+                    Some(Type::Timestamp) => true,
+                    _ => return semantic(pos, format!("AT TIME ZONE needs a timestamp, found {}", x.ty.unwrap_or(Type::Utf8))),
+                };
+                let zone = ZoneFn { zone: *zone, to_utc };
+                let ty = if to_utc { Type::Instant } else { Type::Timestamp };
+                match x.expr {
+                    Expr::Literal(_, Value::Int64(t)) => Bound { ty: Some(ty), ..literal(Value::Int64(zone.of(t))) },
+                    _ => new(ty, build::zone(zone, x.expr.clone()), &[&x]),
+                }
             }
             Kind::Epoch(x) => {
                 let micros = match &x.kind {
                     Kind::Arith(ArithOp::Sub, a, b) => {
                         let (a, b) = (self.bind(a, ctx)?, self.bind(b, ctx)?);
-                        if [&a, &b].iter().any(|x| !matches!(x.ty, None | Some(Type::Date | Type::Timestamp))) {
+                        if [&a, &b].iter().any(|x| !matches!(x.ty, None | Some(Type::Date | Type::Timestamp | Type::Instant))) {
                             return semantic(pos, format!("EPOCH needs a point in time or the difference of two; {}", crate::parser::BETWEEN_TIMES));
                         }
                         arith(pos, ArithOp::Sub, micros(pos, a)?, micros(pos, b)?)?
@@ -2113,15 +2129,16 @@ impl Compiler<'_> {
                 let x = self.bind(x, ctx)?;
                 let x = match x.ty {
                     Some(Type::Date) => to_timestamp(pos, x)?,
-                    Some(Type::Timestamp) => x,
+                    Some(Type::Timestamp | Type::Instant) => x,
                     None => x.adopt(Type::Timestamp),
                     Some(t) => return semantic(pos, format!("expected a date or timestamp, found {t}")),
                 };
+                let ty = x.ty;
                 self.copies(pos, &x, 6)?;
                 let whole = whole_units(pos, x.clone(), *unit)?;
                 let int = |v| literal(Value::Int64(v));
                 if matches!(a.kind, Kind::Trunc(..)) {
-                    Bound { ty: Some(Type::Timestamp), ..arith(pos, ArithOp::Mul, whole, int(unit.micros()))? }
+                    Bound { ty, ..arith(pos, ArithOp::Mul, whole, int(unit.micros()))? }
                 } else {
                     let larger = if *unit == Unit::Hour { Unit::Day } else if *unit == Unit::Minute { Unit::Hour } else { Unit::Minute };
                     let before = arith(pos, ArithOp::Mul, whole_units(pos, x, larger)?, int(larger.micros() / unit.micros()))?;
@@ -2203,6 +2220,21 @@ impl Compiler<'_> {
         Ok(x)
     }
 
+    /// A number from the day of a date or timestamp, or the first day of its week, month and so on.
+    fn date_part(&mut self, pos: usize, part: DatePart, x: Bound) -> Res<Bound> {
+        let days = match x.ty {
+            Some(Type::Date) => x,
+            None => x.adopt(Type::Date),
+            Some(Type::Timestamp | Type::Instant) => {
+                self.copies(pos, &x, 3)?;
+                whole_units(pos, x, Unit::Day)?
+            }
+            Some(t) => return semantic(pos, format!("expected a date or timestamp, found {t}")),
+        };
+        let ty = if matches!(part, DatePart::Year | DatePart::Month | DatePart::Day) { Type::Int64 } else { Type::Date };
+        Ok(Bound { ty: Some(ty), expr: build::date_part(part, days.expr), fallible: days.fallible, size: days.size + 1, param: None })
+    }
+
     fn cast(&mut self, pos: usize, x: Bound, to: Type) -> Res<Bound> {
         Ok(match (x.ty, to) {
             (None, to) => x.adopt(to),
@@ -2231,15 +2263,17 @@ impl Compiler<'_> {
                 };
                 Bound { ty: Some(to), ..whole }
             }
-            (Some(Type::Utf8), Type::Date | Type::Timestamp) if matches!(x.expr, Expr::Literal(..)) => {
+            (Some(Type::Utf8), Type::Date | Type::Timestamp | Type::Instant) if matches!(x.expr, Expr::Literal(..)) => {
                 parse_time(pos, x, to)?
             }
             (Some(Type::Utf8), to) => from_text(x, to, true),
             (Some(from), Type::Utf8) => {
                 Bound { ty: Some(Type::Utf8), size: x.size + 1, expr: build::to_text(from.meaning(), x.expr), ..x }
             }
-            (Some(Type::Date), Type::Timestamp) => to_timestamp(pos, x)?,
-            (Some(Type::Timestamp), Type::Date) => {
+            (Some(Type::Date), Type::Timestamp | Type::Instant) => Bound { ty: Some(to), ..to_timestamp(pos, x)? },
+            // Without AT TIME ZONE, UTC is meant.
+            (Some(Type::Timestamp | Type::Instant), Type::Timestamp | Type::Instant) => Bound { ty: Some(to), ..x },
+            (Some(Type::Timestamp | Type::Instant), Type::Date) => {
                 self.copies(pos, &x, 3)?;
                 Bound { ty: Some(Type::Date), ..whole_units(pos, x, Unit::Day)? }
             }
@@ -2382,10 +2416,10 @@ fn frame(f: crate::parser::Frame, by: Option<Type>) -> Res<Frame> {
         (_, Distance::Number(n, scale), Some(Type::Decimal(to))) if scale <= to => {
             n.checked_mul(decimal::power(to - scale)).map_or_else(|| unsupported(f.pos, "RANGE with a distance that large"), Ok)
         }
-        (_, Distance::Micros(n), Some(Type::Timestamp)) => Ok(n),
+        (_, Distance::Micros(n), Some(Type::Timestamp | Type::Instant)) => Ok(n),
         (_, Distance::Micros(n), Some(Type::Date)) if n % time::MICROS_PER_DAY == 0 => Ok(n / time::MICROS_PER_DAY),
         (_, _, Some(Type::Float64)) => unsupported(f.pos, "RANGE with a distance in the order of an f64; write CAST(x AS DECIMAL(18, 2)) or similar in ORDER BY"),
-        (_, Distance::Number(..), Some(Type::Date | Type::Timestamp)) => semantic(f.pos, "RANGE over dates and timestamps needs a distance such as INTERVAL '7' DAY"),
+        (_, Distance::Number(..), Some(Type::Date | Type::Timestamp | Type::Instant)) => semantic(f.pos, "RANGE over dates and timestamps needs a distance such as INTERVAL '7' DAY"),
         (_, Distance::Number(..), Some(Type::Int64 | Type::Decimal(_))) => semantic(f.pos, "RANGE with a distance that has more decimal places than the values in ORDER BY"),
         (_, Distance::Micros(_), Some(Type::Date)) => semantic(f.pos, "RANGE over dates needs a distance in whole days"),
         (_, _, by) => semantic(f.pos, format!("RANGE with such a distance in the order of {}", by.map_or("nothing".into(), |t| t.to_string()))),
@@ -2479,6 +2513,7 @@ fn parse_time(at: usize, b: Bound, ty: Type) -> Res<Bound> {
     };
     let (v, form) = match ty {
         Type::Date => (time::parse_date(s), "YYYY-MM-DD"),
+        Type::Instant => (time::parse_instant(s), "YYYY-MM-DD HH:MM:SS+HH:MM"),
         _ => (time::parse_timestamp(s), "YYYY-MM-DD HH:MM:SS"),
     };
     match v {
@@ -2491,7 +2526,7 @@ fn parse_time(at: usize, b: Bound, ty: Type) -> Res<Bound> {
 fn shift(at: usize, b: Bound, months: i64, days: i64) -> Res<Bound> {
     let (ty, day) = match b.ty {
         Some(t @ Type::Date) => (t, 1),
-        Some(t @ Type::Timestamp) => (t, time::MICROS_PER_DAY),
+        Some(t @ (Type::Timestamp | Type::Instant)) => (t, time::MICROS_PER_DAY),
         None => return Ok(b.adopt(Type::Date)),
         Some(t) => return semantic(at, format!("expected a date or timestamp before INTERVAL, found {t}")),
     };
@@ -2534,7 +2569,7 @@ fn to_timestamp(at: usize, b: Bound) -> Res<Bound> {
 fn micros(at: usize, x: Bound) -> Res<Bound> {
     let x = match x.ty {
         Some(Type::Date) => to_timestamp(at, x)?,
-        Some(Type::Timestamp) => x,
+        Some(Type::Timestamp | Type::Instant) => x,
         None => x.adopt(Type::Timestamp),
         Some(t) => return semantic(at, format!("expected a date or timestamp, found {t}")),
     };
@@ -2740,7 +2775,7 @@ fn to_f64(b: Bound) -> Bound {
 /// Give both operands one type: NULL adopts the other side's, i64 meeting f64 and dates
 /// meeting timestamps are converted, and a text literal meeting either of those is parsed.
 fn unify(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, Type)> {
-    use Type::{Date, Float64, Int64, Timestamp, Utf8};
+    use Type::{Date, Float64, Instant, Int64, Timestamp, Utf8};
     let null = Bound::adopt;
     Ok(match (a.ty, b.ty) {
         (None, None) => (null(a, Int64), null(b, Int64), Int64),
@@ -2752,8 +2787,12 @@ fn unify(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, Type)> {
         _ if (is_decimal(&a) || is_decimal(&b)) && is_number(&a) && is_number(&b) => unify_decimals(at, a, b)?,
         (Some(Date), Some(Timestamp)) => (to_timestamp(at, a)?, b, Timestamp),
         (Some(Timestamp), Some(Date)) => (a, to_timestamp(at, b)?, Timestamp),
-        (Some(Utf8), Some(t @ (Date | Timestamp))) if matches!(a.expr, Expr::Literal(..)) => (parse_time(at, a, t)?, b, t),
-        (Some(t @ (Date | Timestamp)), Some(Utf8)) if matches!(b.expr, Expr::Literal(..)) => (a, parse_time(at, b, t)?, t),
+        // A timestamp next to a point in time is one in UTC.
+        (Some(Timestamp), Some(Instant)) | (Some(Instant), Some(Timestamp)) => (Bound { ty: Some(Instant), ..a }, Bound { ty: Some(Instant), ..b }, Instant),
+        (Some(Date), Some(Instant)) => (Bound { ty: Some(Instant), ..to_timestamp(at, a)? }, b, Instant),
+        (Some(Instant), Some(Date)) => (a, Bound { ty: Some(Instant), ..to_timestamp(at, b)? }, Instant),
+        (Some(Utf8), Some(t @ (Date | Timestamp | Instant))) if matches!(a.expr, Expr::Literal(..)) => (parse_time(at, a, t)?, b, t),
+        (Some(t @ (Date | Timestamp | Instant)), Some(Utf8)) if matches!(b.expr, Expr::Literal(..)) => (a, parse_time(at, b, t)?, t),
         (Some(x), Some(y)) => return semantic(at, format!("cannot combine {x} with {y}")),
     })
 }
@@ -2767,7 +2806,7 @@ fn arith(at: usize, op: ArithOp, a: Bound, b: Bound) -> Res<Bound> {
             return Ok(Bound { ty: Some(Date), ..arith(at, op, int(a), int(b))? });
         }
         (Some(Date), ArithOp::Sub, Some(Date)) => return arith(at, op, int(a), int(b)),
-        (Some(Date | Type::Timestamp), ArithOp::Sub, Some(Date | Type::Timestamp)) => {
+        (Some(Date | Type::Timestamp | Type::Instant), ArithOp::Sub, Some(Date | Type::Timestamp | Type::Instant)) => {
             return unsupported(at, format!("the difference of two timestamps alone; {}", crate::parser::BETWEEN_TIMES));
         }
         (_, ArithOp::Mul | ArithOp::Div, _) if (is_decimal(&a) || is_decimal(&b)) && is_number(&a) && is_number(&b) => {

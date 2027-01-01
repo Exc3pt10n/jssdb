@@ -68,6 +68,7 @@ A column allows NULL if the file says so, and most writers say so for every colu
 | float, double | f64 |
 | decimal with up to 18 digits | decimal |
 | timestamp without a time zone, in ms, us or ns | timestamp; a fraction of a microsecond is an error |
+| point in time (`isAdjustedToUTC`), in ms, us or ns | timestamptz |
 
 Dates and times outside the years 0001 to 9999 are errors, also DuckDB's `infinity`. Everything else is refused, and the message names all
 such columns with the reason. `--without COLUMN` leaves one out. `--as COLUMN=TYPE` loads it nevertheless,
@@ -76,7 +77,7 @@ where that has a clear meaning:
 | `--as` | For |
 |---|---|
 | `utf8` | bytes without a declared type, and JSON. `--binary-as-utf8` does it for all columns of bytes |
-| `timestamp` | points in time (`isAdjustedToUTC`), which become their UTC time, and INT96 as stored |
+| `timestamp` | points in time, which lose their time zone and become their UTC time, and INT96 as stored |
 | `date` | integers that count days since 1970-01-01 |
 | `timestamp_s`, `timestamp_ms`, `timestamp_us` | integers that count seconds, milli- or microseconds since then |
 
@@ -264,13 +265,13 @@ A query on a column that stays in the file finds the zones there and reads only 
 A [view](sql.md#views) is a name, a text and names for its columns. The manifest holds all views, because creating one must take effect together
 with changes of tables. They stand in a section behind the tables: a number for the kind, the length and the content.
 
-[Defaults and constraints](sql.md#defaults-and-constraints) stand in another one, with the name of their table. A default is a value, and the condition of a `CHECK` is a text. What names
+[Defaults and constraints](sql.md#defaults-and-constraints) stand in another one, with the name of their table. A column of points in time (`timestamptz`) needs version 3 as well, but no section. A default is a value, and the condition of a `CHECK` is a text. What names
 a column that is not there is refused, both when it is written and when it is read.
 
 **A table whose columns stay the same keeps its file** and its entries in the log when it gets other constraints or another name. Only the manifest is new then. That is not done
 while a [checkpoint](#database-directory) is open, because its new files belong to the old names.
 
-- **The manifest says 3 only while it has such a section.** A database without views, defaults and constraints stays at version 1 or 2, and 0.2 opens it. So whoever uses nothing
+- **The manifest says 3 only while it has such a section or column.** Any other database stays at version 1 or 2, and 0.2 opens it. So whoever uses nothing
   new can go back to the old program as before. When the last of them is dropped, the next manifest is one of version 2 again.
 - **Programs up to 0.2 refuse version 3** with `unsupported storage format version 3` and change nothing. Unknown sections are refused, too.
 - **The way back** is that of [version 2](#compressed-table-files): before the first manifest of version 3, the state is kept in `format-2`, or in `format-1`

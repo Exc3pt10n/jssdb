@@ -1,5 +1,6 @@
 //! Malformed input must be rejected with an error, never a panic.
 use jssdb_jqir::{build::*, *};
+use jssdb_types::zone::Zone;
 use jssdb_types::{DataType::*, Field, Meaning, Reading, Rounding, Schema};
 
 struct One(Schema);
@@ -34,6 +35,8 @@ fn sample() -> Plan {
             ("i", from_text(Reading { ty: Int64, meaning: Meaning::Date, strict: false }, col(2))),
             ("j", from_text(Reading { ty: Int64, meaning: Meaning::Timestamp, strict: true }, col(2))),
             ("k", from_text(Reading { ty: Int64, meaning: Meaning::Plain, strict: false }, col(2))),
+            ("y", zone(ZoneFn { zone: Zone::find("Europe/Berlin").unwrap(), to_utc: true }, from_text(Reading { ty: Int64, meaning: Meaning::Instant, strict: true }, to_text(Meaning::Instant, col(0))))),
+            ("z", zone(ZoneFn { zone: Zone::find("utc").unwrap(), to_utc: false }, col(0))),
             ("o", round(Rounding::Places(2), to_f64(round(Rounding::Decimal(18), to_f64(round(Rounding::Whole, float(1.5))))))),
             ("p", text_fn(TextFn::pad(true, 5, "0é").unwrap(), text_fn(TextFn::pad(false, 3, "\"").unwrap(), col(2)))),
             ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::Substring { skip: 1, take: 300 }, col(2)))),

@@ -10,6 +10,8 @@ pub enum Type {
     Utf8,
     Date,
     Timestamp,
+    /// A point in time.
+    Instant,
     /// With this scale.
     Decimal(u8),
 }
@@ -21,6 +23,7 @@ impl Type {
             (DataType::Int64, Meaning::Plain) => Type::Int64,
             (DataType::Int64, Meaning::Date) => Type::Date,
             (DataType::Int64, Meaning::Timestamp) => Type::Timestamp,
+            (DataType::Int64, Meaning::Instant) => Type::Instant,
             (DataType::Int64, Meaning::Decimal(scale)) => Type::Decimal(scale),
             (DataType::Float64, _) => Type::Float64,
             (DataType::Utf8, _) => Type::Utf8,
@@ -31,6 +34,7 @@ impl Type {
         match prefix.to_ascii_uppercase().as_str() {
             "DATE" => Some(Type::Date),
             "TIMESTAMP" => Some(Type::Timestamp),
+            "TIMESTAMPTZ" => Some(Type::Instant),
             _ => None,
         }
     }
@@ -38,7 +42,7 @@ impl Type {
     pub fn data(self) -> DataType {
         match self {
             Type::Bool => DataType::Bool,
-            Type::Int64 | Type::Date | Type::Timestamp | Type::Decimal(_) => DataType::Int64,
+            Type::Int64 | Type::Date | Type::Timestamp | Type::Instant | Type::Decimal(_) => DataType::Int64,
             Type::Float64 => DataType::Float64,
             Type::Utf8 => DataType::Utf8,
         }
@@ -47,6 +51,7 @@ impl Type {
         match self {
             Type::Date => Meaning::Date,
             Type::Timestamp => Meaning::Timestamp,
+            Type::Instant => Meaning::Instant,
             Type::Decimal(scale) => Meaning::Decimal(scale),
             _ => Meaning::Plain,
         }
