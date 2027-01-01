@@ -86,7 +86,8 @@ fits runs as before. Groupings with keys, joins on keys and window functions wit
   of the limit, an eighth to a quarter divided by the threads, is used up. A grouping first collects groups in memory, so with few
   groups nothing is written. If hardly any key of the first rows repeats and the rest would not fit, it gives up early.
   The same happens if the repeated keys among the first 65,536 rows of a worker suggest more groups than fit. That estimate
-  also decides how large the hash table of a partition is at first. A join whose right side turns out to be small stays in memory, too.
+  also decides how large the hash table of a partition is at first. If the temporary files then fail, for example because the disk is full, the query
+  runs once more and uses all of its memory. A join whose right side turns out to be small stays in memory, too.
 - Rows with equal keys are in the same partition. So each partition is grouped, joined or passed to the window functions as if it was all there is, and only when the
   operators above ask for its rows. They filter, count or keep the first rows without ever having all groups in memory.
   Partitions run side by side as long as they are expected to take half of the limit together.

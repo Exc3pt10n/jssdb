@@ -14,11 +14,13 @@ pub struct Memory {
     used: AtomicUsize,
     /// Whether anybody could not get what they asked for.
     refused: AtomicBool,
+    /// Whether that was only expected, see `give_up`.
+    gave_up: AtomicBool,
 }
 
 impl Memory {
     pub fn new(limits: Limits) -> Self {
-        Memory { limit: limits.max_bytes, used: AtomicUsize::new(0), refused: AtomicBool::new(false) }
+        Memory { limit: limits.max_bytes, used: AtomicUsize::new(0), refused: AtomicBool::new(false), gave_up: AtomicBool::new(false) }
     }
 
     pub fn limit(&self) -> usize {
@@ -39,6 +41,16 @@ impl Memory {
     pub fn refuse(&self) -> Error {
         self.refused.store(true, Ordering::Relaxed);
         Error::ResourceLimit(format!("the query needs more than {} bytes of memory", self.limit))
+    }
+
+    /// `refuse`, before the memory is really used up.
+    pub fn give_up(&self) -> Error {
+        self.gave_up.store(true, Ordering::Relaxed);
+        self.refuse()
+    }
+
+    pub fn has_given_up(&self) -> bool {
+        self.gave_up.load(Ordering::Relaxed)
     }
 
     pub fn nothing(&self) -> Held<'_> {

@@ -62,8 +62,8 @@ impl<'a> Exec<'a> {
             memory: self.memory,
             held: self.memory.nothing(),
             expected: input_rows / threads / router.partitions() * 9 / 8,
-            check_at: if too_many { input_rows / threads / 8 } else { usize::MAX },
-            judged: false,
+            check_at: if too_many && !self.persist { input_rows / threads / 8 } else { usize::MAX },
+            judged: self.persist,
             // Each worker may find every group, and arrays are up to twice as large as needed.
             most_groups: self.memory.limit() / (shape.width() * threads * 3 / 2),
             range,
@@ -807,7 +807,7 @@ impl<'a> Partial<'a> for Spread<'a> {
             // If hardly any key has come back so far, there is no room for all groups either. Do not find
             // that out by filling it.
             if self.share_of_new() > 0.875 {
-                return Err(self.memory.refuse());
+                return Err(self.memory.give_up());
             }
         }
         if self.scattering && !room && !self.judged && self.parts.is_empty() && self.seen - n >= JUDGED {
@@ -815,7 +815,7 @@ impl<'a> Partial<'a> for Spread<'a> {
             // Filling the memory first would only take time, before all starts again with temporary files.
             let groups = keys_from(self.seen - n, self.groups.len()).min(usize::try_from(self.range).unwrap_or(usize::MAX));
             if groups > self.most_groups {
-                return Err(self.memory.refuse());
+                return Err(self.memory.give_up());
             }
         }
         if !self.scattering || !room {
