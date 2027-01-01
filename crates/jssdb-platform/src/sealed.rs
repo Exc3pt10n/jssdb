@@ -175,7 +175,7 @@ pub fn forget(dir: &Path, name: &str, time: i64) -> Result<usize, String> {
 }
 
 /// Let `change` black out parts of who and what a line tells about. Returns how many lines are different now.
-/// `also` changes other parts of the folder in between, while nothing is written yet.
+/// Lines that a crash cut off go as well, because nobody can tell whom they name.
 pub fn black_out(dir: &Path, name: &str, change: &mut dyn FnMut(&Said) -> Option<Said>) -> Result<usize, String> {
     let mut count = 0;
     let (mut all, time) = (read(&dir.join(name))?, now());
@@ -187,8 +187,9 @@ pub fn black_out(dir: &Path, name: &str, change: &mut dyn FnMut(&Said) -> Option
         let more: Map<String, Value> = [("nutzer", new.user.into()), ("text", new.text.into()), ("geschwaerzt", time.into())].map(|(n, v): (&str, Value)| (n.into(), v)).into_iter().collect();
         fields.extend(more);
     }
-    if count > 0 {
-        write_private(dir, name, &all.iter().map(|v| format!("{v}\n")).collect::<String>())?;
+    let (path, text) = (dir.join(name), all.iter().map(|v| format!("{v}\n")).collect::<String>());
+    if count > 0 || path.exists() && std::fs::read(&path).map_err(|e| format!("{}: {}", path.display(), e.reason()))? != text.as_bytes() {
+        write_private(dir, name, &text)?;
     }
     Ok(count)
 }

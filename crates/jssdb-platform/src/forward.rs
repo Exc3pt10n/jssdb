@@ -177,7 +177,7 @@ fn message(project: &str, line: &Value) -> String {
 /// How far it is, as it is written down.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Sent {
-    /// The last numbers in both files.
+    /// The last numbers in both files, and when the tables were looked at.
     numbers: BTreeMap<String, u64>,
     /// Lines from tables of the last days, by checksum, with their times.
     lines: BTreeMap<String, i64>,
@@ -230,8 +230,9 @@ impl Sender {
         let tables: Vec<_> = db.tables().filter(|(n, _)| n.starts_with("plattform_") || n.ends_with("_journal")).map(|(n, t)| (n, t.rows())).collect();
         let seen = format!("{} {tables:?}", goal.address);
         if seen != self.seen {
-            let (mut lines, from) = (Vec::new(), if state.lines.is_empty() { 0 } else { now() - WINDOW });
-            protocol::from_tables(db, from..now() + WINDOW, "", u32::MAX as usize, &mut lines)?;
+            let (mut lines, at) = (Vec::new(), now());
+            let from = state.numbers.get(TABLES).map_or(0, |last| *last as i64 - WINDOW);
+            protocol::from_tables(db, from..at + WINDOW, "", u32::MAX as usize, &mut lines)?;
             lines.sort_by_key(|l| l.time);
             for l in lines {
                 let sum = print(&l);
@@ -239,7 +240,8 @@ impl Sender {
                     out.push((json!({"quelle": TABLES, "zeit": l.time, "nutzer": l.user, "art": l.kind, "text": l.text}), None));
                 }
             }
-            state.lines.retain(|_, t| *t >= now() - WINDOW);
+            state.lines.retain(|_, t| *t >= at - WINDOW);
+            state.numbers.insert(TABLES.into(), at as u64);
         }
         let count = out.len();
         for part in out.chunks(AT_ONCE) {
@@ -336,7 +338,7 @@ pub fn check(root: &Path, db: Option<&Database>, copy: Option<&str>) -> Result<(
             }
         }
         good &= wrong.is_empty();
-        wrong.iter().take(SHOWN).for_each(|w| drop(writeln!(out, "  FALSCH: {w}")));
+        wrong.iter().take(SHOWN).for_each(|w| out += &format!("  FALSCH: {w}\n"));
         if wrong.len() > SHOWN {
             let _ = writeln!(out, "  und {} weitere", wrong.len() - SHOWN);
         }
@@ -357,7 +359,7 @@ pub fn check(root: &Path, db: Option<&Database>, copy: Option<&str>) -> Result<(
                 let _ = writeln!(out, "Läufe und Planungen: {} Zeilen verglichen, {} gibt es hier nicht mehr so", copy.len(), gone.len());
                 if !gone.is_empty() {
                     out.push_str("  Das ist richtig, wenn die Daten einer Person gelöscht wurden, ein Entwurf oder eine Planung entfallen ist oder es sehr alte Läufe sind. Zum Beispiel:\n");
-                    gone.iter().take(5).for_each(|l| drop(writeln!(out, "  {} {}: {}", crate::runs::show_time(l.time), l.user, l.text.lines().next().unwrap_or(""))));
+                    gone.iter().take(5).for_each(|l| out += &format!("  {} {}: {}\n", crate::runs::show_time(l.time), l.user, l.text.lines().next().unwrap_or("")));
                 }
             }
         }

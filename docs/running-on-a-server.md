@@ -107,7 +107,7 @@ jssdb-server app wiederherstellen /var/backups/jssdb-zweit/verkauf-laufend verka
 jssdb-server projekt verkauf
 ```
 
-This takes the newest state, at most about 15 minutes old. `jssdb-server app staende FOLDER` lists the others, and `--zeitpunkt "2027-01-31 10:15"` takes the last one up to that minute. A copied folder has to belong to the account first: `chown -R jssdb:jssdb FOLDER`. A daily backup works the same way, with a name like `verkauf-2027-01-31-020000`.
+This takes the newest state, at most about 15 minutes old. `jssdb-server app staende FOLDER` lists the others, and `--zeitpunkt "2027-01-31 10:15"` takes the last one up to that minute. The folder has to belong to the account `jssdb` of this machine, which often has another number than on the old one: `chown -R jssdb:jssdb FOLDER`. A daily backup works the same way, with a name like `verkauf-2027-01-31-020000`.
 
 Write the options into `/etc/jssdb/verkauf.conf` again, also the one for the second backup. The new project continues the same folder if it has the same path as the old one, otherwise it begins `verkauf-laufend-2`.
 

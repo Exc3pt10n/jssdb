@@ -23,7 +23,8 @@ use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_
 use crate::structure::Look;
 use crate::mqtt::Listeners;
 use crate::period::Period;
-use crate::protocol::{self, KINDS, Line};
+use crate::protocol::{self, KINDS, Line, Visits};
+use crate::forward::{self, Goal};
 use crate::testdata;
 use crate::tls::Tls;
 use crate::upload::{self, Sent, Uploads};
@@ -33,7 +34,7 @@ use crate::openid::BACK;
 use crate::users::{Sessions, Users, user_name};
 use crate::tries::{Devices, From};
 use crate::visitors::{Visitor, Visitors};
-use crate::watch::{self, ANY_TIME, BACKUP, CERTIFICATE, CERTIFICATE_NEW, CERTIFICATE_URGENT, DATABASE, DISK, DISK_BACKUPS, DISK_SECOND, DISK_TEMPORARY, Folder, Health, POINTS, SECOND_BACKUP, Watch, WRITING};
+use crate::watch::{self, ANY_TIME, BACKUP, CERTIFICATE, CERTIFICATE_NEW, CERTIFICATE_URGENT, DATABASE, DISK, DISK_BACKUPS, DISK_SECOND, DISK_TEMPORARY, Folder, Health, POINTS, PROTOCOL, SECOND_BACKUP, Watch, WRITING};
 use jssdb_execution::{Gate, Pass};
 use jssdb_persist::Store;
 use jssdb_types::Cancel;
@@ -116,6 +117,9 @@ const POINT_LATE: i64 = 30 * 60 * 1_000_000;
 /// A backup may begin and take so much longer until somebody is told that there is none.
 const BACKUP_LATE: i64 = 3 * 60 * 60 * 1_000_000;
 
+/// People are told if another system has taken no lines of the protocol for so long, in microseconds.
+const PROTOCOL_LATE: i64 = 15 * 60 * 1_000_000;
+
 /// When something was done, and what went wrong.
 type Tried = Option<(i64, Result<(), String>)>;
 
@@ -190,6 +194,8 @@ impl App {
 }
 
 struct Web {
+    /// Who comes and takes data along.
+    visits: Visits,
     app: Mutex<App>,
     addr: SocketAddr,
     /// The folder of the project.
@@ -282,7 +288,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
         [CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW].iter().for_each(|c| watch.expect(*c, ANY_TIME));
     }
     watch::expect_rooms(&watch, &folders);
-    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -304,6 +310,8 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     }
     let verifier = web.clone();
     std::thread::Builder::new().spawn(move || verifier.keep_verifying(verify))?;
+    let forwarder = web.clone();
+    std::thread::Builder::new().spawn(move || forwarder.keep_forwarding())?;
     let beater = web.clone();
     std::thread::Builder::new().spawn(move || beater.keep_beating())?;
     let measurer = web.clone();
@@ -710,6 +718,46 @@ impl Web {
                 found.extend(verify(&pause).err().map(|e| e.to_string()));
                 last = name;
             }
+        }
+    }
+
+    /// Pass the protocol on to another system, if there is one.
+    fn keep_forwarding(&self) {
+        let mut sender = forward::Sender::new(&self.root);
+        // Where to, and since when nothing arrives there.
+        let (mut to, mut failing): (Option<Goal>, Option<i64>) = (None, None);
+        loop {
+            let goal = Goal::read(&self.root);
+            let now_to = goal.as_ref().ok().cloned().flatten();
+            if now_to != to || goal.is_err() && failing.is_none() {
+                self.watch.forget(PROTOCOL);
+                if now_to.is_some() || goal.is_err() {
+                    self.watch.expect(PROTOCOL, PROTOCOL_LATE);
+                }
+                (to, failing) = (now_to, None);
+            }
+            let done = goal.and_then(|goal| {
+                let Some(goal) = goal else { return Ok(()) };
+                let db = self.app().store.database().clone();
+                let sent = catch_unwind(AssertUnwindSafe(|| load_own(&db).and_then(|()| sender.send(&goal, &db))));
+                sent.unwrap_or_else(|_| Err("Absturz".into())).map(drop)
+            });
+            match done {
+                Ok(()) => {
+                    failing = None;
+                    self.watch.fine(PROTOCOL, now());
+                }
+                Err(e) => {
+                    if failing.is_none() {
+                        eprintln!("Weitergabe des Protokolls: {e}");
+                    }
+                    let since = *failing.get_or_insert(now());
+                    if since + PROTOCOL_LATE < now() {
+                        self.watch.wrong(PROTOCOL, format!("Seit {} nimmt das andere System keine Zeilen des Protokolls an: {e}. Sie bleiben hier und gehen hinaus, sobald es wieder geht.", show_time(since)));
+                    }
+                }
+            }
+            std::thread::sleep(if failing.is_some() { 6 * TICK } else { TICK });
         }
     }
 
@@ -1348,8 +1396,12 @@ impl Web {
                 let token = match company {
                     Some(c) => self.sessions.enter_company(&users, &c, &from, name, password),
                     None => self.sessions.enter(&users, &from, name, password),
-                }.map_err(wrong)?;
+                }.map_err(|e| {
+                    self.turned_away(r, &users, name, &e);
+                    wrong(e)
+                })?;
                 let device = self.sessions.remember(&from, name).map_err(broken)?;
+                self.came(r, &token, "");
                 // The browser forgets the session that it had, so nobody would end it.
                 self.sessions.leave(r.cookie(&self.cookie()).unwrap_or(""));
                 headers = format!("Set-Cookie: {}={device}; Path=/; HttpOnly; SameSite=Strict; Max-Age=15552000{}\r\n", self.device_cookie(), self.secure());
@@ -1367,7 +1419,9 @@ impl Web {
             // People see these two as pages of their own, not the program in the browser.
             ("GET", GO | BACK) => return Ok(self.provider(r).unwrap_or_else(|e| page(&told(e)))),
             ("POST", "/api/abmelden") => {
-                self.sessions.leave(r.cookie(&self.cookie()).unwrap_or(""));
+                if let Some(name) = self.sessions.leave(r.cookie(&self.cookie()).unwrap_or("")) {
+                    self.visits.try_note(&name, "abgemeldet");
+                }
                 cookie = Some((self.cookie(), String::new()));
                 headers = "Clear-Site-Data: \"storage\"\r\n".into();
                 ("application/json", "{}".into())
@@ -1378,18 +1432,24 @@ impl Web {
                 return Ok(Response { status: "200 OK", kind: metrics::KIND, body: self.metrics()?.into_bytes(), cookie, headers: String::new() });
             }
             ("GET", "/api/export") => {
-                let (kind, body) = self.export(r, &self.person(r)?)?;
+                let person = self.person(r)?;
+                let (kind, body) = self.may_be_refused(r, &person, self.export(r, &person))?;
+                self.taken(r, &person, &format!("Bericht {} gespeichert als {}", value("name")?, value("format")?))?;
                 let headers = attachment(&format!("{}.{}", value("name")?, value("format")?));
                 return Ok(Response { status: "200 OK", kind, body, cookie, headers });
             }
             ("GET", "/api/aussortiert.xlsx") => {
-                let (_, db) = self.loader(&self.person(r)?)?;
+                let person = self.person(r)?;
+                let (_, db) = self.may_be_refused(r, &person, self.loader(&person))?;
                 let (rows, _) = set_aside(value("tabelle")?, 1_000_000, &db);
                 let body = export::aside_xlsx(&rows).map_err(|e| ("500 Internal Server Error", e))?;
+                self.taken(r, &person, &format!("Aussortierte Zeilen von {} gespeichert als xlsx", value("tabelle")?))?;
                 return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers: attachment("aussortiert.xlsx") });
             }
             ("GET", "/api/vorlage") => {
-                let body = self.form(r, &self.person(r)?)?;
+                let person = self.person(r)?;
+                let body = self.may_be_refused(r, &person, self.form(r, &person))?;
+                self.taken(r, &person, &format!("Planung {} gespeichert als xlsx", value("name")?))?;
                 let headers = attachment(&format!("{}.xlsx", value("name")?));
                 return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers });
             }
@@ -1399,11 +1459,52 @@ impl Web {
                 if r.method == "POST" {
                     drop(self.app_with_room());
                 }
-                self.answer_person(r, &person)?
+                self.may_be_refused(r, &person, self.answer_person(r, &person))?
             }
         };
         let body = String::into_bytes(body);
         Ok(Response { status: "200 OK", kind, body, cookie, headers })
+    }
+
+    /// Write down that somebody has signed in. They come in even if that fails, or a full disk would keep out who can help.
+    fn came(&self, r: &Request, token: &str, how: &str) {
+        if let Some(name) = self.sessions.name(token) {
+            self.visits.try_note(&name, &format!("angemeldet{how}, von {}", self.from(r).address));
+        }
+    }
+
+    /// Write down that somebody could not sign in. People also type their password where the name belongs, so only names
+    /// that there are are written down.
+    fn turned_away(&self, r: &Request, users: &std::collections::BTreeMap<String, crate::users::User>, name: &str, why: &str) {
+        let local = user_name(name).filter(|n| users.contains_key(n));
+        let known = local.or_else(|| {
+            let (company, name) = (self.company().ok()??, company::name_here(name).ok()?);
+            company.people().ok()?.contains_key(&name).then_some(name)
+        });
+        let from = self.from(r).address;
+        match known {
+            Some(name) => self.visits.refused(&name, &format!("Anmeldung abgelehnt, von {from}: {why}")),
+            None => self.visits.refused("", &format!("Anmeldung mit einem unbekannten Namen abgelehnt, von {from}")),
+        }
+    }
+
+    /// Write down what somebody takes along. Without that line they do not get it.
+    fn taken(&self, r: &Request, person: &Person, what: &str) -> Result<(), Failure> {
+        let mut text = what.to_string();
+        for (n, v) in r.values.iter().filter(|(n, v)| !v.is_empty() && !["name", "format", "tabelle"].contains(&n.as_str())) {
+            text.push_str(&format!("\n{n}: {v}"));
+        }
+        self.visits.note(&person.name, &text).map_err(|e| ("500 Internal Server Error", format!("das Protokoll lässt sich nicht schreiben, und ohne das geht kein Export: {e}")))
+    }
+
+    /// Write down if they were not allowed to.
+    fn may_be_refused<T>(&self, r: &Request, person: &Person, answer: Result<T, Failure>) -> Result<T, Failure> {
+        if let Err((status, why)) = &answer
+            && status.starts_with("403")
+        {
+            self.visits.refused(&person.name, &format!("abgelehnt: {} {}: {why}", r.method, r.path));
+        }
+        answer
     }
 
     fn secure(&self) -> &'static str {
@@ -1443,7 +1544,14 @@ impl Web {
             eprintln!("Firmenanmeldung: der Anbieter hat abgelehnt: {} {}", part(e), part(r.value("error_description").unwrap_or("")));
             return Err(Failed::Refused("der Anbieter hat die Anmeldung abgelehnt oder abgebrochen".into()));
         }
-        let token = self.sessions.come_back(&c, begun, value("code"))?;
+        let token = self.sessions.come_back(&c, begun, value("code")).inspect_err(|e| {
+            let why = match e {
+                Failed::Refused(m) => m,
+                Failed::Unknown(_) | Failed::Down(_) => "der Anbieter antwortet nicht richtig",
+            };
+            self.visits.refused("", &format!("Anmeldung mit dem Firmenkonto abgelehnt, von {}: {why}", self.from(r).address));
+        })?;
+        self.came(r, &token, " mit dem Firmenkonto");
         Ok(to("/", Some((self.cookie(), token)), keep("", 0)))
     }
 
@@ -1860,7 +1968,10 @@ impl Web {
                 if person.company {
                     return Err(wrong("dein Passwort gehört der Firma und lässt sich nur dort ändern".into()));
                 }
-                self.sessions.change_password(&self.users, &person.token, &person.name, value("alt")?, value("neu")?).map_err(wrong)?;
+                self.sessions.change_password(&self.users, &person.token, &person.name, value("alt")?, value("neu")?).map_err(|e| {
+                    self.visits.refused(&person.name, &format!("Passwort nicht geändert: {e}"));
+                    wrong(e)
+                })?;
                 (JSON, "{}".into())
             }
             _ => return Err(("404 Not Found", UNKNOWN.into())),

@@ -13,7 +13,7 @@ use argon2::{Argon2, Params};
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -188,11 +188,14 @@ pub fn write_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
 pub fn append_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     let path = dir.join(name);
     let failed = |e: io::Error| format!("{}: {}", path.display(), e.reason());
-    let mut file = if path.exists() { fs::OpenOptions::new().append(true).open(&path) } else { create_private(&path) }.map_err(failed)?;
-    // A crash can leave half a line, which must not spoil the next one.
-    let whole = fs::read(&path).map_err(failed)?.last().is_none_or(|b| *b == b'\n');
-    let text = if whole { text.to_string() } else { format!("\n{text}") };
+    let mut file = if path.exists() { fs::OpenOptions::new().read(true).append(true).open(&path) } else { create_private(&path) }.map_err(failed)?;
     let before = file.metadata().map_err(failed)?.len();
+    // A crash can leave half a line, which must not spoil the next one.
+    let mut last = [b'\n'];
+    if before > 0 {
+        file.seek(SeekFrom::End(-1)).and_then(|_| file.read_exact(&mut last)).map_err(failed)?;
+    }
+    let text = if last[0] == b'\n' { text.to_string() } else { format!("\n{text}") };
     file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| {
         // Otherwise it might say something that was refused.
         let _ = file.set_len(before);
@@ -600,8 +603,13 @@ impl Sessions {
         self.open().get(token).is_some_and(|s| matches!(s.by, By::Company(_)))
     }
 
-    pub fn leave(&self, token: &str) {
-        self.open().remove(token);
+    /// Ends a session. Returns whose it was.
+    pub fn leave(&self, token: &str) -> Option<String> {
+        self.open().remove(token).map(|s| s.user)
+    }
+
+    pub fn name(&self, token: &str) -> Option<String> {
+        self.open().get(token).map(|s| s.user.clone())
     }
 
     /// Give somebody another password. Only this session of theirs goes on.

@@ -88,6 +88,7 @@ JSSDB never contacts its makers. It connects only to what was set up on the comm
 | Active Directory | LDAPS only | 5 seconds, then the next server. Who is signed in stays for about an hour |
 | Provider (OpenID Connect) | HTTPS only, no redirects | The same |
 | Mail server, webhooks | TLS | Tried again later |
+| Folder for the second backup (`--zweite-sicherung`) | The system that mounts it, such as NFS or SMB. JSSDB opens no connection itself | Tried again every minute, and reported. Nothing else waits for it |
 
 People who use the page cannot enter an address anywhere.
 
@@ -109,7 +110,7 @@ All in `zugang/` in the project folder, on Linux readable only for the user of t
 
 TLS 1.2 and 1.3 with AES-GCM or ChaCha20-Poly1305, always with forward secrecy, by rustls and aws-lc. The key exchange is X25519MLKEM768 where the browser can do it, which also holds against quantum computers.
 
-**Files are not encrypted,** neither the database nor backups. Encrypt the disks of the server and of the backups.
+**Files are not encrypted,** neither the database nor backups, nor the second backup on its way over the network unless the mounted drive does it. Encrypt the disks of the server and of the backups.
 
 ## Data
 

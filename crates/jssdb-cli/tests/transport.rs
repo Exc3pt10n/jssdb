@@ -257,7 +257,7 @@ fn an_emergency_lets_one_state_through() {
 
     // A copy of the server cannot release in its name.
     s.app(&["transport", "p", "--loeschen"]).unwrap();
-    let made = fs::read_dir(s.dir.join("sicherungen-q")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).max().unwrap();
+    let made = fs::read_dir(s.dir.join("sicherungen-q")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n != "q-laufend").max().unwrap();
     let out = s.app(&["wiederherstellen", &format!("sicherungen-q/{made}"), "kopie"]).unwrap();
     has(&out, &["Der Schlüssel zum Freigeben"]);
     assert!(s.dir.join("q/zugang/transport.schluessel").exists() && !s.dir.join("kopie/zugang/transport.schluessel").exists());

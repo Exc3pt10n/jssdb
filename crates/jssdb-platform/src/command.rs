@@ -23,6 +23,7 @@ use crate::testdata;
 use crate::transport::Transport;
 use crate::build::testdata as tests;
 use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
+use crate::forward::Goal;
 use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
 use crate::company::{self, Company, Way};
@@ -127,7 +128,14 @@ jssdb app - Anwendungen aus Textdateien
                                                   und schreibt sie
            [--geheimnis | NAME --loeschen]        nach dem Passwort des lesenden Kontos oder dem Geheimnis
                                                   der Anwendung fragen; den Namen für jemand anderen freigeben
-  jssdb app protokoll  PROJEKT                    zeigen, wer wann Rechte, Modell und Daten geändert hat
+  jssdb app protokoll  PROJEKT [--zugriffe]       zeigen, wer wann Rechte, Modell und Daten geändert hat,
+                                                  oder wer sich angemeldet und Daten mitgenommen hat
+           [--pruefen [DATEI]]                    nachsehen, ob jemand es geändert hat, auch im Vergleich
+                                                  mit dem, was ein anderes System empfangen hat
+           [--weitergeben syslog+tls://SERVER:PORT] [--ca DATEI | --unverschluesselt]
+                                                  jede neue Zeile dorthin schicken
+           [--testen | --loeschen]                eine Probe schicken, oder nichts mehr weitergeben
+           [--datei DATEI] [--behalten TAGE]      alles in eine Datei schreiben; wie lange Zugriffe bleiben
   jssdb app ausliefern PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   zeigen, was dieser Stand aus Git auf dem Server ändern
                                                   würde, und mit --ja und dem gezeigten STAND ändern.
@@ -196,6 +204,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let (mut to, mut from, mut trial, mut guided) = (None, None, false, false);
     let mut least_room = None;
     let (mut release, mut save, mut releasers, mut only, mut emergency, mut reason_given, mut own) = (None, None, None, None, None, None, false);
+    let (mut verify, mut visits, mut forward_to, mut stay): (_, _, Option<String>, Option<String>) = (false, false, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
@@ -226,12 +235,22 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             "--notfall" => &mut emergency,
             "--grund" => &mut reason_given,
             "--von" => &mut from,
+            "--weitergeben" => &mut forward_to,
+            "--behalten" => &mut stay,
             "--lieferung" => {
                 deliveries.push(it.next().ok_or("--lieferung braucht eine Datei")?.clone());
                 continue;
             }
             "--auch-eigene" => {
                 own = true;
+                continue;
+            }
+            "--pruefen" => {
+                verify = true;
+                continue;
+            }
+            "--zugriffe" => {
+                visits = true;
                 continue;
             }
             "--testen" => {
@@ -282,11 +301,18 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
         return Err("--name, --blatt und --quelle gehören nur zu 'vorschlag'".into());
     }
     let connects = matches!(positional[..], ["quelle", _, _, _] | ["nachricht", _, _, _]);
-    if (to.is_some() || from.is_some()) && !matches!(positional[..], ["nachricht", _, _, _]) || trial && !matches!(positional[..], ["nachricht", _, _]) {
-        return Err("--an, --von und --testen gehören nur zu 'nachricht PROJEKT NAME'".into());
+    if (to.is_some() || from.is_some()) && !matches!(positional[..], ["nachricht", _, _, _]) || trial && !matches!(positional[..], ["nachricht", _, _] | ["protokoll", _]) {
+        return Err("--an, --von und --testen gehören nur zu 'nachricht PROJEKT NAME', --testen auch zu 'protokoll PROJEKT'".into());
     }
-    if open_line && !connects {
-        return Err("--unverschluesselt gehört nur zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
+    let is_protocol = positional.first() == Some(&"protokoll");
+    if (verify || visits || forward_to.is_some() || stay.is_some()) && !is_protocol {
+        return Err("--zugriffe, --pruefen, --weitergeben und --behalten gehören nur zu 'protokoll PROJEKT'".into());
+    }
+    if is_protocol && [verify, visits, forward_to.is_some(), stay.is_some(), trial, delete, save.is_some()].iter().filter(|o| **o).count() > 1 {
+        return Err("'protokoll' macht nur eines auf einmal. Nimm eine der Angaben".into());
+    }
+    if open_line && !connects && forward_to.is_none() {
+        return Err("--unverschluesselt gehört nur zu 'quelle' und 'nachricht' mit einer ADRESSE und zu 'protokoll' mit --weitergeben".into());
     }
     let load = match &table {
         _ if area.is_some() && (anew || table.is_some()) => return Err("--bereich geht nicht zusammen mit --neu und --tabelle".into()),
@@ -313,8 +339,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if renew && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--neues-passwort gehört nur zu 'nutzer PROJEKT NAME'".into());
     }
-    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _] | ["testdaten" | "ueberwachung" | "transport", _]) {
-        return Err("--loeschen gehört nur zu 'nutzer', 'quelle', 'nachricht' und 'anmeldung' mit PROJEKT NAME und zu 'testdaten', 'ueberwachung' und 'transport' mit PROJEKT".into());
+    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _] | ["testdaten" | "ueberwachung" | "transport" | "protokoll", _]) {
+        return Err("--loeschen gehört nur zu 'nutzer', 'quelle', 'nachricht' und 'anmeldung' mit PROJEKT NAME und zu 'testdaten', 'ueberwachung', 'transport' und 'protokoll' mit PROJEKT".into());
     }
     if (secret || guided) && !matches!(positional[..], ["anmeldung", _]) {
         return Err("--geheimnis und --einrichten gehören nur zu 'anmeldung PROJEKT'".into());
@@ -322,8 +348,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if secret && guided {
         return Err("--einrichten fragt schon nach dem Geheimnis. Nimm eines von beiden".into());
     }
-    if release.is_some() && positional.first() != Some(&"ausliefern") || save.is_some() && positional.first() != Some(&"freigabe") {
-        return Err("--freigabe gehört nur zu 'ausliefern' und --datei nur zu 'freigabe'".into());
+    if release.is_some() && positional.first() != Some(&"ausliefern") || save.is_some() && !matches!(positional.first(), Some(&"freigabe" | &"protokoll")) {
+        return Err("--freigabe gehört nur zu 'ausliefern' und --datei nur zu 'freigabe' und 'protokoll'".into());
     }
     if (own || [&releasers, &only, &emergency, &reason_given].iter().any(|o| o.is_some())) && !matches!(positional[..], ["transport", _]) {
         return Err("--freigeber, --auch-eigene, --nur-freigegeben, --notfall und --grund gehören nur zu 'transport PROJEKT'".into());
@@ -335,8 +361,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if (login.is_some() || agreed.is_some()) && !asks_server {
         return Err("--nutzer und --ja gehören nur zu 'ausliefern', 'freigabe', 'hochladen' und 'testdaten' mit der Adresse eines Servers".into());
     }
-    if authority.is_some() && !connects && !asks_server {
-        return Err("--ca gehört nur zu 'ausliefern', 'freigabe', 'hochladen', 'testdaten' und zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
+    if authority.is_some() && !connects && !asks_server && forward_to.is_none() {
+        return Err("--ca gehört nur zu 'ausliefern', 'freigabe', 'hochladen', 'testdaten', zu 'quelle' und 'nachricht' mit einer ADRESSE und zu 'protokoll' mit --weitergeben".into());
     }
     // The others only read files that are no secrets.
     let folders = match positional[..] {
@@ -530,7 +556,54 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
         }
         ["laeufe", project] => show_runs(&checked(project)?, open(&existing(&database(project))?)?.database(), None, out),
         ["laeufe", project, name] => show_runs(&checked(project)?, open(&existing(&database(project))?)?.database(), Some(name), out),
+        ["protokoll", project] if forward_to.is_some() || delete || trial => {
+            let root = existing(Path::new(project))?;
+            if delete {
+                Goal::set(&root, &user(), None)?;
+                return say(out, "Das Protokoll geht an kein anderes System mehr. Was dort schon ist, bleibt dort");
+            }
+            let Some(address) = forward_to else {
+                let goal = Goal::read(&root)?.ok_or("das Protokoll geht an kein anderes System. Einrichten: --weitergeben syslog+tls://SERVER:PORT")?;
+                goal.trial(&root)?;
+                return say(out, &format!("Die Probe ist bei {} angekommen", goal.address));
+            };
+            let goal = Goal::new(&address, trust(authority, open_line)?)?;
+            goal.trial(&root)?;
+            Goal::set(&root, &user(), Some(&goal))?;
+            say(out, &format!("Eine Probe ist angekommen. Solange die Plattform läuft, geht ab jetzt jede Zeile des Protokolls an {address}, zuerst alle bisherigen.\n\
+                Ob hier jemand etwas geändert hat, zeigt später: jssdb app protokoll {project} --pruefen DATEI_VON_DORT"))
+        }
+        ["protokoll", project] if stay.is_some() => {
+            let days = stay.as_ref().and_then(|d| d.parse().ok()).ok_or("--behalten braucht eine Zahl von Tagen")?;
+            let gone = protocol::set_stay(&existing(Path::new(project))?, &user(), days)?;
+            say(out, &format!("Anmeldungen und Exporte bleiben jetzt {days} Tage im Protokoll. Gelöschte ältere Zeilen: {gone}"))
+        }
+        ["protokoll", project, ref copy @ ..] if verify && copy.len() < 2 => {
+            let root = existing(Path::new(project))?;
+            let dir = database(project);
+            let store = if dir.is_dir() { open(&dir).ok() } else { None };
+            let copy = copy.first().map(|f| fs::read(f).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{f}: {e}"))).transpose()?;
+            let (said, good) = crate::forward::check(&root, store.as_ref().map(Store::database), copy.as_deref())?;
+            if good { say(out, &said) } else { Err(said) }
+        }
+        ["protokoll", project] if save.is_some() => {
+            let file = PathBuf::from(save.unwrap_or_default());
+            let root = existing(Path::new(project))?;
+            let dir = database(project);
+            let store = if dir.is_dir() { Some(open(&dir)?) } else { None };
+            let text = crate::forward::all(&root, store.as_ref().map(Store::database))?;
+            let mut f = crate::users::create_private(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            f.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
+            say(out, &format!("{}: {} Zeilen. Sie nennen Personen und was sie getan haben", file.display(), text.lines().count()))
+        }
         ["protokoll", project] => {
+            if visits {
+                let (lines, _) = protocol::lines(&existing(Path::new(project))?, None, i64::MAX, protocol::ACCESS, u32::MAX as usize)?;
+                for l in lines.iter().rev() {
+                    say(out, &format!("{}  {}: {}", show_time(l.time), if l.user.is_empty() { "-" } else { &l.user }, l.text.trim_end().replace('\n', "\n    ")))?;
+                }
+                return Ok(());
+            }
             let dir = database(project);
             // While the platform runs, it has the database.
             let store = if dir.is_dir() { open(&dir) } else { Err("es gibt noch keine Daten".into()) };
@@ -660,6 +733,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             let made = back_up(Path::new(project), open(&dir)?.database(), Path::new(into))?;
             say(out, &format!("Gesichert und geprüft: {}", made.display()))
         }
+        ["staende"] => Err("Es fehlt der Ordner der Sicherung: jssdb app staende SICHERUNG. Er heißt ORDNER/PROJEKT-laufend".into()),
         ["staende", from] => {
             let from = Path::new(from);
             if !points::is_series(from) {

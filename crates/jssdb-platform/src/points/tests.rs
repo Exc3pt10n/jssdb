@@ -268,12 +268,9 @@ fn a_far_folder_must_really_be_far() {
     let mut s = f.store();
     let mut far = |into: &Path| save(&mut Target::far(&f.0.join("p"), into, None), &mut s);
     assert!(far(&f.0.join("nirgends")).unwrap_err().contains("ist nicht erreichbar"));
-    #[cfg(unix)]
-    {
-        fs::create_dir(f.0.join("s")).unwrap();
-        assert!(far(&f.0.join("s")).unwrap_err().contains("liegt auf einer Platte dieses Rechners"));
-        assert!(entries(&f.0.join("s")).unwrap().unwrap().is_empty());
-    }
+    fs::create_dir(f.0.join("s")).unwrap();
+    assert!(far(&f.0.join("s")).unwrap_err().contains("liegt auf einer Platte dieses Rechners"));
+    assert!(entries(&f.0.join("s")).unwrap().unwrap().is_empty());
 }
 
 #[test]
@@ -379,6 +376,19 @@ fn pieces_that_vanish_are_noticed() {
 }
 
 #[test]
+fn without_any_point_nothing_is_swept_away() {
+    let (f, mut s, mut t, _) = large("away");
+    let (folder, away, pieces) = (f.series().join(POINTS), f.series().join("weg"), f.pieces().len());
+    fs::rename(&folder, &away).unwrap();
+    t.swept = 0;
+    assert!(save(&mut t, &mut s).is_err());
+    assert!(f.pieces().len() >= pieces);
+    fs::rename(&away, &folder).unwrap();
+    save(&mut t, &mut s).unwrap();
+    comes_back(&f);
+}
+
+#[test]
 fn a_wrong_clock_costs_few_points() {
     let f = Place::new("clock");
     let (mut s, mut t) = (f.store(), f.target());
@@ -410,12 +420,16 @@ fn secrets_of_this_computer_stay_here() {
     let f = Place::new("secrets");
     let (mut s, mut t) = (f.store(), f.target());
     create_private_dir(&f.0.join("p/zugang")).unwrap();
-    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::tries::KEY];
+    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::tries::KEY, crate::transport::KEY];
     secrets.iter().for_each(|name| f.write(&format!("p/zugang/{name}"), "x"));
+    // As it is for a moment while a new one takes its place.
+    secrets.iter().for_each(|name| f.write(&format!("p/zugang/{}", Path::new(name).with_extension("neu").display()), "x"));
     f.write("p/zugang/nutzer.yaml", "x");
     save(&mut t, &mut s).unwrap();
     let (_, last) = t.last.as_ref().unwrap();
     assert_eq!(last.items.iter().filter(|i| i.path.starts_with("zugang/")).map(|i| &i.path[..]).collect::<Vec<_>>(), ["zugang/nutzer.yaml"]);
+    let full = crate::backup::back_up(&f.0.join("p"), s.database(), &f.0.join("taeglich")).unwrap();
+    assert_eq!(entries(&full.join("zugang")).unwrap().unwrap(), [full.join("zugang/nutzer.yaml")]);
 }
 
 #[test]
