@@ -174,13 +174,9 @@ On 1 January 2027, with containers on one cloud machine and a folder outside the
 | Server deleted with its disk, after 30 minutes in which 8 people confirmed 28,256 entries and all tables were computed anew every 97 seconds. The moment was the worst one, just before the next point | An empty container with nothing but the program had the project back from the second backup after 0.9 seconds. What people entered in the last 9.8 minutes was missing, everything before was there |
 | The same project of 10.6 GB, deleted, with nothing of the backup in memory | [back after 27 seconds](platform.md#points-every-10-minutes) |
 
-<<<<<<< HEAD
 An agent that did not know JSSDB also replaced a killed server with the package alone, with nothing but the [German manual](handbuch/notfall.md): the page was back after 24 seconds.
 
 Not tried: a second machine with a real network drive in between.
-=======
-Not tried: a second machine with a real network drive in between, and a server with the package that is lost this way.
->>>>>>> origin/claude/project-thread-1um6hm
 
 ## What was tried before there was a package
 
