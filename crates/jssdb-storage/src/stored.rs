@@ -137,7 +137,8 @@ struct Origin {
     /// The values, as long as anybody has them. Locked while they are read, so that others wait for them.
     known: Mutex<Weak<Values>>,
     dictionary: OnceLock<Option<Dictionary>>,
-    zones: OnceLock<Arc<Zones>>,
+    /// Or why they cannot be read. To ask for that again for each batch could mean reading the whole column each time.
+    zones: OnceLock<std::result::Result<Arc<Zones>, LoadError>>,
 }
 
 impl Origin {
@@ -375,14 +376,12 @@ impl Column {
     /// The zones of a stored column that together cover these rows, as zones and which of them.
     pub fn stored_zones(&self, rows: Range<usize>) -> std::result::Result<Vec<(&Zones, Range<usize>)>, LoadError> {
         let Some(o) = self.origin().filter(|_| !rows.is_empty()) else { return Ok(vec![]) };
-        if o.zones.get().is_none() {
-            let z = o.source.zones(o.column)?;
-            let _ = o.zones.set(z);
-        }
+        // Others that need them wait.
+        let zones = o.zones.get_or_init(|| o.source.zones(o.column)).as_ref().map_err(Clone::clone)?;
         let covered = |r: Range<usize>| r.start / ZONE_ROWS..r.end.div_ceil(ZONE_ROWS);
         let (places, mut out) = (o.places(&rows), vec![]);
         if places.start < o.rows {
-            out.push((&**o.zones.get().expect("just set"), covered(places.start..places.end.min(o.rows))));
+            out.push((&**zones, covered(places.start..places.end.min(o.rows))));
         }
         if let Some(a) = o.added.as_ref().filter(|_| places.end > o.rows) {
             out.push((&a.zones, covered(places.start.max(o.rows) - o.rows..places.end - o.rows)));
