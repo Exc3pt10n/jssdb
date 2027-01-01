@@ -107,12 +107,12 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     Ok(())
 }
 
-/// Everything but some paths. Files come and go while the project is in use, and one that is renamed can hide from the
-/// list. So look again after one has gone.
+/// Everything but some paths. Files come and go while the project is in use, and one that is renamed meanwhile
+/// can be missing in the list under both names. So look again until there is nothing new.
 fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String> {
     let mut copied = HashSet::new();
     for _ in 0..100 {
-        let mut gone = false;
+        let mut again = false;
         for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
             let entry = entry.map_err(|e| failed(from, &e))?;
             let (path, target) = (entry.path(), to.join(entry.file_name()));
@@ -120,8 +120,11 @@ fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String
                 continue;
             }
             match copy_entry(&entry, &target, left_out) {
-                Err(_) if is_gone(&path) => {
-                    gone = true;
+                Ok(true) => {
+                    copied.insert(path);
+                }
+                Err(e) if !is_gone(&path) => return Err(e),
+                _ => {
                     // What was copied of it.
                     if target.is_dir() {
                         fs::remove_dir_all(&target).map_err(|e| failed(&target, &e))?;
@@ -129,13 +132,10 @@ fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String
                         fs::remove_file(&target).map_err(|e| failed(&target, &e))?;
                     }
                 }
-                done => {
-                    done?;
-                    copied.insert(path);
-                }
             }
+            again = true;
         }
-        if !gone {
+        if !again {
             return Ok(());
         }
     }
@@ -146,27 +146,37 @@ fn is_gone(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
-fn copy_entry(entry: &fs::DirEntry, target: &Path, left_out: &[PathBuf]) -> Result<(), String> {
+/// Returns whether it was still there.
+fn copy_entry(entry: &fs::DirEntry, target: &Path, left_out: &[PathBuf]) -> Result<bool, String> {
     let path = entry.path();
+    // A link to nothing is an error.
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound && !path.is_symlink();
     // Follows links, whose content would be missing otherwise.
-    let kind = fs::metadata(&path).map_err(|e| failed(&path, &e))?;
+    let kind = match fs::metadata(&path) {
+        Err(e) if gone(&e) => return Ok(false),
+        kind => kind.map_err(|e| failed(&path, &e))?,
+    };
     if kind.is_dir() {
         if entry.file_type().is_ok_and(|t| t.is_symlink()) {
             return Err(failed(&path, &"Verknüpfungen auf Ordner werden nicht gesichert. Lege den Ordner selbst in das Projekt"));
         }
         create_private_dir(target).map_err(|e| failed(target, &e))?;
-        return copy_files(&path, target, left_out);
+        return copy_files(&path, target, left_out).map(|()| true);
     }
-    crate::users::patiently(|| copy_file(&path, target)).map_err(|e| {
-        use io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
-        // Who reads that must look for room on the right disk.
-        failed(if matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge) { target } else { &path }, &e)
-    })?;
+    match crate::users::patiently(|| copy_file(&path, target)) {
+        Err(e) if gone(&e) => return Ok(false),
+        Err(e) => {
+            use io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
+            // Who reads that must look for room on the right disk.
+            return Err(failed(if matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge) { target } else { &path }, &e));
+        }
+        Ok(_) => {}
+    }
     // Reading is not enough for this on Windows.
     let written = File::options().append(true).open(target);
     match written.and_then(|f| f.sync_all()) {
         Err(e) if e.kind() != io::ErrorKind::PermissionDenied => Err(failed(target, &e)),
-        _ => Ok(()),
+        _ => Ok(true),
     }
 }
 
