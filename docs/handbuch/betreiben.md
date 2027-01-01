@@ -49,6 +49,24 @@ chef: alles
 - **Passwörter** brauchen 12 Zeichen. Sehr häufige lehnt JSSDB ab. Nach fünf falschen muss man kurz warten, aber nur dort, wo sie eingegeben wurden: Ein Fremder sperrt so nicht einfach jemanden aus. Beim Active Directory gilt das Warten überall, außer in Browsern, in denen die Person schon angemeldet war.
 - **Passwort vergessen:** `--neues-passwort` vergibt ein neues. `--loeschen` entfernt die Person, ihre Planwerte bleiben.
 
+### Nutzer im Browser verwalten
+
+Wer mit der Rolle `alles` angemeldet ist, findet im Menü **Verwaltung**. Unter **Nutzer und Rollen** legst du Nutzer an, teilst Rollen zu, vergibst neue Passwörter und löschst Nutzer. Den ersten Nutzer legst du mit dem Befehl oben an, danach brauchst du ihn dafür nicht mehr.
+
+- **Vor jeder Änderung fragt die Seite nach deinem eigenen Passwort.** So kann niemand an deinem offenen Browser Nutzer ändern. Jede Änderung und jedes falsche Passwort dabei steht im Protokoll.
+- **Dich selbst änderst du dort nicht,** nur dein Passwort. So bleibt immer jemand mit der Rolle `alles` übrig.
+- **Was eine Rolle erlaubt, zeigt die Seite nur an.** Rollen gehören zum Modell: Ändere sie mit AICA und liefere sie aus.
+- **Mit dem Firmenkonto** kommen die Rollen aus den Gruppen der Firma. Die Seite zeigt, welche Gruppe welche Rollen bekommt und wer sich schon angemeldet hat. Nutzer ändern kann nur, wer mit einem eigenen Passwort von JSSDB angemeldet ist.
+- **Wer Stände freigeben darf** ([E-Q-P](pc-und-server.md)), ändert dort keine Nutzer, und niemand gibt dieser Person dort ein neues Passwort. Sonst könnte sich jemand ein zweites Konto verschaffen und die eigene Arbeit freigeben. Das geht nur mit `jssdb app nutzer` auf dem Server. Mit `--auch-eigene` gilt der erste Teil nicht.
+
+Die anderen Seiten der Verwaltung zeigen:
+
+- **Zustand:** was gerade nicht stimmt, alle Prüfungen, Platz auf den Platten, Version und Zertifikat.
+- **Sicherungen:** wann zuletzt wohin gesichert wurde, welche Kopien es gibt und mit welchem Befehl du sie zurückholst.
+- **Ausgelieferte Stände:** wer wann welches Modell gebracht hat, was hier freigegeben ist und wer freigeben darf.
+
+**Nur auf dem Server** gehen weiterhin: wer freigeben darf, Passwörter von Quellen, Firmenanmeldung, Zertifikat, Nachrichten, Sicherungen zurückholen und neue Versionen. Wer nur an ein Passwort gelangt, kommt daran also nicht.
+
 **Die Rollen schützen die Seite, nicht die Dateien.** Wer den Ordner des Projekts lesen kann, kann auch die Datenbank lesen. Gib den Ordner also nur denen frei, die alles sehen dürfen.
 
 ## Für andere Rechner
@@ -346,6 +364,8 @@ Es fehlt nichts: …
 
 Was neu ist und was du vorher tun musst, steht in der [Liste der Änderungen](../../CHANGELOG.md), und worauf du dich verlassen kannst, unter [Versionen und Updates](versionen.md).
 
+**Dass es eine neue Version gibt,** zeigt die Seite allen mit der Rolle `alles`. Dafür fragt JSSDB einmal am Tag bei GitHub nach. Installiert wird dabei nichts. GitHub erfährt nur, von welcher Internetadresse gefragt wurde, nichts über euer Projekt oder eure Version. Ohne Internet geschieht nichts. Mit `--ohne-versionshinweis` beim Starten schaltest du die Nachfrage ab, auf einem Linux-Server in der Zeile `OPTIONEN` von `/etc/jssdb/verkauf.conf`.
+
 Auf einem Linux-Server mit dem [Paket](#als-dienst-auf-einem-linux-server) macht das ein einziger Befehl. Sonst:
 
 1. Beende die Seite und mach eine Sicherung.
@@ -385,5 +405,6 @@ Fällt der Server aus oder gilt ein falscher Stand, hilft das [Notfallhandbuch](
 | `Die Festplatte ist voll …` | Nichts Gespeichertes geht verloren, und Berichte gehen weiter. Schaffe Platz außerhalb des Projekts, dann geht es ohne Neustart weiter. Im Ordner `datenbank` darfst du nichts löschen |
 | Ein Lauf scheitert | Nichts ist gespeichert. Die Seite **Ladeläufe** nennt Tabelle, Datei und Zeile. Behebe die Ursache und wiederhole den Lauf |
 | Berichte zeigen keine Namen | Der Lauf warnt mit „stehen nicht in den Stammdaten“. Meist schreiben zwei Systeme Nummern verschieden, etwa mit und ohne führende Nullen |
-| Alle Nutzer haben ihr Passwort verloren | `jssdb app nutzer PROJEKT NAME --neues-passwort` auf dem Rechner, auf dem JSSDB läuft |
+| Jemand hat sein Passwort vergessen | **Verwaltung**, **Nutzer und Rollen**, **Neues Passwort** |
+| Alle mit der Rolle `alles` haben ihr Passwort verloren | `jssdb app nutzer PROJEKT NAME --neues-passwort` auf dem Rechner, auf dem JSSDB läuft |
 | Eine Tabelle ist beschädigt | JSSDB zeigt einen Fehler statt falscher Zahlen. [So gehst du vor](notfall.md#eine-tabelle-ist-beschädigt) |

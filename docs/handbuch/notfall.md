@@ -10,6 +10,8 @@ Die Anleitungen gelten für das [Linux-Paket](betreiben.md#als-dienst-auf-einem-
 2. **Starte nicht auf Verdacht neu.** Sieh erst nach, was los ist.
 3. **Schreib mit:** Uhrzeit, Befehl, Ergebnis.
 
+Kommst du noch auf die Seite, zeigt **Verwaltung**, **Zustand** allen mit der Rolle `alles`, was gerade nicht stimmt.
+
 **Antwortet der Server selbst nicht** und ist nicht schnell zu retten? Dann [ersetze ihn](#den-server-ersetzen). Sonst melde dich auf ihm an und sieh nach:
 
 ```sh
@@ -194,7 +196,8 @@ Frei bleiben sollte mindestens so viel, wie der Ordner `datenbank` groß ist.
 |---|---|
 | Das Zertifikat ist abgelaufen | Neue Dateien über die alten legen: `install -o jssdb -g jssdb -m 600 kette.pem schluessel.pem /etc/jssdb/`. Ein Neustart ist nicht nötig, das Log sagt, ob sie gelten |
 | Das Firmenkonto geht nicht | Mit dem lokalen Notfallkonto anmelden. Wer schon angemeldet ist, kann meist noch etwa eine Stunde weiterarbeiten |
-| Das Passwort des Verwalters ist verloren | `jssdb-server app nutzer verkauf chef --neues-passwort` auf dem Server. Das geht, während die Seite läuft |
+| Jemand hat sein Passwort vergessen | Wer die Rolle `alles` hat, vergibt auf der Seite unter **Verwaltung**, **Nutzer und Rollen** ein neues |
+| Alle mit der Rolle `alles` haben ihr Passwort verloren | `jssdb-server app nutzer verkauf chef --neues-passwort` auf dem Server. Das geht, während die Seite läuft |
 | Die Seite ist vom Server aus erreichbar, von anderen Rechnern nicht | Firewall, Netz oder Name. In `/etc/jssdb/verkauf.conf` muss `--adresse 0.0.0.0` stehen |
 
 ## Geplant umziehen

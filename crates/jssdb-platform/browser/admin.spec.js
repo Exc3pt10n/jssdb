@@ -1,0 +1,86 @@
+"use strict";
+
+const { test, expect, expectRows, fillLogin, rows } = require("./platform");
+
+const own = (page) => page.locator("dialog").getByLabel(/Dein eigenes Passwort/);
+
+test("an administrator creates a user, changes their roles and deletes them", async ({ platform }) => {
+  const page = await platform.signIn("adam");
+  await page.getByRole("link", { name: "Verwaltung" }).click();
+  await expect(page.locator(".lage")).toContainText(/in Ordnung|Aufmerksamkeit/);
+  await page.getByRole("link", { name: "Nutzer und Rollen" }).click();
+  await expect(rows(page).filter({ hasText: "adam" })).toContainText("das bist du");
+
+  await page.getByRole("button", { name: "Nutzer anlegen" }).click();
+  const dialog = page.locator("dialog");
+  await dialog.getByLabel("Name").fill("eva");
+  await dialog.getByRole("checkbox", { name: "nord" }).check();
+  await own(page).fill("nicht das richtige");
+  await dialog.getByRole("button", { name: "Anlegen" }).click();
+  // What was typed stays, apart from the password.
+  await expect(dialog.getByRole("alert")).toHaveText("Dein Passwort stimmt nicht.");
+  await expect(dialog.getByLabel("Name")).toHaveValue("eva");
+  await own(page).fill(platform.passwords.adam);
+  await dialog.getByRole("button", { name: "Anlegen" }).click();
+  const password = await dialog.locator("output").textContent();
+  await dialog.getByRole("button", { name: "Fertig" }).click();
+  await expect(page.locator("#meldung")).toHaveText("'eva' ist angelegt.");
+  await expect(page.locator("body")).not.toContainText(password);
+
+  const other = await platform.visit();
+  await other.goto("/#bericht/regionen");
+  await fillLogin(other, "eva", password);
+  await expectRows(other, [["Nord", "3.000,00"]]);
+  await expect(other.getByRole("link", { name: "Verwaltung" })).toBeHidden();
+
+  await page.getByRole("button", { name: "Rollen von eva ändern" }).click();
+  await expect(dialog.getByRole("checkbox", { name: "nord" })).toBeChecked();
+  await dialog.getByRole("checkbox", { name: "nord" }).uncheck();
+  await dialog.getByRole("checkbox", { name: "planer" }).check();
+  await own(page).fill(platform.passwords.adam);
+  await dialog.getByRole("button", { name: "Ändern" }).click();
+  await expect(page.locator("#meldung")).toHaveText("Die Rollen von 'eva' sind geändert.");
+  await other.reload();
+  await expectRows(other, [["Nord", "3.000,00"], ["Süd", "6.000,00"]]);
+
+  await page.getByRole("button", { name: "eva löschen" }).click();
+  await dialog.getByRole("button", { name: "Abbrechen" }).click();
+  await expect(rows(page).filter({ hasText: "eva" })).toHaveCount(1);
+  await page.getByRole("button", { name: "eva löschen" }).click();
+  await own(page).fill(platform.passwords.adam);
+  await dialog.getByRole("button", { name: "Löschen" }).click();
+  await expect(page.locator("#meldung")).toHaveText("'eva' ist gelöscht.");
+  await other.reload();
+  await expect(other.locator("#titel")).toHaveText("Anmelden");
+  await page.goto("/#protokoll/rechte");
+  await expect(rows(page).first()).toContainText("Nutzer 'eva' gelöscht");
+});
+
+test("nobody else gets into the administration", async ({ platform }) => {
+  const page = await platform.signIn("lea");
+  await expect(page.getByRole("link", { name: "Verwaltung" })).toBeHidden();
+  await page.goto("/#verwaltung/nutzer");
+  await expect(page.locator("#meldung")).toHaveClass("fehler");
+  await expect(page.locator("#inhalt")).not.toContainText("adam");
+});
+
+test("without backups the page says how to get them", async ({ platform }) => {
+  const page = await platform.signIn("adam", "#verwaltung/sicherungen");
+  await expect(page.locator("#inhalt")).toContainText("Es wird nichts gesichert.");
+  await page.goto("/#verwaltung/gibtesnicht");
+  await expect(page.locator("#meldung")).toContainText("gibt es in der Verwaltung nicht");
+});
+
+test.describe("on a server for tests", () => {
+  test.use({ before: ["transport", "PROJEKT", "--freigeber", "adam"], args: ["--sicherungen", "PROJEKT-sicherungen"] });
+
+  test("who may release changes nobody, and sees the backups", async ({ platform }) => {
+    const page = await platform.signIn("adam", "#verwaltung/nutzer");
+    await expect(page.locator("#inhalt")).toContainText("Du darfst auf diesem Server Stände freigeben.");
+    await expect(page.getByRole("button", { name: "Nutzer anlegen" })).toBeDisabled();
+    await page.getByRole("link", { name: "Ausgelieferte Stände" }).click();
+    await expect(page.locator("#inhalt")).toContainText("Freigeben dürfen hier: adam");
+    await page.getByRole("link", { name: "Sicherungen" }).click();
+    await expect(page.locator("#inhalt pre")).toContainText("jssdb app wiederherstellen");
+  });
+});

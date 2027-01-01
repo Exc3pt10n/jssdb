@@ -144,6 +144,9 @@ function showApp() {
   $("zur_freigabe").hidden = !app.freigabe;
   $("zu_laeufen").hidden = !app.laden;
   $("zum_hochladen").hidden = !app.hochladen;
+  $("zur_verwaltung").hidden = !(app.protokoll && app.nutzer);
+  $("neuer").hidden = !app.neuer;
+  if (app.neuer) Object.assign($("neuer").firstChild, { textContent: `JSSDB ${app.neuer[0]} ist da`, href: app.neuer[1] });
   $("projekt").textContent = app.name;
   const lines = [];
   if (app.letzter) lines.push(`Letzter Lauf: ${app.letzter[0]}, ${app.letzter[1]}`);
@@ -193,7 +196,7 @@ function place() {
 function mark() {
   const { kind, name } = place();
   for (const a of document.querySelectorAll("nav a")) {
-    if (a.getAttribute("href") === address(kind, name ?? "")) a.setAttribute("aria-current", "page");
+    if (a.getAttribute("href") === address(kind, kind === "verwaltung" ? "zustand" : name ?? "")) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
 }
@@ -237,7 +240,7 @@ async function openPage() {
   parts = [];
   mark();
   say("");
-  const title = kind === "protokoll" ? "Protokoll" : kind === "freigabe" ? "Freigabe für den nächsten Server" : kind === "hochladen" ? "Dateien hochladen" : kind === "laeufe" ? (name === "alle" ? "Ladeläufe" : `Ladeläufe: ${name}`) : kind === "planung" ? entry?.titel : entry?.[1];
+  const title = kind === "verwaltung" ? "Verwaltung" : kind === "protokoll" ? "Protokoll" : kind === "freigabe" ? "Freigabe für den nächsten Server" : kind === "hochladen" ? "Dateien hochladen" : kind === "laeufe" ? (name === "alle" ? "Ladeläufe" : `Ladeläufe: ${name}`) : kind === "planung" ? entry?.titel : entry?.[1];
   $("titel").textContent = title ?? name ?? "Noch nichts da";
   document.title = title ? `${title} · ${app.name}` : app.name;
   menu(false);
@@ -255,6 +258,8 @@ async function openPage() {
     await showUploads(mine);
   } else if (kind === "freigabe") {
     await showRelease(name === "alles" ? "" : name, mine);
+  } else if (kind === "verwaltung") {
+    await showAdmin(name, mine);
   } else if (kind === "protokoll") {
     await showProtocol(name, mine);
   } else if (kind === "uebersicht") {
