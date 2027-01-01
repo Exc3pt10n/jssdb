@@ -40,6 +40,10 @@ jobs:
       - name: Build
         run: cargo build --locked --bin jssdb
 
+      # Talks only to a platform that it starts itself.
+      - name: Attack
+        run: python3 crates/jssdb-platform/security/attack.py target/debug/jssdb
+
       - name: Install the browser
         working-directory: crates/jssdb-platform/browser
         run: |

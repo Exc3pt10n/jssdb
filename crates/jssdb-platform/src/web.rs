@@ -2,7 +2,7 @@
 
 use crate::answers::Answers;
 use crate::functions;
-use crate::http::{self, Hurried, Request, Response, list, text};
+use crate::http::{self, Hurried, attachment, Request, Response, list, text};
 use crate::locks::{LOCKS, Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
 use crate::model::{Chart, Input, Journal, Limit, Overview, Project, Report, Show, Sort};
@@ -30,6 +30,8 @@ use crate::workbook;
 use crate::company::{self, Company, Failed, Way};
 use crate::openid::BACK;
 use crate::users::{Sessions, Users, user_name};
+use crate::tries::{Devices, From};
+use crate::visitors::{Visitor, Visitors};
 use crate::watch::{self, ANY_TIME, BACKUP, CERTIFICATE, CERTIFICATE_NEW, CERTIFICATE_URGENT, DATABASE, DISK, DISK_BACKUPS, DISK_TEMPORARY, Folder, Health, Watch, WRITING};
 use jssdb_execution::{Gate, Pass};
 use jssdb_persist::Store;
@@ -42,8 +44,8 @@ use jssdb_types::{DataType, Field, Meaning, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
@@ -189,7 +191,7 @@ struct Web {
     backups: Option<PathBuf>,
     /// When the last backup was tried, and what went wrong.
     backup: Mutex<Option<(i64, Result<(), String>)>>,
-    connections: AtomicUsize,
+    visitors: Visitors,
     /// What the platform knows about its own state.
     watch: Watch,
     /// Whose disks should have room.
@@ -241,7 +243,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, FOR_OTHERS));
     }
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
-    let sessions = Sessions::new().map_err(invalid)?;
+    let sessions = Sessions::new(Devices::of(&root).map_err(invalid)?).map_err(invalid)?;
     let gate = Gate::new(std::thread::available_parallelism().map_or(2, usize::from));
     let uploads = Uploads::of(&root);
     let mut folders = vec![Folder { check: DISK, with: "dem Projekt", path: root.clone(), least: least_room }];
@@ -257,7 +259,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
         [CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW].iter().for_each(|c| watch.expect(*c, ANY_TIME));
     }
     watch::expect_rooms(&watch, &folders);
-    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -279,22 +281,21 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     std::thread::Builder::new().spawn(move || measurer.keep_measuring())?;
     // By itself Rust lets 128 wait. With more at once, Linux 6.18 lost the first bytes of some requests.
     let _ = socket2::SockRef::from(listener).listen(WAITING);
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+    for number in 0..=usize::MAX {
+        let Ok((stream, from)) = listener.accept() else { continue };
         // The system keeps others waiting meanwhile, which is better than sending them away.
-        while web.connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+        while !web.visitors.make_room(MAX_CONNECTIONS) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        web.connections.fetch_add(1, Ordering::Relaxed);
         // Otherwise the end of an answer waits up to 40 ms for the other side.
         let _ = stream.set_nodelay(true);
-        let shared = web.clone();
+        let (shared, visitor) = (web.clone(), web.visitors.enter(number, stream, from));
         let work = move || {
-            let _counted = Counted(&shared.connections);
-            shared.converse(&stream);
+            let _here = shared.visitors.visit(number);
+            shared.converse(&visitor);
         };
         if std::thread::Builder::new().spawn(work).is_err() {
-            web.connections.fetch_sub(1, Ordering::Relaxed);
+            drop(web.visitors.visit(number));
         }
     }
     Ok(())
@@ -321,14 +322,6 @@ impl Drop for Shown<'_> {
 const MAX_RUNS: usize = 1000;
 /// How many set-aside rows the page shows. The file has all that Excel can hold.
 const ASIDE_SHOWN: usize = 200;
-
-/// Counts a connection down, also after a panic.
-struct Counted<'a>(&'a AtomicUsize);
-impl Drop for Counted<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
 
 const SPREADSHEET: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
@@ -464,8 +457,18 @@ impl Web {
     }
 
     fn cookie(&self) -> String {
-        // Cookies do not tell ports apart.
-        format!("jssdb_{}", self.addr.port())
+        // Cookies do not tell ports apart. With this beginning, browsers take none that another server of the same domain has set.
+        format!("{}jssdb_{}", if self.tls.is_some() { "__Host-" } else { "" }, self.addr.port())
+    }
+
+    /// Where a request comes from, for counting wrong passwords.
+    fn from<'a>(&self, r: &'a Request) -> From<'a> {
+        let address = r.visitor.as_ref().map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |v| v.address);
+        From { address, devices: r.cookie(&self.device_cookie()).unwrap_or("") }
+    }
+
+    fn device_cookie(&self) -> String {
+        format!("{}_geraet", self.cookie())
     }
 
     /// How the company signs in now. A change of the file is written down before it counts.
@@ -476,7 +479,15 @@ impl Web {
     }
 
     fn person(&self, r: &Request) -> Result<Person, Failure> {
-        let users = self.users.read().map_err(|e| ("500 Internal Server Error", e))?;
+        let person = self.find_person(r)?;
+        if let Some(v) = &r.visitor {
+            v.is_known();
+        }
+        Ok(person)
+    }
+
+    fn find_person(&self, r: &Request) -> Result<Person, Failure> {
+        let users = self.users.read().map_err(broken)?;
         let users = match users {
             None if !self.closed.load(Ordering::Relaxed) => {
                 return Ok(Person { name: self.user.clone(), roles: vec![EVERYTHING.into()], token: String::new(), company: false });
@@ -488,7 +499,7 @@ impl Web {
             }
         };
         let token = r.cookie(&self.cookie()).unwrap_or("");
-        let who = self.sessions.who(&users, || self.company(), token).map_err(|e| ("500 Internal Server Error", e))?;
+        let who = self.sessions.who(&users, || self.company(), token).map_err(broken)?;
         let (name, roles) = who.ok_or(("401 Unauthorized", "bitte melde dich an".to_string()))?;
         Ok(Person { name, roles, token: token.into(), company: self.sessions.is_company(token) })
     }
@@ -661,6 +672,8 @@ impl Web {
     /// Programs bring a secret, people need the right to load. Without users everybody here may.
     fn may_measure(&self, r: &Request) -> Result<(), Failure> {
         if metrics::Secret::of(&self.root).opens(r.header("authorization")) {
+            // Whoever watches the platform must get through most of all when strangers take all places.
+            r.visitor.iter().for_each(|v| v.is_known());
             return Ok(());
         }
         let person = self.person(r)?;
@@ -675,7 +688,7 @@ impl Web {
         };
         let until = self.tls.as_ref().and_then(Tls::validity).map(|v| v.until);
         let unreached = self.told().iter().filter(|t| !t.2.is_empty()).count();
-        let m = metrics::Measured { watch: &self.watch, project: &project, db: &db, log_bytes, start: self.start, connections: self.connections.load(Ordering::Relaxed), until, unreached };
+        let m = metrics::Measured { watch: &self.watch, project: &project, db: &db, log_bytes, start: self.start, connections: self.visitors.count(), until, unreached };
         metrics::page(&m).map_err(|e| ("500 Internal Server Error", e))
     }
 
@@ -1171,20 +1184,26 @@ impl Web {
         Ok(data)
     }
 
-    fn converse(&self, stream: &TcpStream) {
+    fn converse(&self, visitor: &Arc<Visitor>) {
         // Whoever sends something else gets no answer, and errors here are theirs.
-        let mut plain = Hurried::new(stream);
-        let Some(tls) = &self.tls else { return self.exchange(&mut plain, Hurried::restart) };
+        let mut plain = Hurried::new(visitor.stream());
+        let Some(tls) = &self.tls else { return self.exchange(visitor, &mut plain, Hurried::restart) };
         let Ok(connection) = ServerConnection::new(tls.config()) else { return };
         let mut stream = StreamOwned::new(connection, plain);
-        self.exchange(&mut stream, |s| s.sock.restart());
+        self.exchange(visitor, &mut stream, |s| s.sock.restart());
         // Tells the browser that nothing was cut off.
         stream.conn.send_close_notify();
         let _ = stream.flush();
     }
 
-    fn exchange<S: Read + Write>(&self, stream: &mut S, restart: impl Fn(&mut S)) {
-        let Ok(request) = http::read(&mut *stream, |r| self.is_ours(r) && self.person(r).is_ok_and(|p| r.path == LOAD || !p.token.is_empty())) else { return };
+    fn exchange<S: Read + Write>(&self, visitor: &Arc<Visitor>, stream: &mut S, restart: impl Fn(&mut S)) {
+        let Ok(mut request) = http::read(&mut *stream, |r| {
+            let person = self.is_ours(r).then(|| self.person(r).ok()).flatten();
+            // From here on nobody takes the place away, however long the rest needs.
+            person.iter().for_each(|_| visitor.is_known());
+            person.is_some_and(|p| r.path == LOAD || !p.token.is_empty())
+        }) else { return };
+        request.visitor = Some(visitor.clone());
         let begin = Instant::now();
         // Reading tables can fail in the middle if a disk breaks. Whoever asks should be told.
         let answer = catch_unwind(AssertUnwindSafe(|| self.answer(&request)));
@@ -1200,7 +1219,7 @@ impl Web {
         self.watch.answered(response.status, begin.elapsed());
         self.trim();
         restart(stream);
-        let _ = http::write(stream, &response, self.tls.is_some());
+        let _ = http::write(stream, &response, self.tls.is_some().then(|| self.addr.port()));
     }
 
     /// Whether this server's own page sent the request. Another page can make the browser send
@@ -1225,7 +1244,7 @@ impl Web {
             return Err(forbidden("diese Anfrage kommt nicht von der eigenen Seite"));
         }
         let value = |name: &str| needed(r, name);
-        let mut cookie = None;
+        let (mut cookie, mut headers) = (None, String::new());
         let (kind, body) = match (r.method.as_str(), r.path.as_str()) {
             // Without these nobody could sign in. They say nothing about the project.
             ("GET", "/") => ("text/html", include_str!("web/index.html").into()),
@@ -1233,15 +1252,20 @@ impl Web {
             ("GET", "/chart.js") => ("text/javascript", include_str!("web/chart.js").into()),
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
             ("POST", "/api/anmelden") => {
-                let users = self.users.read().map_err(wrong)?.unwrap_or_default();
+                let users = self.users.read().map_err(broken)?.unwrap_or_default();
                 let (name, password) = (value("name")?, value("passwort")?);
                 let local = user_name(name).is_some_and(|n| users.contains_key(&n));
                 // Without users nobody signs in, and a mistake in that file must not keep local ones out.
                 let company = if local || users.is_empty() { None } else { self.company().map_err(|e| wrong(told(Failed::Unknown(e))))? };
+                let from = self.from(r);
                 let token = match company {
-                    Some(c) => self.sessions.enter_company(&users, &c, name, password),
-                    None => self.sessions.enter(&users, name, password),
+                    Some(c) => self.sessions.enter_company(&users, &c, &from, name, password),
+                    None => self.sessions.enter(&users, &from, name, password),
                 }.map_err(wrong)?;
+                let device = self.sessions.remember(&from, name).map_err(broken)?;
+                // The browser forgets the session that it had, so nobody would end it.
+                self.sessions.leave(r.cookie(&self.cookie()).unwrap_or(""));
+                headers = format!("Set-Cookie: {}={device}; Path=/; HttpOnly; SameSite=Strict; Max-Age=15552000{}\r\n", self.device_cookie(), self.secure());
                 cookie = Some((self.cookie(), token));
                 ("application/json", "{}".into())
             }
@@ -1258,6 +1282,7 @@ impl Web {
             ("POST", "/api/abmelden") => {
                 self.sessions.leave(r.cookie(&self.cookie()).unwrap_or(""));
                 cookie = Some((self.cookie(), String::new()));
+                headers = "Clear-Site-Data: \"storage\"\r\n".into();
                 ("application/json", "{}".into())
             }
             ("GET", HEALTH | ALIVE) => return Ok(self.health(r)),
@@ -1267,17 +1292,19 @@ impl Web {
             }
             ("GET", "/api/export") => {
                 let (kind, body) = self.export(r, &self.person(r)?)?;
-                return Ok(Response { status: "200 OK", kind, body, cookie, headers: String::new() });
+                let headers = attachment(&format!("{}.{}", value("name")?, value("format")?));
+                return Ok(Response { status: "200 OK", kind, body, cookie, headers });
             }
             ("GET", "/api/aussortiert.xlsx") => {
                 let (_, db) = self.loader(&self.person(r)?)?;
                 let (rows, _) = set_aside(value("tabelle")?, 1_000_000, &db);
                 let body = export::aside_xlsx(&rows).map_err(|e| ("500 Internal Server Error", e))?;
-                return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers: String::new() });
+                return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers: attachment("aussortiert.xlsx") });
             }
             ("GET", "/api/vorlage") => {
                 let body = self.form(r, &self.person(r)?)?;
-                return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers: String::new() });
+                let headers = attachment(&format!("{}.xlsx", value("name")?));
+                return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers });
             }
             _ => {
                 let person = self.person(r)?;
@@ -1289,7 +1316,11 @@ impl Web {
             }
         };
         let body = String::into_bytes(body);
-        Ok(Response { status: "200 OK", kind, body, cookie, headers: String::new() })
+        Ok(Response { status: "200 OK", kind, body, cookie, headers })
+    }
+
+    fn secure(&self) -> &'static str {
+        if self.tls.is_some() { "; Secure" } else { "" }
     }
 
     /// Send somebody to the provider of the company, or let them in when they come back.
@@ -1300,9 +1331,10 @@ impl Web {
         let c = self.company().map_err(Failed::Unknown)?.ok_or_else(nobody)?;
         let Way::OpenId(o) = &c.way else { return Err(nobody()) };
         let name = format!("{}_weg", self.cookie());
-        let secure = if self.tls.is_some() { "; Secure" } else { "" };
+        // Browsers take the name that it has with encryption only for the whole server.
+        let (secure, path) = (self.secure(), if self.tls.is_some() { "/" } else { "/anmeldung" });
         // The browser comes back from another page, and would not bring a strict cookie along.
-        let keep = |value: &str, seconds: u32| format!("Set-Cookie: {name}={value}; Path=/anmeldung; HttpOnly; SameSite=Lax; Max-Age={seconds}{secure}\r\n");
+        let keep = |value: &str, seconds: u32| format!("Set-Cookie: {name}={value}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={seconds}{secure}\r\n");
         let to = |address: &str, cookie, headers: String| Response {
             status: "303 See Other", kind: "text/plain", body: Vec::new(), cookie, headers: format!("Location: {address}\r\n{headers}"),
         };
@@ -1311,7 +1343,7 @@ impl Web {
             if r.header("host") != o.page.split_once("://").map(|p| p.1) {
                 return Err(Failed::Refused(format!("öffne die Plattform unter {}, um dich mit dem Firmenkonto anzumelden", o.page)));
             }
-            let (address, browser) = self.sessions.go(&c, r.value("neu").is_some())?;
+            let (address, browser) = self.sessions.go(&c, &self.from(r), r.value("neu").is_some())?;
             if address.contains(char::is_control) {
                 return Err(Failed::Unknown("der Anbieter nennt eine falsche Adresse".into()));
             }
@@ -1751,6 +1783,12 @@ impl Web {
 
 fn file_sum(path: &std::path::Path) -> Result<String, String> {
     crate::build::file_checksum(path).map_err(|e| format!("die hochgeladene Datei ist nicht lesbar: {e}"))
+}
+
+/// Something about the server itself. Those who ask may not have signed in, so only its log says what.
+fn broken(e: String) -> Failure {
+    eprintln!("Anmeldung: {e}");
+    ("500 Internal Server Error", "die Nutzer lassen sich gerade nicht lesen. Der Grund steht im Log der Plattform. Wende dich an den Administrator".into())
 }
 
 /// What somebody who signs in may know about what went wrong. The rest is for the administrator.

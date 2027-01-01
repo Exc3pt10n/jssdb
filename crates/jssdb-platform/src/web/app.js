@@ -88,8 +88,10 @@ function card(title, button, fields, work) {
 function showLogin(again = false) {
   if (document.body.className === "anmeldung") return;
   document.body.className = "anmeldung";
-  // The next person must not find what this one saw or typed.
+  // The next person must not find what this one saw or typed. Around the page it is only hidden.
   added.clear();
+  for (const id of ["uebersichten", "berichte", "planungen", "lauf", "nutzer"]) $(id).replaceChildren();
+  $("lauf").title = "";
   card("Anmelden", "Anmelden", [["Name", "name", "username"], ["Passwort", "passwort", "current-password"]], async (values) => {
     await ask("/api/anmelden", values, true);
     document.body.className = "";
