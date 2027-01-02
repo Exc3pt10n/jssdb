@@ -72,6 +72,7 @@ fn project(name: &str) -> Folder {
     f.write("p/umrechnungen/a.sql", "SELECT kdnr AS kunde, auftrag, monat, menge FROM a_roh");
     f.write("p/sichten/s.yaml", "sicht: s\nvereint: [a]\n");
     f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [monat]\nkennzahlen: [menge]\naufriss: [kunde]\n");
+    f.write("p/berichte/quer.yaml", "bericht: quer\nsicht: s\nzeilen: [monat]\nspalten: kunde\nkennzahlen: [menge]\n");
     f.write("p/berichte/orte.yaml", "bericht: orte\nsicht: s\nzeilen: [ort]\nkennzahlen: [menge]\n");
     f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [kunde, monat]\nkennzahl: menge\nversionen: [plan]\n");
     f.ok(&["ausfuehren", "@p"]);
@@ -158,6 +159,11 @@ fn use_it(addr: SocketAddr, cookie: &str) {
     post("/api/kommentar", "merkmal=4711&merkmal=1&text=Mehr");
     let view = request(addr, "POST", "/api/ansicht", cookie, "art=bericht&seite=summe&ansicht=Erika Muster&filter=kunde&wert=4711");
     assert_eq!(view.0, "200", "{}", view.1);
+    // Her column can be named as the one to sort by, whoever put the customers there.
+    for (name, more) in [("Quer", "seite=quer"), ("Selbst quer", "seite=summe&spalte=kunde")] {
+        let view = request(addr, "POST", "/api/ansicht", cookie, &format!("art=bericht&{more}&ansicht={name}&sortiert=menge&sortspalte=4711"));
+        assert_eq!(view.0, "200", "{}", view.1);
+    }
     post("/api/kommentar", "merkmal=4712&merkmal=1&text=Abgesprochen mit Erika Muster");
     let (status, answer) = request(addr, "GET", "/api/export?name=summe&format=csv&filter=kunde&wert=4711", cookie, "");
     assert_eq!(status, "200", "{answer}");

@@ -312,6 +312,19 @@ fn views_survive_a_run_and_a_restart() {
     f.ok(&["ausfuehren", "@p", "--neu"]);
     let store = Store::open(f.0.join("p/datenbank")).unwrap();
     assert_eq!(jssdb_platform::views_of("ida", store.database()).len(), 1);
+    drop(store);
+    // An assistant with every right reads tables, but not what people keep for themselves.
+    let assistant = jssdb_platform::Assistant::new(&f.0.join("p"), None, vec!["alles".into()]).unwrap();
+    let ask = |tool: &str, sql: &str| {
+        let mut out = Vec::new();
+        let question = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {"sql": sql}}}).to_string();
+        assistant.serve(question.as_bytes(), &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert!(ask("abfrage", "SELECT COUNT(*) AS n FROM b").contains("Zeilen: 1"));
+    assert!(!ask("abfrage", "SELECT * FROM plattform_ansichten").contains("Nord"));
+    let tables = ask("tabellen", "");
+    assert!(tables.contains("b_roh") && !tables.contains("plattform_ansichten"), "{tables}");
 }
 
 #[test]

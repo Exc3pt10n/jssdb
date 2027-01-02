@@ -420,8 +420,8 @@ impl Gone {
             fate = Fate::Changed;
         }
         if table == VIEWS
-            && let (Value::Utf8(user), Value::Utf8(choice)) = (&row[0], &row[4])
-            && (self.find(USER, user).is_some() || self.chosen(choice))
+            && let (Value::Utf8(user), Value::Utf8(page), Value::Utf8(choice)) = (&row[0], &row[2], &row[4])
+            && (self.find(USER, user).is_some() || self.chosen(page, choice))
         {
             // Nobody else has any use for it, and a filter for somebody who is gone finds nothing.
             return Fate::Gone;
@@ -461,15 +461,23 @@ impl Gone {
         self.project.traits.get(self.project.base(of)).map_or(Type::TEXT, |t| t.ty).field(of, true)
     }
 
-    /// Whether a choice that somebody kept filters by a person who is gone.
-    fn chosen(&self, choice: &str) -> bool {
+    /// Whether a choice that somebody kept for a page filters by a person who is gone, or sorts by their column.
+    fn chosen(&self, page: &str, choice: &str) -> bool {
+        let named = |of: &str, v: &str| self.find(&self.same.meaning(&self.project, self.project.base(of)), v).is_some();
+        // The columns are those of the choice, or else of the report.
+        let own = self.project.reports.get(page).and_then(|r| r.column.as_ref()).map(|c| c.0.clone());
+        let across = saved::pairs(choice).into_iter().find(|(n, _)| n == "spalte").map(|(_, v)| v).or(own);
         let mut of = String::new();
         saved::pairs(choice).into_iter().any(|(n, v)| {
             if n == "filter" {
                 of = v;
                 return false;
             }
-            ["wert", "ausser", "von", "bis"].contains(&n.as_str()) && self.find(&self.same.meaning(&self.project, self.project.base(&of)), &v).is_some()
+            match n.as_str() {
+                "wert" | "ausser" | "von" | "bis" => named(&of, &v),
+                "sortspalte" => across.as_ref().is_some_and(|a| named(a, &v)),
+                _ => false,
+            }
         })
     }
 

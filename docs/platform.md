@@ -605,7 +605,7 @@ A click on a number of the report, or Enter on it, then opens the single rows of
 
 Whoever has chosen filters, columns or an order for a report or an overview can keep them under a name with `Ansicht speichern`. It then stands in the menu under `Meine Ansichten`, for this person only. To show it to somebody else, send the address.
 
-A view keeps the choice, not the numbers: whoever opens it gets today's data with today's rights. If the model no longer has what was chosen, the page says so and offers the report as it is in the model. Views without rights for their report are not shown. Somebody can keep 200. They stand in the table `plattform_ansichten`, and go when the user is deleted with [`person`](#the-data-of-one-person), as do views whose filter names a deleted person.
+A view keeps the choice, not the numbers: whoever opens it gets today's data with today's rights. If the model no longer has what was chosen, the page says so and offers the report as it is in the model. Views without rights for their report are not shown. Somebody can keep 200. They stand in the table `plattform_ansichten`, and go when the user is deleted with [`person`](#the-data-of-one-person), as do views whose filter or order names a deleted person. Whoever reads the database with SQL sees them; the read access for assistants leaves them out.
 
 ### Charts and overviews
 
@@ -1228,7 +1228,7 @@ Everybody waits only while a run is stored, and that does not take longer with m
 
 ## Users and roles
 
-Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. What they planned stays, also a draft that they never published: whoever gets the same name later finds it, so give a name to one person only. All of this works while the platform runs and holds from the next request on.
+Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. What they planned stays, also a draft that they never published and the views that they saved: whoever gets the same name later finds it, so give a name to one person only. All of this works while the platform runs and holds from the next request on.
 
 Roles belong to the model and into Git, users to one computer and not into Git:
 
