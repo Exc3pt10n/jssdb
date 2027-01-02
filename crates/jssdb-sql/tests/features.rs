@@ -4,7 +4,8 @@ mod common;
 use common::{db, names, rows, run};
 use jssdb_execution::{Backend, Limits, VectorOptions, execute};
 use jssdb_sql::compile;
-use jssdb_types::Error;
+use jssdb_storage::{Database, load_csv};
+use jssdb_types::{Error, Value};
 
 #[test]
 fn projection_aliases_and_star() {
@@ -312,6 +313,19 @@ fn joins_by_where_with_computed_sides() {
     check("SELECT t.id FROM t, u WHERE t.id <> (SELECT min(id) FROM u) AND 2 / (t.id - 1) = u.id AND w < 2", &["3"], false);
     // With a key that cannot fail, the others are conditions, which see only the rows that match.
     check("SELECT t.id, w FROM t, u WHERE t.id = u.id AND 6 / t.id = u.id * 6", &["1 1.0"], true);
+    // So does a part that concerns a third table, which may come later.
+    let mut d = Database::default();
+    for (name, rows) in [("a", "1,0\n2,6\n3,4\n"), ("b", "2,2\n3,1\n1,5\n"), ("c", "7,1\n8,2\n")] {
+        d.insert(name, load_csv(&format!("id:i64,k:i64\n{rows}")).unwrap());
+    }
+    for (from, want) in [
+        ("a, b, c WHERE a.id > b.k", [2, 1, 7]),
+        ("a, c, b WHERE a.id = b.k + 1", [2, 1, 7]),
+        ("c, a LEFT JOIN b ON a.id = b.id WHERE b.k = a.id", [2, 2, 7]),
+    ] {
+        let got = run(&d, &format!("SELECT a.id, b.k, c.id FROM {from} AND 12 / a.k = c.k * 2"));
+        assert_eq!(got.unwrap().rows, [want.map(Value::Int64)], "{from}");
+    }
     // A third table, and one that need not match.
     check("SELECT a.id, b.id, c.id FROM t a, t b, t c WHERE a.id + 1 = b.id AND b.id + 2 = c.id", &["1 2 4", "2 3 5"], true);
     check("SELECT a.id, b.id, w FROM t a LEFT JOIN u ON a.id = u.id, t b WHERE w IS NULL AND a.id + 1 = b.id", &["2 3 NULL", "4 5 NULL"], true);

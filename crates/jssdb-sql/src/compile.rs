@@ -572,16 +572,12 @@ fn late_key(conditions: &[Condition], source: usize, placed: &BTreeSet<usize>) -
     let here = |s: &usize| *s == source || placed.contains(s);
     let mut before = vec![];
     for (i, c) in conditions[..key].iter().enumerate().filter(|(_, c)| c.outer.is_none() && !c.used && !c.implied) {
-        if c.ast.has_subquery {
+        // A table that comes later has to be joined before, so that what concerns it guards the key, too.
+        let both = c.sources.contains(&source) && c.sources.len() > 1;
+        if c.ast.has_subquery || both || !c.sources.iter().all(here) {
             return None;
         }
-        // What also concerns tables that come later is checked then.
-        if c.sources.iter().all(here) {
-            if c.sources.contains(&source) && c.sources.len() > 1 {
-                return None;
-            }
-            before.push(i);
-        }
+        before.push(i);
     }
     Some((key, before))
 }
