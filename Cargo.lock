@@ -1445,6 +1445,7 @@ dependencies = [
  "jssdb-execution",
  "jssdb-hardware",
  "jssdb-jqir",
+ "jssdb-odbc",
  "jssdb-optimizer",
  "jssdb-parquet",
  "jssdb-persist",

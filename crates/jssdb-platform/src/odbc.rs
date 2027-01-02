@@ -27,8 +27,14 @@ enum Product {
     SqlServer,
     MySql,
     Oracle,
+    Db2,
     Other,
 }
+
+const ORACLE_OWN: [&str; 22] = [
+    "system", "xdb", "mdsys", "ctxsys", "wmsys", "outln", "dbsnmp", "gsmadmin_internal", "lbacsys", "olapsys", "ordsys", "orddata", "ordplugins",
+    "dvsys", "dvf", "audsys", "appqossys", "ojvmsys", "dbsfwuser", "vecsys", "sysman", "si_informtn_schema",
+];
 
 impl Product {
     fn of(name: &str) -> Product {
@@ -39,6 +45,8 @@ impl Product {
             _ if has(&["microsoft sql server", "sql server"]) => Product::SqlServer,
             _ if has(&["mysql", "mariadb"]) => Product::MySql,
             _ if has(&["oracle"]) => Product::Oracle,
+            // Such as DB2/LINUXX8664.
+            _ if name.starts_with("db2") => Product::Db2,
             _ => Product::Other,
         }
     }
@@ -50,7 +58,8 @@ impl Product {
             // Calculation views are in _SYS_BIC once they are activated.
             || self == Product::Hana && (s.starts_with("_sys") && s != "_sys_bic" || s.starts_with("sys_"))
             || self == Product::MySql && s == "mysql"
-            || self == Product::Oracle && ["system", "xdb", "mdsys", "ctxsys", "wmsys"].contains(&s.as_str())
+            || self == Product::Oracle && ORACLE_OWN.contains(&s.as_str())
+            || self == Product::Db2 && (s.starts_with("sys") || s == "nullid")
     }
 }
 
@@ -120,14 +129,27 @@ pub fn advice(address: &str) -> Option<String> {
     let keys = keys(address).ok().filter(|_| address.starts_with(PREFIX))?;
     let get = |k: &str| keys.iter().find(|(n, _)| n == k).map_or("", |(_, v)| v.as_str());
     let on = |k: &str| ["yes", "true", "1", "strict", "mandatory"].contains(&get(k).to_lowercase().as_str());
-    if on("encrypt") {
-        let blind = on("trustservercertificate") || get("sslvalidatecertificate").eq_ignore_ascii_case("false");
+    let driver = get("driver").to_lowercase();
+    let (maria, mysql) = (driver.contains("maria") || driver.contains("maodbc"), driver.contains("mysql") || driver.contains("myodbc"));
+    let (encrypted, blind) = if maria {
+        (on("forcetls") || on("sslverify"), !on("sslverify"))
+    } else if mysql {
+        let mode = get("sslmode").to_lowercase();
+        (mode == "required" || mode.starts_with("verify_"), mode == "required")
+    } else {
+        (on("encrypt"), on("trustservercertificate") || get("sslvalidatecertificate").eq_ignore_ascii_case("false"))
+    };
+    if encrypted {
         return blind.then(|| "Die Verbindung ist verschlüsselt, prüft aber nicht, ob der Server der richtige ist".into());
     }
-    let hint = if get("driver").to_lowercase().contains("hdb") {
+    let hint = if driver.contains("hdb") {
         " Für SAP HANA ergänze: encrypt=TRUE;sslValidateCertificate=TRUE"
-    } else if get("driver").to_lowercase().contains("sql server") {
+    } else if driver.contains("sql server") {
         " Für SQL Server ergänze: Encrypt=yes"
+    } else if maria {
+        " Ohne weitere Angabe ist sie es bei diesem Treiber oft nicht. Ergänze: FORCETLS=1;SSLVERIFY=1, und für eine eigene Zertifizierungsstelle SSLCA=DATEI"
+    } else if mysql {
+        " Für MySQL ergänze: SSLMODE=VERIFY_IDENTITY;SSLCA=DATEI"
     } else {
         ""
     };
@@ -187,8 +209,15 @@ impl Odbc {
             }
             Product::Oracle => run("SET TRANSACTION READ ONLY"),
             Product::MySql => {
+                // Otherwise a year, if somebody changes a table and does not finish.
+                run("SET SESSION lock_wait_timeout = 60")?;
                 run("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
                 run("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            }
+            Product::Db2 => {
+                // Otherwise it waits forever, and not every Db2 knows this.
+                let _ = run("SET CURRENT LOCK TIMEOUT 60");
+                Ok(())
             }
             Product::SqlServer | Product::Other => Ok(()),
         }
@@ -284,6 +313,8 @@ fn model_type(c: &Column, product: Product) -> Option<Type> {
             // The values have to tell.
             _ => return None,
         },
+        // The values have to tell.
+        kind::DECFLOAT => return None,
         _ => Type::TEXT,
     })
 }
@@ -301,7 +332,7 @@ fn plain(text: String, c: &Column) -> String {
         }
         kind::WITH_OFFSET => utc(&text).unwrap_or(text),
         // CHAR, filled up with blanks that have no meaning.
-        1 | -8 => text.trim_end_matches(' ').into(),
+        1 | -8 | kind::GRAPHIC => text.trim_end_matches(' ').into(),
         _ => text,
     }
 }
@@ -338,8 +369,15 @@ impl Connection for Odbc {
     fn tables(&mut self) -> Result<Vec<(String, Option<u64>)>, String> {
         // The catalog function knows tables and views, but may leave out calculation views.
         let hana = "SELECT NULL, SCHEMA_NAME, TABLE_NAME FROM SYS.TABLES UNION ALL SELECT NULL, SCHEMA_NAME, VIEW_NAME FROM SYS.VIEWS";
+        // The driver of MySQL leaves out all databases but the one in the address.
+        let mysql = "SELECT TABLE_SCHEMA, NULL, TABLE_NAME FROM information_schema.TABLES";
+        let own = match self.product {
+            Product::Hana => Some(hana),
+            Product::MySql => Some(mysql),
+            _ => None,
+        };
         let mut rows = Vec::new();
-        if self.product == Product::Hana && let Ok(s) = self.connection.query(hana, QUERY_SECONDS, 0) {
+        if let Some(sql) = own && let Ok(s) = self.connection.query(sql, QUERY_SECONDS, 0) {
             s.read(usize::MAX, &mut |r| rows.push(r)).map_err(message)?;
         } else {
             rows = self.connection.tables().map_err(message)?;
@@ -404,7 +442,16 @@ impl Connection for Odbc {
         let columns = self.columns_of(&sql)?.iter().map(|c| (c.name.clone(), model_type(c, self.product))).collect();
         // Not every driver knows, and then the values have to tell.
         let key = self.connection.primary_key(catalog.as_deref(), schema.as_deref(), &name).unwrap_or_default();
-        Ok(Described { sql, columns, key: key.iter().filter_map(|r| text(r, 3)).collect() })
+        let mut key: Vec<_> = key.iter().filter_map(|r| text(r, 3)).collect();
+        // The driver of MariaDB finds none in MySQL 8 and later.
+        if key.is_empty() && of_catalog && let Some(c) = &catalog && ![c, &name].iter().any(|n| n.contains(['\'', '\\'])) {
+            let sql = format!("SELECT COLUMN_NAME FROM information_schema.STATISTICS \
+                               WHERE TABLE_SCHEMA = '{c}' AND TABLE_NAME = '{name}' AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX");
+            if let Ok(s) = self.connection.query(&sql, 60, 0) {
+                s.read(usize::MAX, &mut |r| key.extend(text(&r, 0))).map_err(message)?;
+            }
+        }
+        Ok(Described { sql, columns, key })
     }
 
     fn headings(&mut self, sql: &str) -> Result<Vec<String>, (Option<usize>, String)> {
@@ -415,7 +462,7 @@ impl Connection for Odbc {
         let columns = self.columns_of(sql)?;
         // A missing column is told by whoever reads it.
         let Some(c) = columns.iter().find(|c| c.name == column) else { return Ok(()) };
-        let number = matches!(c.kind, kind::DECIMAL | kind::NUMERIC);
+        let number = matches!(c.kind, kind::DECIMAL | kind::NUMERIC | kind::DECFLOAT);
         if number || model_type(c, self.product).is_some_and(|t| t != Type::TEXT && t != Type::BOOL) {
             return Ok(());
         }
@@ -460,6 +507,12 @@ mod tests {
         }
         assert!(advice("odbc:Driver={HDBODBC};ServerNode=db").unwrap().contains("encrypt=TRUE"));
         assert_eq!(advice("odbc:Driver={ODBC Driver 18 for SQL Server};Server=db;Encrypt=yes"), None);
+        assert!(advice("odbc:Driver={MariaDB Unicode};Server=db").unwrap().contains("FORCETLS=1"));
+        assert!(advice("odbc:Driver={MariaDB Unicode};Server=db;FORCETLS=1").unwrap().contains("prüft aber nicht"));
+        assert_eq!(advice("odbc:Driver={MariaDB Unicode};Server=db;FORCETLS=1;SSLVERIFY=1"), None);
+        assert!(advice("odbc:Driver={MySQL ODBC 9.7 Unicode Driver};Server=db").unwrap().contains("SSLMODE="));
+        assert!(advice("odbc:Driver={MySQL ODBC 9.7 Unicode Driver};Server=db;SSLMODE=REQUIRED").unwrap().contains("prüft aber nicht"));
+        assert_eq!(advice("odbc:Driver={MySQL ODBC 9.7 Unicode Driver};Server=db;SSLMODE=VERIFY_IDENTITY"), None);
     }
 
     #[test]
@@ -487,6 +540,8 @@ mod tests {
         assert_eq!(literal("2027-01-31 10:00:00.123456", Product::Hana), "TO_TIMESTAMP('2027-01-31 10:00:00.123456')");
         assert!(single("SELECT * FROM \"_SYS_BIC\".\"a.b/CV_X\"(PLACEHOLDER.\"$$P_JAHR$$\" => '2027') WHERE \"X\" = 1").is_ok());
         assert!(!Product::of("HDB").is_own("_SYS_BIC") && Product::of("HDB").is_own("_SYS_REPO"));
+        assert!(Product::of("DB2/LINUXX8664").is_own("SYSCAT") && !Product::of("DB2/LINUXX8664").is_own("DB2INST1"));
+        assert!(Product::of("Oracle").is_own("AUDSYS") && !Product::of("Oracle").is_own("VERTRIEB"));
         assert_eq!(parts("\"a.b\".[c d]"), ["a.b", "c d"]);
     }
 }

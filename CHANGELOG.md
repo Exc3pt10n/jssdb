@@ -31,6 +31,7 @@ Noch in Arbeit.
 - `vorschlag` nimmt alle Blätter einer Arbeitsmappe mit denselben Spalten auf einmal auf, auch ein Blatt, das später dazukommt. Zeilen, die in zwei Blättern stehen, zählen nur einmal, und weitere Blätter werden genannt.
 - `vorschau` und `ausfuehren` warnen, wenn zwei Blätter oder zwei Tabellen einer Sicht dieselben Zeilen enthalten, und nennen die Summen, die doppelt zählen.
 - `vorschlag` fragt nach Nummern, die sich nur in Groß- und Kleinschreibung unterscheiden.
+- MySQL als Quelle, geprüft mit den Versionen 8.0, 8.4 und 9.7 und den ODBC-Treibern von MySQL und MariaDB. Der Primärschlüssel wird jetzt auch mit dem MariaDB-Treiber erkannt, und `quelle` sagt, was für eine verschlüsselte Verbindung in die Adresse gehört.
 
 **Besser**
 
@@ -43,6 +44,8 @@ Noch in Arbeit.
 - Kacheln zeigen auch bei großen Zahlen Nachkommastellen, wenn das Modell `nachkommastellen` nennt.
 - Gibt es Zeilen, aber nichts zu zählen, steht dort 0 statt einer leeren Zelle, auch bei Quoten daraus.
 - Programme, die über PostgreSQL verbunden sind, können Dezimalzahlen auch als `6E-8` übergeben, wie es Python bei sehr kleinen tut. Bisher kam eine Fehlermeldung.
+- Spalten mit Binärdaten aus Datenbanken kommen mit jedem ODBC-Treiber als Text wie `00FF10` an. Mit dem von MariaDB brach das Laden ab oder der Text war falsch.
+- Ist eine Tabelle in MySQL oder MariaDB gesperrt, endet ein Lauf nach einer Minute mit einer Meldung, statt zu warten.
 
 ## 0.2.0
 
