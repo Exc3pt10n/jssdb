@@ -6,6 +6,7 @@
 //! on rows that are selected and non-null, which matches row-at-a-time semantics.
 
 mod compact;
+mod filter;
 mod group;
 mod join;
 mod keyset;
@@ -424,12 +425,18 @@ impl<'a> Eval<'_, 'a> {
                 self.arith(*op, a, b)?
             }
             Expr::Compare(op, a, b) => {
+                if let (Expr::Column(a), Expr::Column(b)) = (&**a, &**b) {
+                    let (a, b) = (&self.batch.cols[*a], &self.batch.cols[*b]);
+                    if let Some(bits) = filter::alike(*op, a, b, n, self.simd) {
+                        return Ok(Vector { data: Data::Bool(bits.into()), valid: both_valid(a.valid.clone(), b.valid.clone()) });
+                    }
+                }
                 let (a, b) = (self.eval(a)?, self.eval(b)?);
                 let bits = self.compare(*op, &a.data, &b.data);
                 Vector { data: Data::Bool(bits.into()), valid: both_valid(a.valid, b.valid) }
             }
             Expr::And(a, b) => self.kleene(self.eval(a)?, self.eval(b)?, false),
-            Expr::Or(a, b) => self.kleene(self.eval(a)?, self.eval(b)?, true),
+            Expr::Or(a, b) => if let Some(v) = self.among(e)? { v } else { self.kleene(self.eval(a)?, self.eval(b)?, true) },
             Expr::Not(a) => {
                 let a = self.eval(a)?;
                 let bits = zip(self.bools(&a), &ones(n), |x, all| !x & all);
@@ -1366,7 +1373,7 @@ impl<'a> Pipeline<'a> {
         let Some(op) = self.ops.get(at) else { return sink(b) };
         let ev = Eval { batch: &b, sel: &b.sel, simd: o.simd };
         match op {
-            Op::Filter(p) => if b.keep(p, o.simd)? { self.apply_to_few(at + 1, b, o, cancel, sink) } else { Ok(()) },
+            Op::Filter(p) => if b.sieve(p, o.simd)? { self.apply_to_few(at + 1, b, o, cancel, sink) } else { Ok(()) },
             Op::Project(exprs) => {
                 let one = |e: &Option<&'a Expr>| match e {
                     None => Ok(Vector { data: Data::Unused, valid: None }),
