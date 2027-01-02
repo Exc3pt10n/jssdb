@@ -228,6 +228,7 @@ mkdir -p /srv/neu "/tmp/later/$later"
 cp -r /tmp/new/. "/tmp/later/$later/" && mv "/tmp/later/$later/bin/jssdb" "/tmp/later/$later/bin/real"
 cat > "/tmp/later/$later/bin/jssdb" << 'END'
 #!/bin/sh
+[ "$1" = version ] && [ -e /srv/neu/langsam ] && touch /srv/neu/dabei && sleep 61
 [ "$1" = version ] && echo 'jssdb 9.9.7 (0123456789, 2027-01-01) x86_64' && exit
 exec "$(dirname "$(readlink -f "$0")")/real" "$@"
 END
@@ -252,6 +253,15 @@ runuser -u jssdb -- bash -c 'cd /var/lib/jssdb-update/anfrage && mkdir neu && ln
 ok 'a folder with links instead of a note' settled fehler 'passt nicht zu seiner Prüfsumme'
 ok 'nothing behind the links is gone' grep -q mine /root/kept/file
 (cd /srv/neu && sha256sum ./*.tar.gz | sed 's|\./||' > SHA256SUMS)
+touch /srv/neu/langsam
+ok 'it is asked for while the new version is slow' has 'ist angefordert' "$(ask)"
+for _ in $(seq 60); do [[ ! -e /srv/neu/dabei ]] || break; sleep 0.5; done
+ok 'the update is at work' test -e /srv/neu/dabei
+systemctl stop jssdb-update.service
+rm /srv/neu/langsam /srv/neu/dabei
+ok 'an update that is stopped does not say it is done' settled fehler 'wurde unterbrochen'
+ok 'and has changed nothing' test "$(version)" == "$new"
+ok 'both projects still run' bash -c 'systemctl is-active jssdb@verkauf jssdb@zwei'
 ok 'it is asked for again' has 'ist angefordert' "$(ask)"
 ok 'the update works' settled fertig 'Aktualisiert: jssdb 9.9.7'
 ok 'the new version is there' test "$(version)" == 9.9.7-0123456789

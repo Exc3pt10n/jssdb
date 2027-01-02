@@ -238,6 +238,8 @@ update() { # [--auf-anfrage] [FOLDER]
   exec 8> /run/jssdb-update.lock
   flock -n 8 || fehler "Ein Update läuft gerade"
   trap 'update_ende $?' EXIT
+  # Without this the trap above gets the status of the last command that ended, mostly 0, and would report success.
+  trap 'letzter_fehler="Das Update wurde unterbrochen. Auf dem Server zeigt jssdb-server stand, was zu tun ist"; exit 143' TERM HUP INT
   melde laeuft
   # Beside the versions, because programs may not start everywhere. Names with a dot are no versions.
   rm -rf "$programme"/.update.*
@@ -273,6 +275,7 @@ update() { # [--auf-anfrage] [FOLDER]
 }
 update_ende() { # CODE
   trap - EXIT
+  trap '' TERM HUP INT
   if [[ $1 == 0 ]]; then
     melde fertig "$ergebnis"
   else

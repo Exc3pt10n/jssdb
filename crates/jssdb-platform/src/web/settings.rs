@@ -20,7 +20,7 @@ use crate::updates::{State, Updates};
 use crate::users::guarded;
 use crate::web_client::harmless;
 use std::collections::BTreeMap;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
@@ -124,8 +124,14 @@ fn hosts(a: &Access) -> Vec<String> {
 /// Addresses that every network has for itself. In a cloud, a server gets its own credentials there.
 fn is_link_local(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local()) || v6.segments()[..2] == [0xfd00, 0xec2],
+        // The second one is Alibaba's.
+        IpAddr::V4(v4) => v4.is_link_local() || v4.octets() == [100, 100, 100, 200],
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // An address of version 4 can stand in one of version 6, as such or for a gateway (NAT64).
+            let inner = v6.to_ipv4_mapped().or((s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]).then(|| Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]))));
+            v6.is_unicast_link_local() || inner.is_some_and(|v4| is_link_local(v4.into())) || s[..2] == [0xfd00, 0xec2]
+        }
     }
 }
 
@@ -391,7 +397,8 @@ mod tests {
 
     #[test]
     fn nobody_fetches_the_credentials_of_the_server() {
-        for a in ["rest:http://169.254.169.254/latest/meta-data", "influxdb:http://169.254.1.1:8086/x", "rest:http://[fe80::1]/x", "rest:http://[::ffff:169.254.169.254]/x", "rest:http://[fd00:ec2::254]/x"] {
+        for a in ["rest:http://169.254.169.254/latest/meta-data", "influxdb:http://169.254.1.1:8086/x", "rest:http://[fe80::1]/x", "rest:http://[::ffff:169.254.169.254]/x", "rest:http://[fd00:ec2::254]/x",
+            "rest:http://[64:ff9b::a9fe:a9fe]/x", "rest:http://100.100.100.200/x"] {
             assert!(refuse_own_credentials(&access(a, None)).is_err(), "{a}");
         }
         assert!(refuse_own_credentials(&access("rest:https://127.0.0.1/x", Some("oauth http://169.254.169.254/t"))).is_err());
