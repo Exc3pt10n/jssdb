@@ -10,7 +10,7 @@ mod validate;
 
 pub use binary::{decode, encode};
 pub use text::{parse, print};
-pub use longfn::LongFn;
+pub use longfn::{LongFn, LongResult};
 pub use textfn::{Like, MAX_PAD, MAX_REGEXES, Replace, Slots, TextFn, lower, pad, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
@@ -309,6 +309,8 @@ pub enum AggFunc {
     Squares,
     /// Of i64 or f64: a value or what lies between two at some place of the sorted values.
     Quantile(Share),
+    /// Of texts that stand for decimals with more than 18 digits, and gives such a text. Only the whole sum can overflow.
+    LongSum,
 }
 
 impl AggFunc {
@@ -324,6 +326,7 @@ impl AggFunc {
             AggFunc::Squares => "squares",
             AggFunc::Quantile(s) if s.between => "quantile-between",
             AggFunc::Quantile(_) => "quantile",
+            AggFunc::LongSum => "long-sum",
         }
     }
     /// One of `ALL`.
@@ -340,6 +343,7 @@ impl AggFunc {
             AggFunc::Squares => 4,
             AggFunc::Quantile(Share { between: false, .. }) => 5,
             AggFunc::Quantile(_) => 6,
+            AggFunc::LongSum => 7,
         }
     }
 }

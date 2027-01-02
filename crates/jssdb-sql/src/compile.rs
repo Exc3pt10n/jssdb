@@ -2419,6 +2419,16 @@ impl Compiler<'_> {
                 let ty = bound[0].ty.expect("typed");
                 Ok(add(func, bound.into_iter().map(|b| b.expr).collect(), ty))
             }
+            Func::Avg if let [x] = &*bound && is_long(x) => {
+                let x = bound.remove(0);
+                let count = add(Func::Plain(AggFunc::Count), vec![x.expr.clone()], Type::Int64);
+                let sum = add(Func::Plain(AggFunc::LongSum), vec![x.expr], x.ty.expect("typed"));
+                arith(pos, ArithOp::Div, to_f64(sum), to_f64(count))
+            }
+            Func::Plain(AggFunc::Sum) if let [x] = &*bound && is_long(x) => {
+                let x = bound.remove(0);
+                Ok(add(Func::Plain(AggFunc::LongSum), vec![x.expr], x.ty.expect("typed")))
+            }
             _ => self.aggregate_of(pos, func, bound.pop(), &mut |f, arg, ty| add(f, arg.into_iter().collect(), ty)),
         }
     }

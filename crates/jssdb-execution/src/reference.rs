@@ -4,7 +4,7 @@ use crate::memory::{Held, Memory, heap, row_bytes};
 use crate::sort_rows;
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Edge, Expr, Frame, FrameFunc, FrameUnit, JoinKind, Node, SortKey, WindowFunc, Windowed, node_width};
 use jssdb_storage::Database;
-use jssdb_types::{Cancel, Error, ExactSum, Result, Value, WideMoments, canonical_f64, to_text};
+use jssdb_types::{Cancel, Error, ExactSum, Result, Value, WideMoments, canonical_f64, long, to_text};
 use std::collections::BTreeMap;
 
 type Row = Vec<Value>;
@@ -403,6 +403,17 @@ fn finish(func: AggFunc, vals: Vec<Value>) -> Result<Value> {
                 }
                 (v, _) => canonical(v.clone()),
             }
+        }
+        AggFunc::LongSum => {
+            // In two parts, because a part of the sum may need more than 128 bits.
+            let (mut high, mut low) = (0i128, 0i128);
+            for v in vals {
+                let Value::Utf8(s) = v else { unreachable!("validated aggregate") };
+                let v = long::value(&s)?;
+                (high, low) = (high + (v >> 64), low + (v & i128::from(u64::MAX)));
+            }
+            let sum = (high + (low >> 64)).checked_mul(1 << 64).and_then(|s| s.checked_add(low & i128::from(u64::MAX)));
+            Value::Utf8(long::encode(long::checked(sum.ok_or(Error::Overflow)?)?))
         }
         _ if matches!(vals[0], Value::Float64(_)) => {
             let mut s = ExactSum::new();

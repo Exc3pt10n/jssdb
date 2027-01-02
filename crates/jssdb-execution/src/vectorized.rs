@@ -11,6 +11,7 @@ mod keyset;
 mod pack;
 mod sort;
 mod spill;
+mod longs;
 mod states;
 mod stream;
 mod values;
@@ -31,6 +32,7 @@ use jssdb_types::{
 };
 use join::JoinTable;
 use keyset::KeySet;
+use longs::LongSums;
 use sort::Top;
 use values::Values;
 use stream::{Input, Window};
@@ -578,12 +580,7 @@ impl<'a> Eval<'_, 'a> {
 
     fn long(&self, f: LongFn, args: &[Vector<'a>]) -> Result<Vector<'a>> {
         let valid = args.iter().fold(None, |all, a| both_valid(all, a.valid.clone()));
-        let mut row = Vec::new();
-        self.collect(f.output(), &active(self.sel, &valid), |i| {
-            row.clear();
-            row.extend(args.iter().map(|a| a.value(i)));
-            f.apply(&row)
-        })
+        Ok(Vector { data: longs::apply(f, args, &active(self.sel, &valid), self.batch.len)?, valid })
     }
 
     /// The values of `get` for the rows in `some`, which gives NULL for the others.
@@ -1932,6 +1929,8 @@ struct Total {
     exact: ExactSum,
     best: Value,
     squares: (Moments, Option<Box<WideMoments>>),
+    /// Of one group.
+    longs: LongSums,
     values: Option<Values>,
 }
 
@@ -1944,6 +1943,7 @@ impl<'a> Totals<'a> {
             exact: ExactSum::new(),
             best: Value::Null,
             squares: Default::default(),
+            longs: LongSums::one(),
             values: if let AggFunc::Quantile(share) = a.func { Some(Values::new(share, *float, false)) } else { None },
         };
         let states = aggs.iter().zip(floats).map(state).collect();
@@ -1970,6 +1970,7 @@ impl<'a> Totals<'a> {
                     });
                     all.unwrap_or_else(|| s.squares.0.finish()).map_or(Value::Null, Value::Float64)
                 }
+                AggFunc::LongSum => s.longs.finish(self.cancel)?.value(0),
                 AggFunc::Quantile(_) => s.values.expect("made for it").finish(&mut self.held, self.cancel)?.value(0),
             })
         };
@@ -2013,6 +2014,7 @@ impl<'a> Partial<'a> for Totals<'a> {
                         _ => unreachable!("validated aggregate"),
                     }
                 }
+                (AggFunc::LongSum, d) => s.longs.update(d, &live, |_| 0)?,
                 (AggFunc::Quantile(_), d) => {
                     let values = s.values.as_mut().expect("made for it");
                     values.reserve(n as usize, &mut self.held)?;
@@ -2043,6 +2045,7 @@ impl Totals<'_> {
             }
             s.exact.merge(&o.exact);
             merge_best(&mut s.best, a.func, o.best);
+            s.longs.merge(0, &o.longs, 0);
             if !s.squares.0.merge(&o.squares.0) {
                 s.squares.1.get_or_insert_default().merge_narrow(&o.squares.0);
             }

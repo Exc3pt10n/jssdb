@@ -144,6 +144,7 @@ impl Checker<'_> {
                                 (AggFunc::Sum, DataType::Bool | DataType::Utf8) => {
                                     return bad(format!("cannot sum {ty}"));
                                 }
+                                (AggFunc::LongSum, ty) if ty != DataType::Utf8 => return bad(format!("{} needs decimals as texts, found {ty}", f.name())),
                                 (AggFunc::Squares | AggFunc::Quantile(_), DataType::Bool | DataType::Utf8) => {
                                     return bad(format!("{} needs numbers, found {ty}", f.name()));
                                 }

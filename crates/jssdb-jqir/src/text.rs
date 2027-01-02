@@ -263,6 +263,7 @@ fn aggregate(s: &Sexp) -> Result<Aggregate> {
     };
     let func = match func.atom()? {
         "squares" => AggFunc::Squares,
+        "long-sum" => AggFunc::LongSum,
         f => match AggFunc::parse(f) {
             Some(f) => f,
             None => return err(format!("unknown aggregate '{f}'")),

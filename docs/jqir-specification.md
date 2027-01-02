@@ -31,10 +31,11 @@ left rows with a match, once each, and an anti join those without; both have onl
 condition may be left out. It refers to the left and then the right columns and is evaluated for all pairs
 with equal keys, so an error in it counts even if another pair matches.
 
-The aggregates are `count`, `sum`, `min`, `max`, `squares` and quantiles. All pass over NULL, and all but `count` are NULL if nothing is left. `("q" squares EXPR)` of an i64 or f64 adds up
+The aggregates are `count`, `sum`, `min`, `max`, `squares`, quantiles and `long-sum`. All pass over NULL, and all but `count` are NULL if nothing is left. `("q" squares EXPR)` of an i64 or f64 adds up
 the squared distances of the values from their mean and gives an f64: the exact result, rounded once, and NaN if a value is NaN or infinite. `("m" quantile EXPR PART WHOLE)` gives the first of the
 sorted values up to which at least the share `PART / WHOLE` of them lies, and `quantile-between`, only for an f64, goes that part of the way from the first to the last value and interpolates between
-the two values there. NaN is the largest value. These last three are not window functions.
+the two values there. NaN is the largest value. `long-sum` adds up [decimals with more than 18 digits](#expressions), and only the whole sum
+can overflow. Window functions are only the first four.
 
 A window splits its input into partitions of rows that agree in the given columns, NULLs being equal, and sorts each by
 the keys, with ties broken as below. Rows with equal keys are peers. The functions are `row-number`, `rank`,
@@ -61,7 +62,7 @@ returns the same rows whatever the physical order.
 Dates, timestamps and decimals are i64 in a plan, see [SQL](sql.md#rules).
 
 [Decimals with more than 18 digits](storage-design.md#decimals-with-more-than-18-digits) are texts, and these functions compute with them: `(long I64)`, `(long-to-i64 L)`, `(long-to-f64 L SCALE)`,
-`(long-from-f64 F64 SCALE)`, `(long-up L N)` and `(long-down L N)` with `N` digits more or fewer, `(long-add L L)`, `long-sub`, `long-mul`, `(long-part L N)` with `N` from 0 to 3 and `(long-join A B C D)` for sums,
+`(long-from-f64 F64 SCALE)`, `(long-up L N)` and `(long-down L N)` with `N` digits more or fewer, `(long-add L L)`, `long-sub`, `long-mul`, `(long-part L N)` with `N` from 0 to 3 and `(long-join A B C D)` for sums over windows,
 `(long-to-text L SCALE)`, `(text-to-long EXPR SCALE)` and `(try-text-to-long EXPR SCALE)`. `(long-up-to-limit L N)` is for comparisons: where `long-up` would overflow, it gives a value beyond all others.
 Any other overflow is an error, and so is a text that stands for no such number.
 

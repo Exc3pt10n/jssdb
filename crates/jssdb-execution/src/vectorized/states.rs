@@ -1,5 +1,6 @@
 //! What an aggregate keeps for each group.
 
+use super::longs::LongSums;
 use super::values::Values;
 use super::*;
 use crate::memory::heap;
@@ -16,6 +17,7 @@ pub(super) enum GroupState {
     Best(AggFunc, Vec<Value>, usize),
     Squares(Squares),
     Values(Values),
+    Longs(LongSums),
 }
 
 /// Distances from the mean. Nearly all numbers of a group are similar enough for the small form, and the rest is stored apart.
@@ -212,6 +214,7 @@ impl GroupState {
             AggFunc::Sum if float => GroupState::SumFloat(FloatSums::new(simd)),
             AggFunc::Sum => GroupState::SumInt(IntSums::default()),
             AggFunc::Squares => GroupState::Squares(Squares::default()),
+            AggFunc::LongSum => GroupState::Longs(LongSums::default()),
             AggFunc::Quantile(share) => GroupState::Values(Values::new(share, float, true)),
             func if float || arg == Some(DataType::Int64) => {
                 GroupState::BestNumber { func, float, best: vec![], some: vec![] }
@@ -226,6 +229,7 @@ impl GroupState {
             (AggFunc::Count, _) => 8,
             (AggFunc::Sum, Some(DataType::Float64)) => size_of::<(f64, f64)>() + 1,
             (AggFunc::Squares, _) => size_of::<Moments>(),
+            (AggFunc::LongSum, _) => LongSums::WIDTH,
             // As if each group had one value, since there are at least as many rows as groups.
             (AggFunc::Quantile(_), _) => Values::WIDTH,
             (_, Some(DataType::Utf8 | DataType::Bool)) => size_of::<Value>(),
@@ -251,6 +255,7 @@ impl GroupState {
             GroupState::Best(_, v, _) => v.push(Value::Null),
             GroupState::Squares(s) => s.groups.push(Moments::default()),
             GroupState::Values(v) => v.push(),
+            GroupState::Longs(s) => s.push(),
         }
     }
 
@@ -268,6 +273,7 @@ impl GroupState {
             GroupState::Best(_, v, _) => reserve(v, groups, held),
             GroupState::Squares(s) => reserve(&mut s.groups, groups, held),
             GroupState::Values(_) => Ok(()),
+            GroupState::Longs(s) => s.reserve(groups, held),
         }
     }
 
@@ -299,10 +305,11 @@ impl GroupState {
             GroupState::Best(_, v, text) => array(v) + text,
             GroupState::Squares(s) => array(&s.groups) + s.others.len() * (size_of::<WideMoments>() + 32),
             GroupState::Values(v) => v.bytes(),
+            GroupState::Longs(s) => s.bytes(),
         }
     }
 
-    pub(super) fn update(&mut self, arg: Option<&Vector>, live: &[u64], ids: &[u32]) {
+    pub(super) fn update(&mut self, arg: Option<&Vector>, live: &[u64], ids: &[u32]) -> Result<()> {
         let g = |i: usize| ids[i] as usize;
         match (self, arg.map(|v| &v.data)) {
             (GroupState::Count(c), _) => k::for_each_set(live, |i| c[g(i)] += 1),
@@ -341,6 +348,7 @@ impl GroupState {
                 _ => unreachable!("validated aggregate"),
             },
             (GroupState::Values(v), Some(d)) => v.update(d, live, ids),
+            (GroupState::Longs(s), Some(d)) => s.update(d, live, g)?,
             (GroupState::Best(f, b, text), _) => {
                 let v = arg.expect("min/max have an argument");
                 k::for_each_set(live, |i| {
@@ -352,6 +360,7 @@ impl GroupState {
             }
             _ => unreachable!("sum has an argument"),
         }
+        Ok(())
     }
 
     /// Fold group `g` of `other` into group `id`.
@@ -379,6 +388,7 @@ impl GroupState {
             }
             (GroupState::Squares(a), GroupState::Squares(b)) => a.merge(id, b, g),
             (GroupState::Values(a), GroupState::Values(b)) => a.merge(id, b, g),
+            (GroupState::Longs(a), GroupState::Longs(b)) => a.merge(id, b, g),
             _ => unreachable!("workers share one plan"),
         }
     }
@@ -423,6 +433,7 @@ impl GroupState {
                 Vector { data: Data::F64(out.into()), valid: valid(&some) }
             }
             GroupState::Values(v) => v.finish(held, cancel)?,
+            GroupState::Longs(s) => s.finish(cancel)?,
             GroupState::Best(_, b, _) => long_column(ty, b.into_iter().map(canonical), cancel)?,
         })
     }
@@ -449,7 +460,7 @@ mod tests {
                     let mut s = GroupState::SumInt(IntSums::default());
                     s.push();
                     let v = Vector { data: Data::I64(values.to_vec().into()), valid: None };
-                    s.update(Some(&v), &ones(values.len()), &vec![0; values.len()]);
+                    s.update(Some(&v), &ones(values.len()), &vec![0; values.len()]).unwrap();
                     s
                 };
                 let mut all = sum(&values[..cut]);

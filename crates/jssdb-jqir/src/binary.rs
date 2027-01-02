@@ -381,6 +381,7 @@ impl Reader<'_> {
                     let name = r.text()?;
                     let func = match r.byte()? {
                         4 => AggFunc::Squares,
+                        7 => AggFunc::LongSum,
                         tag @ (5 | 6) => {
                             let mut number = || i64::try_from(r.uint()?).or_else(|_| err("a share is too large"));
                             AggFunc::Quantile(Share { part: number()?, whole: number()?, between: tag == 6 })

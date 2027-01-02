@@ -642,8 +642,8 @@ impl<'a> Groups<'a> {
         self.locate(kv, sel, &mut ids);
         for (state, arg) in self.states.iter_mut().zip(args) {
             match arg {
-                None => state.update(None, sel, &ids),
-                Some(v) => state.update(Some(v), &active(sel, &v.valid), &ids),
+                None => state.update(None, sel, &ids)?,
+                Some(v) => state.update(Some(v), &active(sel, &v.valid), &ids)?,
             }
         }
         self.ids = ids;
