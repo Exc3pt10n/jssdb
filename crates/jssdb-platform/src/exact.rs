@@ -44,7 +44,8 @@ fn is_lost(number: &str) -> bool {
     let Some(float) = number.parse::<f64>().ok().filter(|f| f.is_finite()) else { return false };
     let Some(own) = parts(number) else { return false };
     let is = |text: String| parts(&text).is_some_and(|p| (p.0, &p.2, p.3) == (own.0, &own.2, own.3));
-    if is(float.to_string()) {
+    // As serde_json writes it, because that is what is stored. Between two equally short ones Rust itself takes another.
+    if Number::from_f64(float).is_some_and(|n| is(n.to_string())) {
         return false;
     }
     // Some programs write all the digits that a float has: 1.1 as 1.1000000000000001. Nobody meant those.
@@ -116,7 +117,7 @@ mod tests {
         assert_eq!(read(r#"{"a": 1234567890123456.78, "b":[12345678901234567890123 ,-99999999999999.991]}"#),
             r#"{"a":"1234567890123456.78","b":["12345678901234567890123","-99999999999999.991"]}"#);
         // Also where little is left of it, and where only a float was written with all its digits.
-        for lost in ["2026000000000000000001", "500123456789012.03", "0.123456789012345678", "1000000000000000000000.5"] {
+        for lost in ["2026000000000000000001", "500123456789012.03", "232762829599804.63", "266451428128123.63", "0.123456789012345678", "1000000000000000000000.5"] {
             assert_eq!(read(lost), format!("\"{lost}\""));
         }
         for float in ["0.78872335113551317", "-0.1000000000000000055511151231257827", "0.10000000000000000", "1.4999999999999999e-7"] {
