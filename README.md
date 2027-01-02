@@ -145,13 +145,12 @@ How to report a vulnerability in confidence: [SECURITY.md](SECURITY.md).
 
 Copyright (C) 2026 Sebastian Jansen
 
-JSSDB is dual-licensed:
+JSSDB is free software under the [GNU Affero General Public License, version 3 only](LICENSE)
+(`AGPL-3.0-only`). You may use it in a company, too. If you distribute JSSDB, or let users interact with a modified
+version over a network, you must offer them the corresponding source code under the same license.
 
-- **Open source**: the [GNU Affero General Public License, version 3 only](LICENSE)
-  (`AGPL-3.0-only`). If you distribute JSSDB, or let users interact with a modified version over a
-  network, you must offer them the corresponding source code under the same license.
-- **Commercial**: a separate license for uses that do not fit the AGPL. Contact:
-  [kontakt@jansesoft.de](mailto:kontakt@jansesoft.de).
+**Consulting** on JSSDB is available: [kontakt@jansesoft.de](mailto:kontakt@jansesoft.de).
 
-The third-party crates listed in `Cargo.lock` keep their own licenses. For contributions see
+The third-party crates listed in `Cargo.lock` keep their own licenses. Their notices are in `Lizenzen-Dritter.txt`
+in every package. For contributions see
 [CONTRIBUTING.md](CONTRIBUTING.md).
