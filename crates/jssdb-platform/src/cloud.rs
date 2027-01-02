@@ -8,7 +8,7 @@ use crate::disk::Reason;
 use crate::http;
 use crate::source::fits;
 use crate::stream::Parts;
-use crate::web_client::{self, Way, agent, token, unreachable, way};
+use crate::web_client::{self, Way, agent, harmless, is_secret, token, unreachable, way};
 use aws_lc_rs::{digest, hmac};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -51,6 +51,9 @@ pub struct Object {
     /// What each `*` stands for, with a slash between them.
     pub star: String,
 }
+
+/// A pattern with the number of its files and their size together.
+pub type Group = (String, usize, u64);
 
 /// How to prove who asks.
 enum Sign {
@@ -316,7 +319,15 @@ impl Cloud {
             }
             _ => {
                 let more = match said.get("Message") {
-                    Some(m) => format!(" ({code}: {})", m.split(['\n', '\r']).next().unwrap_or("").chars().filter(|c| !c.is_control()).take(300).collect::<String>()),
+                    Some(m) => {
+                        let secrets = match &self.sign {
+                            Sign::S3 { secret, .. } | Sign::Entra { secret, .. } => vec![secret.as_str()],
+                            Sign::Given(all) => all.iter().filter(|(k, _)| is_secret(k)).map(|(_, v)| v.as_str()).collect(),
+                            Sign::Nobody | Sign::Shared { .. } => Vec::new(),
+                        };
+                        let first = format!("{code}: {}", m.split(['\n', '\r']).next().unwrap_or(""));
+                        format!(" ({})", harmless(&first, &secrets).chars().take(300).collect::<String>())
+                    }
                     None => String::new(),
                 };
                 match status {
@@ -339,11 +350,16 @@ impl Cloud {
             let mut query = if azure { vec![("restype", "container"), ("comp", "list")] } else { vec![("list-type", "2"), ("encoding-type", "url")] };
             query.extend([("prefix", start.as_str()), ("delimiter", "/"), (if azure { "marker" } else { "continuation-token" }, &next)].into_iter()
                 .filter(|(k, v)| !v.is_empty() && (flat || *k != "delimiter")));
+            let (root, item) = if azure { ("EnumerationResults", "Blob") } else { ("ListBucketResult", "Contents") };
             let body = patiently(|| {
                 let answer = self.ask("", &query, "")?;
-                answer.into_body().into_with_config().limit(LARGEST).read_to_string().map_err(|e| (self.unreachable(&e), true))
+                let body = answer.into_body().into_with_config().limit(LARGEST).read_to_string().map_err(|e| (self.unreachable(&e), true))?;
+                // Without its end it may look like a list with fewer files.
+                if body.contains(&format!("<{root}")) && !body.contains(&format!("</{root}>")) && !body.trim_end().ends_with("/>") {
+                    return Err(("die Liste der Dateien ist abgebrochen".into(), true));
+                }
+                Ok(body)
             })?;
-            let (root, item) = if azure { ("EnumerationResults", "Blob") } else { ("ListBucketResult", "Contents") };
             let odd = || format!("unter der Adresse antwortet etwas anderes als {}", if azure { "Azure Blob Storage" } else { "ein Speicher mit dem Protokoll von S3" });
             let (items, about) = parse(&body, item).filter(|_| body.contains(&format!("<{root}"))).ok_or_else(odd)?;
             let coded = about.get("EncodingType").is_some_and(|e| e == "url");
@@ -404,8 +420,8 @@ impl Cloud {
         Ok((out, strange))
     }
 
-    /// Patterns for what is there, each with the number of files and their size, and whether that is everything.
-    pub fn overview(&self) -> Result<(Vec<(String, usize, u64)>, bool), String> {
+    /// Patterns for what is there, and whether that is everything.
+    pub fn overview(&self) -> Result<(Vec<Group>, bool), String> {
         const LOOKED_AT: usize = 100_000;
         let (mut groups, mut seen) = (BTreeMap::<String, (usize, u64, String)>::new(), 0);
         self.list("", false, &mut |o| {
@@ -477,7 +493,7 @@ pub fn stars(pattern: &str, name: &str) -> Option<String> {
 /// A pattern for files like this one: in the same folder with the same ending. Folders like `jahr=2027` say a value
 /// of a column, as programs for large amounts of data write them, so others stand beside them.
 fn group(name: &str) -> String {
-    let (folder, last) = name.rsplit_once('/').map_or(("", name), |f| f);
+    let (folder, last) = name.rsplit_once('/').unwrap_or(("", name));
     let folders = folder.split('/').filter(|f| !f.is_empty()).map(|f| match f.split_once('=') {
         Some((k, _)) if !k.is_empty() => format!("{k}=*/"),
         _ => format!("{f}/"),
@@ -489,11 +505,13 @@ fn group(name: &str) -> String {
 /// Stands beside a name of Azure that is written in another way because XML cannot have it.
 const ENCODED: &str = "(Encoded)";
 
+type Texts = BTreeMap<String, String>;
+
 /// The texts in each element `item` by the names of the innermost elements, and those outside of them.
-fn parse(xml: &str, item: &str) -> Option<(Vec<BTreeMap<String, String>>, BTreeMap<String, String>)> {
+fn parse(xml: &str, item: &str) -> Option<(Vec<Texts>, Texts)> {
     let mut reader = quick_xml::Reader::from_str(xml);
     let (mut items, mut about) = (Vec::new(), BTreeMap::new());
-    let (mut inside, mut text, mut any) = (None::<BTreeMap<String, String>>, String::new(), false);
+    let (mut inside, mut text, mut any) = (None::<Texts>, String::new(), false);
     loop {
         match reader.read_event().ok()? {
             Event::Start(e) => {

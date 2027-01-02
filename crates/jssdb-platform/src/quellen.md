@@ -1,5 +1,5 @@
 <!-- Geschrieben von "jssdb app anleitung". Dieser Befehl ersetzt die Datei. -->
-# Rohdaten aus einer Datenbank, einem Strom oder einem SAP-Dienst
+# Rohdaten aus einer Datenbank, der Cloud, einem Strom oder einem SAP-Dienst
 
 Gehört zu `SKILL.md` im selben Ordner.
 
@@ -20,6 +20,24 @@ felder:
 Ohne `neu_ab` ist die Tabelle ein Abbild der Quelle, auch bei gelöschten Zeilen. Mit `neu_ab` fallen gelöschte Zeilen nicht auf, und mit `addieren` zählen geänderte doppelt. Frag den Nutzer, bevor du es verwendest.
 Eine Quelle richtet nur der Nutzer selbst ein, mit `jssdb app quelle . erp postgresql://NUTZER@SERVER:5432/DATENBANK`. Adresse und Passwort gehören weder in das Modell noch in den Chat.
 Welche Quellen, Nachrichten und Geheimnisse auf diesem Rechner noch fehlen, zeigt `jssdb app einrichten .`, etwa nach dem Wiederherstellen oder einem `git clone`. Die Befehle darin gibt der Nutzer selbst ein.
+
+## Dateien aus S3 oder Azure
+
+Beginne mit `jssdb app quelle . ablage` (zeigt Muster für die Dateien dort) und `jssdb app vorschlag . "ORDNER/*.csv" --quelle ablage`. Einrichten kann die Quelle nur der Nutzer: `jssdb app quelle . ablage s3://SCHLUESSEL@s3.eu-central-1.amazonaws.com/BUCKET` oder `azure://KONTO@KONTO.blob.core.windows.net/CONTAINER`.
+
+```yaml
+tabelle: lager_roh
+art: rohdaten
+quelle: ablage
+datei: "lager/jahr=*/monat=*/*.parquet"   # Pfad unter der Adresse der Quelle, je Teil höchstens ein *
+felder:
+  jahr: {typ: ganzzahl, aus_dateiname: 1}      # das erste *
+  monat_nr: {typ: ganzzahl, aus_dateiname: 2}
+  filiale: text
+  menge: ganzzahl
+```
+
+CSV, Excel und Parquet, mit denselben Angaben wie bei Dateien im Projekt (`trennzeichen`, `blatt`, `lieferung: vollstaendig`). Ein Lauf holt nur neue und geänderte Dateien. Dort gelöschte Dateien bleiben hier geladen. Steht ein Wert nur im Ordner, gehört er meist in den Schlüssel, sonst ersetzt ein Monat den anderen.
 
 ## Nachrichten aus Kafka oder MQTT
 

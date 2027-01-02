@@ -21,6 +21,8 @@ struct State {
     /// Replace a file as soon as the list was read.
     changes: Option<String>,
     tokens: usize,
+    /// The next list ends in the middle, and nobody says how long it is.
+    cut: bool,
     /// Another region than the one in the signature.
     region: bool,
 }
@@ -89,13 +91,18 @@ impl Cloud {
             s.breaks -= usize::from(b);
             b
         };
+        if query.contains_key("prefix") && std::mem::take(&mut self.state().cut) {
+            let _ = s.write_all(b"HTTP/1.1 200 X\r\nConnection: close\r\n\r\n");
+            let _ = s.write_all(&answer[..answer.len() * 3 / 4]);
+            return;
+        }
         let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
         let _ = s.write_all(&answer[..if broken { answer.len() / 2 } else { answer.len() }]);
     }
 
     fn find(&self, path: &str, query: &BTreeMap<String, String>, who: &str, tag: &str, body: &[u8]) -> (u16, Vec<u8>) {
         let mut s = self.state();
-        let wrong = |status: u16, code: &str, more: &str| (status, format!("<?xml version=\"1.0\"?>\n<Error><Code>{code}</Code><Message>Weil &lt;es&gt; so ist</Message>{more}</Error>").into_bytes());
+        let wrong = |status: u16, code: &str, more: &str| (status, format!("<?xml version=\"1.0\"?>\n<Error><Code>{code}</Code><Message>Weil &lt;es&gt; so ist: geheim</Message>{more}</Error>").into_bytes());
         if path == "/m-1/oauth2/v2.0/token" {
             s.tokens += 1;
             let body = String::from_utf8_lossy(body);
@@ -333,6 +340,7 @@ fn errors_leave_everything_as_it_was() {
     let e = f.app(&["ausfuehren"]).unwrap_err();
     assert!(e.contains("b.csv: die Übertragung ist abgebrochen"), "{e}");
     c.state().breaks = 0;
+    c.state().cut = true;
     f.says(&["ausfuehren"], "auftraege_roh: 9 Zeilen");
     f.holds(COUNT, &["9|18.00"]);
 

@@ -113,6 +113,18 @@ Der zweite Befehl zeigt die Tabellen, die dieser Nutzer lesen darf. Ab dem dritt
 
 Andere Datenbanken gehen über ODBC, siehe [Datenbanken als Quellen](../platform.md#databases-as-sources).
 
+## Dateien aus der Cloud dazunehmen
+
+Legt ein anderes Programm seine Dateien in Amazon S3, einem Speicher mit demselben Protokoll oder in Azure ab, holt JSSDB sie dort. Nimm einen Zugang, der nur auflisten und lesen darf:
+
+```sh
+jssdb app quelle wohnen ablage s3://SCHLUESSEL@s3.eu-central-1.amazonaws.com/BUCKET
+jssdb app quelle wohnen ablage
+jssdb app vorschlag wohnen "abrechnung/*.csv" --quelle ablage
+```
+
+Der erste Befehl fragt nach dem geheimen Schlüssel, der zweite zeigt, welche Dateien dort liegen. Jeder Lauf holt nur neue und geänderte Dateien, und jede zählt einmal. Wird dort eine gelöscht, bleiben ihre Zeilen hier. Adressen für Azure und alles Weitere: [Dateien aus der Cloud](../platform.md#files-from-the-cloud).
+
 ## Einen Datenstrom dazunehmen
 
 Die Wärmezähler melden sich laufend über MQTT, zum Beispiel mit `{"wohnung": "W01", "zeit": "2026-12-31T10:00:00Z", "wh": 1200}`. Auch Kafka geht:

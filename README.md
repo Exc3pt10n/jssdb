@@ -15,7 +15,7 @@ See [known limitations](docs/known-limitations.md). There is no download yet, so
 The model is a folder of text files, which fits into Git. You write them yourself or describe what you want to an AI assistant such as
 [AICA](https://github.com/Exc3pt10n/ai-code-assistant), for which JSSDB brings a [guide and read access](docs/platform.md#developing-with-aica).
 
-- **Loading** on a schedule or as data change, from CSV, Excel and Parquet files, PostgreSQL, [other databases through ODBC](docs/platform.md#other-databases-through-odbc),
+- **Loading** on a schedule or as data change, from CSV, Excel and Parquet files, also [from S3 and Azure](docs/platform.md#files-from-the-cloud), PostgreSQL, [other databases through ODBC](docs/platform.md#other-databases-through-odbc),
   [Kafka and MQTT](docs/streams.md) and [SAP](docs/sap.md). `vorschlag` proposes a model from what it finds there. SAP was never tried with a real system.
 - **Reports and dashboards** to filter, split and export, with computed figures, hierarchies, key dates, currencies and [lines of your own](docs/platform.md#lines-of-your-own), as in a profit and loss statement.
 - **Planning** in forms or in Excel, with spreading, planning functions, comments and approval.
