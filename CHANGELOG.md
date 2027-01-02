@@ -42,6 +42,7 @@ Noch in Arbeit.
 - Ein winziger Minuswert verschiebt die Achse eines Diagramms nicht mehr.
 - Kacheln zeigen auch bei großen Zahlen Nachkommastellen, wenn das Modell `nachkommastellen` nennt.
 - Gibt es Zeilen, aber nichts zu zählen, steht dort 0 statt einer leeren Zelle, auch bei Quoten daraus.
+- Programme, die über PostgreSQL verbunden sind, können Dezimalzahlen auch als `6E-8` übergeben, wie es Python bei sehr kleinen tut. Bisher kam eine Fehlermeldung.
 
 ## 0.2.0
 
