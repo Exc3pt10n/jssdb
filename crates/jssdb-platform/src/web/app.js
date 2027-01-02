@@ -1367,7 +1367,7 @@ async function showRuns(only, mine) {
     return remember(line, l.lauf);
   };
   const told = (all) => el("div", { className: "nachrichten" },
-    el("p", { className: "leise", textContent: all.length ? "Wenn Daten nicht wie geplant laden, geht eine Nachricht an:" : "Niemand bekommt eine Nachricht, wenn Daten nicht wie geplant laden. Einrichten: jssdb app nachricht" }),
+    el("p", { className: "leise", textContent: all.length ? "Wenn Daten nicht wie geplant laden, geht eine Nachricht an:" : `Niemand bekommt eine Nachricht, wenn Daten nicht wie geplant laden. Einrichten: ${onServer("nachricht")}` }),
     ...all.map(([name, way, failed]) => el("p", {}, `${name}: ${way}`, failed ? el("span", { className: "fehler", textContent: ` ging zuletzt nicht: ${failed}` }) : "")));
   const show = (r) => {
     const busy = r.laufend !== null;

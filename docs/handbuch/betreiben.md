@@ -81,6 +81,16 @@ Die Seite ist für ein Firmennetz oder VPN gemacht. Stell sie nicht offen ins In
 
 **Alle hinter einer Adresse:** Steht ein Proxy oder ein gemeinsamer Anschluss davor, sieht JSSDB alle Leute als einen Rechner. Das geht auch mit 200 Leuten, die im selben Moment ihre Seite öffnen, etwa nach einem Neustart. Ihre Verbindungen warten dann kurz. Lass die Browser trotzdem lieber direkt zu JSSDB, denn die Grenzen gegen falsche Passwörter gelten für jede Adresse, und hinter einem Proxy teilen sie sich alle, die sich an ihrem Browser zum ersten Mal anmelden.
 
+### Ohne Zertifikat: über SSH
+
+Zum Ausprobieren, oder wenn nur ein paar Leute mit Zugang zum Server die Seite brauchen, reicht ein Tunnel. Die Seite bleibt dann für alle anderen unerreichbar, und SSH verschlüsselt den Weg. Auf deinem PC, auch unter Windows, in einem Terminal, das offen bleibt:
+
+```sh
+ssh -N -L 4090:127.0.0.1:4080 DEIN-KONTO@server.firma.de
+```
+
+Danach öffnest du `http://localhost:4090` im Browser. Auch `ausliefern`, `hochladen` und `testdaten` nehmen diese Adresse. Die vordere Zahl darfst du wählen. So kann zugleich ein Projekt auf deinem PC laufen. Öffne das dann unter `http://127.0.0.1:4080` und den Server unter `localhost`, nicht beide unter demselben Namen: Sonst meldet dich die Anmeldung am einen beim anderen ab, und dein PC bekommt das Zeichen deiner Sitzung auf dem Server.
+
 ### Als Dienst auf einem Linux-Server
 
 Für Linux-Server gibt es ein Paket, das JSSDB als Dienst einrichtet: mit eigenem Konto, laufender Sicherung und Start mit dem Rechner. Es ist ein einziges Archiv und noch nirgends veröffentlicht. So geht es, als `root`:
