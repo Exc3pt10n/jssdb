@@ -42,6 +42,8 @@ Noch in Arbeit.
 
 **Besser**
 
+- Mit dem Linux-Paket nennen die Seiten der Verwaltung die Befehle, die auf dem Server wirklich gehen, zum Beispiel `jssdb-server app nachricht verkauf` statt `jssdb app nachricht`.
+- Die Seite eines Servers lässt sich über einen SSH-Tunnel auch mit einer anderen Portnummer auf dem eigenen PC öffnen, zum Beispiel wenn dort schon ein Projekt läuft. Bisher kam „diese Anfrage kommt nicht von der eigenen Seite“.
 - Abfragen, die mehrere Tabellen verbinden, sind schneller, im Test mit TPC-H meist anderthalb- bis dreimal so schnell. Auch Durchschnitte und Filter mit mehreren Bedingungen brauchen weniger Zeit.
 - `vorschlag` legt Planungen nur noch mit `--mit-planung` an, rechnet Menge mal Preis aus und gibt Berichten lesbare Titel.
 - `CREATE TABLE ... AS SELECT` und `INSERT ... SELECT` mit vielen Zeilen sind in SQL fünf- bis zehnmal so schnell und brauchen viel weniger Speicher.

@@ -7,6 +7,7 @@
 use super::admin::{maybe, texts};
 use super::{Failure, Person, Web, needed, wrong};
 use crate::build::checksum;
+use crate::command::in_package;
 use crate::connect::{Access, Sources, Trust};
 use crate::http::{Request, list, text};
 use crate::model::is_name;
@@ -191,7 +192,8 @@ impl Web {
             ("einrichten", _) => {
                 let a = Access { address: needed(r, "adresse")?.trim().into(), password: secret, trust: trust(r)?, sign: typed(r, "anmeldung").map(str::to_string), sends: is_on(r, "senden") };
                 if a.address.trim_start().to_lowercase().starts_with(odbc::PREFIX) {
-                    return Err(wrong("eine Adresse für ODBC lädt einen Treiber in die Plattform. Deshalb richtest du sie nur auf dem Server ein: jssdb app quelle. Ihr Passwort lässt sich danach hier ändern".into()));
+                    let there = if in_package() { "jssdb-server app quelle" } else { "jssdb app quelle" };
+                    return Err(wrong(format!("eine Adresse für ODBC lädt einen Treiber in die Plattform. Deshalb richtest du sie nur auf dem Server ein: {there}. Ihr Passwort lässt sich danach hier ändern")));
                 }
                 check_source(&name, &a).map_err(|e| wrong(in_form(&e)))?;
                 a

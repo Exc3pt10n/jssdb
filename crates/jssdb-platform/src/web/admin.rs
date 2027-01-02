@@ -9,6 +9,7 @@
 use super::{App, BACKUP_EVERY, Failure, Person, Tried, Web, damaged, forbidden, needed, wrong};
 use crate::access::EVERYTHING;
 use crate::backup::{backups, made};
+use crate::command::in_package;
 use crate::company::{self, Way};
 use crate::http::{Request, list, text};
 use crate::model::{Grant, Role, Selection};
@@ -227,7 +228,7 @@ impl Web {
         match Transport::of(&self.root).releasers() {
             Err(e) => Some(e),
             // With a second name they could release what they have shipped themselves.
-            Ok((all, false)) if all.contains(&me.name) => Some("Du darfst auf diesem Server Stände freigeben. Deshalb ändert Nutzer hier jemand anderes, oder du machst es auf dem Server mit 'jssdb app nutzer'".into()),
+            Ok((all, false)) if all.contains(&me.name) => Some(format!("Du darfst auf diesem Server Stände freigeben. Deshalb ändert Nutzer hier jemand anderes, oder du machst es auf dem Server mit '{}'", users_there())),
             Ok(_) => None,
         }
     }
@@ -281,7 +282,7 @@ impl Web {
             }
             // Whoever knows the password of a releaser can release, also under a name that is only going to be created.
             if made.is_some() && Transport::of(&self.root).releasers()?.0.contains(&name) {
-                return Err(format!("'{name}' darf auf diesem Server Stände freigeben. Anlegen und ein neues Passwort vergeben geht dann nur auf dem Server: jssdb app nutzer"));
+                return Err(format!("'{name}' darf auf diesem Server Stände freigeben. Anlegen und ein neues Passwort vergeben geht dann nur auf dem Server: {}", users_there()));
             }
             let missing = || format!("den Nutzer '{name}' gibt es nicht mehr");
             match (action, &made) {
@@ -353,8 +354,13 @@ impl Web {
     }
 }
 
+/// The command for users on the server itself.
+fn users_there() -> &'static str {
+    if in_package() { "jssdb-server app nutzer" } else { "jssdb app nutzer" }
+}
+
 /// What the folder of the project is called.
-fn project_name(root: &Path) -> String {
+pub(super) fn project_name(root: &Path) -> String {
     let whole = root.canonicalize().unwrap_or_else(|_| root.into());
     whole.file_name().map_or("PROJEKT".into(), |n| n.to_string_lossy().into_owned())
 }

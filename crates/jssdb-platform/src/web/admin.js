@@ -4,16 +4,21 @@
 
 const ADMIN = [["zustand", "Zustand"], ["nutzer", "Nutzer und Rollen"], ["quellen", "Quellen"], ["nachrichten", "Nachrichten"], ["sicherungen", "Sicherungen"], ["staende", "Ausgelieferte Stände"]];
 
+/** How a command is called on the server of this project. The package for Linux has one that takes the right account and the name of the project. */
+const onServer = (command) => app.paket ? `jssdb-server app ${command} ${app.paket}` : `jssdb app ${command}`;
+/** Where the options of `starten` are. */
+const options = () => app.paket ? `OPTIONEN in /etc/jssdb/${app.paket}.conf` : "Optionen von jssdb app starten";
+
 /** What the page only names, because whoever takes over a session must not get at it. */
-const ON_THE_SERVER = [
-  ["Wer Stände freigeben darf und was der Server annimmt", "jssdb app transport"],
-  ["Firmenanmeldung und ihr Geheimnis", "jssdb app anmeldung"],
-  ["Adressen von Quellen über ODBC, etwa SQL Server oder SAP HANA", "jssdb app quelle"],
-  ["Geheimnis für die Überwachung", "jssdb app ueberwachung"],
-  ["Sicherungen zurückholen und ausprobieren", "jssdb app wiederherstellen, jssdb app probe"],
-  ["Zertifikat, Adresse und Ordner für Sicherungen", "Optionen von jssdb app starten"],
-  ["Ob neue Versionen aus dem Browser kommen dürfen", "jssdb-server update-im-browser"],
-  ["Zurück zur vorigen Version", "jssdb-server zurueck"],
+const onlyOnTheServer = () => [
+  ["Wer Stände freigeben darf und was der Server annimmt", onServer("transport")],
+  ["Firmenanmeldung und ihr Geheimnis", onServer("anmeldung")],
+  ["Adressen von Quellen über ODBC, etwa SQL Server oder SAP HANA", onServer("quelle")],
+  ["Geheimnis für die Überwachung", onServer("ueberwachung")],
+  ["Sicherungen zurückholen und ausprobieren", "die Befehle unter Sicherungen"],
+  ["Zertifikat, Adresse und Ordner für Sicherungen", options()],
+  ...(app.paket ? [["Ob neue Versionen aus dem Browser kommen dürfen", "jssdb-server update-im-browser an oder aus"], ["Zurück zur vorigen Version", "jssdb-server zurueck"]]
+    : [["Neue Version von JSSDB", "das Setup oder das Linux-Paket"]]),
 ];
 
 const plainCell = (text, className = "links") => el("td", { className, textContent: text });
@@ -90,7 +95,7 @@ function adminState(r, part) {
       : [quiet("Niemand bekommt eine Nachricht, wenn etwas nicht geht. Das richtest du unter Nachrichten ein.")]),
     el("details", { className: "lauf" }, el("summary", { textContent: "Was sich nur auf dem Server ändern lässt" }),
       quiet("So kommt niemand daran, der nur an ein Passwort oder eine offene Seite gelangt ist."),
-      gridOf(["Was", "Womit"], ON_THE_SERVER.map(([what, how]) => el("tr", {}, plainCell(what), plainCell(how))))),
+      gridOf(["Was", "Womit"], onlyOnTheServer().map(([what, how]) => el("tr", {}, plainCell(what), plainCell(how))))),
   ];
 }
 
@@ -164,7 +169,7 @@ function adminSources(r, part) {
     input.addEventListener("input", show);
     show();
     return confirmed(q ? `Quelle ${name} ändern` : "Quelle einrichten", "Ausprobieren und speichern", [named, where,
-      el("details", {}, el("summary", { textContent: "Beispiele für Adressen" }), el("pre", { textContent: SOURCES.join("\n") }), quiet("SQL Server, SAP HANA, Oracle und andere über ODBC richtest du auf dem Server ein: jssdb app quelle")),
+      el("details", {}, el("summary", { textContent: "Beispiele für Adressen" }), el("pre", { textContent: SOURCES.join("\n") }), quiet(`SQL Server, SAP HANA, Oracle und andere über ODBC richtest du auf dem Server ein: ${onServer("quelle")}`)),
       secretField("Passwort oder Geheimnis der Quelle", {}, q?.geheimnis ? "Gib es noch einmal ein. Das bisherige geht nie an eine geänderte Adresse." : "Leer, wenn die Quelle keines braucht."), encryption(q ?? {}), rest,
       quiet("Gespeichert wird erst, wenn die Quelle antwortet.")], name ? input : named.querySelector("input"), sending("quellen", [["aktion", "einrichten"], ["gesehen", q?.gesehen ?? ""]]));
   };
@@ -310,19 +315,20 @@ function adminBackups(r) {
     plainCell(last && !(problem && name === "Ganze Kopie") ? last : "–"), el("td", { className: "links text" }, more, problem ? el("p", { className: "fehler", textContent: problem }) : ""));
   const first = r.kopien[0]?.[0];
   const from = r.reihe && r.zeitpunkte ? `${r.ordner}/${r.reihe}` : first && `${r.ordner}/${first}`;
+  const program = app.paket ? "jssdb-server app" : "jssdb app";
   const quoted = (text) => `"${text}"`;
   return [
     gridOf(["Sicherung", "Zustand", "Letzte", "Einzelheiten"], [
       kind("Alle 10 Minuten", r.ordner !== null, r.laufend, r.zeitpunkte ? r.zeitpunkte === 1 ? "ein Zeitpunkt" : `${r.zeitpunkte.toLocaleString("de-DE")} Zeitpunkte von ${r.von} bis ${r.bis}` : ""),
       kind("Ganze Kopie", r.ordner !== null, r.taeglich, r.naechste ? `jeden Tag, die nächste am ${r.naechste}` : "jeden Tag"),
-      kind("Zweites Ziel", r.zweiter !== null, r.zweite, r.zweiter ? `alle 10 Minuten nach ${r.zweiter}` : "Geht der Server verloren, sind die Sicherungen auf ihm mit weg. Einrichten: --zweite-sicherung beim Starten"),
+      kind("Zweites Ziel", r.zweiter !== null, r.zweite, r.zweiter ? `alle 10 Minuten nach ${r.zweiter}` : `Geht der Server verloren, sind die Sicherungen auf ihm mit weg. Einrichten: --zweite-sicherung ORDNER, ${app.paket ? options() : "beim Starten"}`),
     ]),
     ...(r.fehler ? [el("p", { className: "fehler", textContent: `Was im Ordner liegt, ist nicht zu sehen: ${r.fehler}.` })] : []),
     ...(r.ordner ? [el("h3", { textContent: "Ganze Kopien" }), quiet(`In ${r.ordner}`),
       r.kopien.length ? gridOf(["Vom", "Ordner"], r.kopien.map(([name, at]) => el("tr", {}, plainCell(at), plainCell(name)))) : quiet("Keine.")] : []),
     ...(from ? [el("h3", { textContent: "Zurückholen" }),
       el("p", { textContent: "Das geht nur auf dem Server, immer in einen neuen Ordner. Das laufende Projekt bleibt, wie es ist." }),
-      el("pre", { textContent: [`jssdb app wiederherstellen ${quoted(from)} ${quoted(`${r.projekt}-neu`)}${r.zeitpunkte ? ` --zeitpunkt ${quoted(r.bis)}` : ""}`, `jssdb app probe ${quoted(from)} ORDNER_MIT_PLATZ`].join("\n") }),
+      el("pre", { textContent: [`${program} wiederherstellen ${quoted(from)} ${quoted(`${r.projekt}-neu`)}${r.zeitpunkte ? ` --zeitpunkt ${quoted(r.bis)}` : ""}`, `${program} probe ${quoted(from)} ${app.paket ? "/var/tmp" : "ORDNER_MIT_PLATZ"}`].join("\n") }),
       quiet("Der zweite Befehl probiert die Sicherung nur aus und löscht danach alles wieder. Mach das etwa jeden Monat.")] : []),
   ];
 }
@@ -336,7 +342,7 @@ function adminShipped(r) {
   return [
     el("h3", { textContent: "Weg auf diesen Server" }),
     el("p", { className: "text", textContent: r.weg }),
-    quiet("Wer freigeben darf und was der Server annimmt, lässt sich nur auf dem Server ändern: jssdb app transport"),
+    quiet(`Wer freigeben darf und was der Server annimmt, lässt sich nur auf dem Server ändern: ${onServer("transport")}`),
     ...(app.freigabe ? [el("p", {}, el("a", { href: "#freigabe/alles", textContent: "Zur Freigabe des laufenden Stands" }))] : []),
     el("h3", { textContent: "Hierher ausgeliefert" }),
     r.ausgeliefert.length ? gridOf(["Wann", "Stand", "Umfang", "Von", "Ergebnis", ...(asks ? ["Freigegeben am"] : [])], r.ausgeliefert.map(row)) : quiet("Noch nichts."),
