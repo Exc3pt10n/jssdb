@@ -264,12 +264,21 @@ impl Table {
     /// table it comes from: only bitmaps are copied, that is one bit per row of a bool column or one with NULLs. If the
     /// table and its clone are both appended to, the second one has to copy all values once.
     ///
+    /// A table without rows takes over the columns of `more` if they are long, and gives them the forms that a new table has.
+    ///
     /// If columns of `more` are not in memory, they stay where they are, and the table refers to them.
     pub fn append(&mut self, more: &Table) -> Result<()> {
         self.check_append(more)?;
         if more.is_elsewhere() {
             let new = self.followed_by(more)?;
             *self = Table { rules: self.rules.take(), ..new };
+            return Ok(());
+        }
+        if self.rows == 0 && more.rows >= ZONE_ROWS {
+            self.columns = more.columns.clone();
+            self.rows = more.rows;
+            self.encode_text("");
+            self.narrow_numbers("");
             return Ok(());
         }
         let threads = if self.columns.iter().all(|c| !c.is_loaded() || c.has_room(more.rows)) { 1 } else { self.copy_threads() };
@@ -382,6 +391,29 @@ mod tests {
             }
         }
         assert!(kept > 50 && fell_back > 3, "{kept} {fell_back}");
+    }
+
+    /// A table without rows takes over long columns, but keeps its own fields and rules.
+    #[test]
+    fn many_rows_for_an_empty_table() {
+        let s = &mut 9;
+        let rows: Vec<_> = (0..ZONE_ROWS + 50).map(|_| row(s, 2)).collect();
+        let more = Table::from_rows(fields(), &rows).unwrap();
+        let mut wanted = fields();
+        wanted.iter_mut().for_each(|f| f.nullable = true);
+        let empty = Table::from_rows(wanted.clone(), &[]).unwrap();
+        for more in [encoded(&more), more] {
+            let (mut t, old) = (empty.clone(), more.clone());
+            t.append(&more).unwrap();
+            assert_eq!(t.schema().fields, wanted);
+            check(&t, &rows);
+            assert!(matches!(t.columns[3].data, ColumnData::Dictionary { .. }));
+            t.append(&Table::from_rows(fields(), &rows[..70]).unwrap()).unwrap();
+            check(&t, &[&rows[..], &rows[..70]].concat());
+            check(&old, &rows);
+        }
+        let strict = fields().into_iter().map(|f| Field { nullable: false, ..f }).collect();
+        assert!(Table::from_rows(strict, &[]).unwrap().append(&Table::from_rows(fields(), &rows).unwrap()).is_err());
     }
 
     #[test]

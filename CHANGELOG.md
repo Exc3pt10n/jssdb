@@ -43,6 +43,7 @@ Noch in Arbeit.
 - Abfragen, die mehrere Tabellen verbinden, sind schneller, im Test mit TPC-H meist anderthalb- bis dreimal so schnell. Auch Durchschnitte und Filter mit mehreren Bedingungen brauchen weniger Zeit.
 - `vorschlag` legt Planungen nur noch mit `--mit-planung` an, rechnet Menge mal Preis aus und gibt Berichten lesbare Titel.
 - `CREATE TABLE ... AS SELECT` und `INSERT ... SELECT` mit vielen Zeilen sind in SQL fünf- bis zehnmal so schnell und brauchen viel weniger Speicher.
+- Große CSV- und Parquet-Dateien laden schneller in eine leere oder kleine Tabelle, im Test mit 5 Millionen Zeilen um gut ein Drittel. Sie gehen gleich in die Tabellendatei und nicht erst ins Log.
 - `UPDATE`, `DELETE` und `MERGE` in großen Tabellen sind drei- bis vierzehnmal so schnell. Die erste Abfrage danach dauert dafür einige Millisekunden länger.
 - `MERGE` mit wenigen Zeilen in eine große Tabelle braucht nur noch ein Drittel dieser Zeit, `INSERT` und `MERGE` mit Texten, die oft wiederkommen, etwa die Hälfte.
 - Bedingungen wie `WHERE z.id = t.id + 1` zwischen zwei Tabellen vergleichen nicht mehr jedes Paar von Zeilen, auch in `UPDATE ... FROM` und `DELETE ... USING`. Aus Sekunden werden Millisekunden.
