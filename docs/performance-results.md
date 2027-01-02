@@ -536,13 +536,13 @@ comparison's first run, on another machine of the same kind, so compare the rati
 | `by_region` | 201 | 118 | 1.70 | 105 | 114 | 0.92 |
 | `since_a_day` | 21.5 | 4.7 | 4.58 | 6.1 | 4.3 | 1.42 |
 | `two_regions` | 160 | 75 | 2.13 | 80 | 78 | 1.02 |
-| `month_and_group` | | | 1.01 | 186 | 313 | 0.59 |
-| `by_country` | | | 0.33 | 230 | 742 | 0.31 |
-| `star` | | | 1.27 | 95 | 121 | 0.79 |
-| `top_customers` | | | 0.79 | 715 | 1202 | 0.59 |
-| `customer_and_item` | | | 1.01 | 391 | 391 | 1.00 |
+| `month_and_group` | 301 | 298 | 1.01 | 186 | 313 | 0.59 |
+| `by_country` | 281 | 838 | 0.33 | 230 | 742 | 0.31 |
+| `star` | 155 | 122 | 1.27 | 95 | 121 | 0.79 |
+| `top_customers` | 1072 | 1352 | 0.79 | 715 | 1202 | 0.59 |
+| `customer_and_item` | 421 | 418 | 1.01 | 391 | 391 | 1.00 |
 | `largest_rows` | 76 | 32 | 2.35 | 24 | 29 | 0.85 |
-| `different_documents` | | | 1.20 | 2055 | 1747 | 1.18 |
+| `different_documents` | 2133 | 1774 | 1.20 | 2055 | 1747 | 1.18 |
 | **Mean** | | | **1.32** | | | **0.81** |
 
 What helped, with the three sums by region as the example (in the process, 160 ms before):
