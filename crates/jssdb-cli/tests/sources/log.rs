@@ -331,3 +331,74 @@ fn the_platform_follows_the_log_by_itself() {
     drop(running);
     assert_eq!(p.query("SELECT id FROM auftrag ORDER BY id"), ["2", "3", "9"]);
 }
+
+/// A copy that the server may use as its own folder.
+fn copy_server(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    #[cfg(unix)]
+    let like = |from: &Path, to: &Path| {
+        use std::os::unix::fs::{MetadataExt, chown};
+        let m = fs::metadata(from).unwrap();
+        fs::set_permissions(to, m.permissions()).unwrap();
+        chown(to, Some(m.uid()), Some(m.gid())).unwrap();
+    };
+    #[cfg(not(unix))]
+    let like = |_: &Path, _: &Path| {};
+    for e in fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let to = to.join(e.file_name());
+        if e.path().is_dir() {
+            copy_server(&e.path(), &to);
+        } else {
+            fs::copy(e.path(), &to).unwrap();
+            like(&e.path(), &to);
+        }
+    }
+    like(from, to);
+}
+
+#[test]
+fn a_server_that_was_set_back_is_noticed() {
+    let Some((s, p)) = follow("log-back", ORDERS) else { return };
+    propose(&p);
+    p.load();
+    s.sql("INSERT INTO auftrag VALUES (4, 'd', 4)");
+    p.load();
+    p.load();
+    let (data, old) = (s.dir.join("data"), s.dir.join("old"));
+    s.control(&["stop", "-w", "-m", "fast"]);
+    copy_server(&data, &old);
+    s.control(&["start", "-w"]);
+    // Only one run reads these, and a new start alone takes nothing away.
+    s.sql("INSERT INTO auftrag VALUES (5, 'lost', 5); DELETE FROM auftrag WHERE id = 1; UPDATE auftrag SET betrag = 99");
+    assert!(p.load().contains(": 6 Änderungen"));
+    for how in ["fast", "immediate"] {
+        s.control(&["restart", "-w", "-m", how]);
+        s.sql("INSERT INTO auftrag VALUES (6, 'f', 6) ON CONFLICT (id) DO UPDATE SET betrag = 7");
+        assert!(p.load().contains(": 1 Änderungen"), "{how}");
+    }
+
+    s.control(&["stop", "-w", "-m", "fast"]);
+    fs::remove_dir_all(&data).unwrap();
+    fs::rename(&old, &data).unwrap();
+    s.control(&["start", "-w"]);
+    // It goes on until its log is longer than it was before.
+    s.sql("INSERT INTO auftrag VALUES (7, 'new', 7); CREATE TABLE much AS SELECT repeat('x', 500) AS x FROM generate_series(1, 5000)");
+    s.sql("INSERT INTO auftrag VALUES (8, 'new', 8)");
+    assert!(p.load().contains("vollständig gelesen, 6 Zeilen"));
+    assert_eq!(p.query("SELECT id, betrag FROM auftrag ORDER BY id"), ["1|10.50", "2|20.00", "3|5.00", "4|4.00", "7|7.00", "8|8.00"]);
+    assert!(p.load().contains("keine neuen Änderungen"));
+}
+
+#[test]
+fn another_replica_identity_is_noticed() {
+    let Some((s, p)) = follow("log-identity", ORDERS) else { return };
+    propose(&p);
+    p.load();
+    // What is in the log says less about old rows than it would now.
+    s.sql("UPDATE auftrag SET id = 10 WHERE id = 1; ALTER TABLE auftrag REPLICA IDENTITY FULL");
+    assert!(p.load().contains("deshalb wurde alles neu gelesen"));
+    assert_eq!(p.query(ALL), ["2|b|20.00|0|false", "3|a|5.00|NULL|NULL", "10|a|10.50|10000|true"]);
+    s.sql("UPDATE auftrag SET id = 11 WHERE id = 10");
+    p.load();
+    assert_eq!(p.query(ALL), ["2|b|20.00|0|false", "3|a|5.00|NULL|NULL", "11|a|10.50|10000|true"]);
+}

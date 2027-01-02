@@ -107,7 +107,9 @@ GRANT SELECT ON dbo.auftrag TO leser;
 **A table is read anew as a whole,** with a note in the run, when
 
 - the changes no longer reach back far enough, or the slot is gone, for example after restoring the source or the project from a backup, or when another server of a cluster has taken over;
+- PostgreSQL was set back to an earlier state, for example with a snapshot of its disk, and changes that JSSDB had read are lost there;
 - a column that the model uses got another type or name;
+- `REPLICA IDENTITY` or the primary key of the table has changed (PostgreSQL);
 - the table was emptied with `TRUNCATE` (SQL Server refuses that for recorded tables), was created anew, or was taken out of the publication or the recording and put back;
 - its `felder` have changed, or somebody asks for it with `ausfuehren --tabelle NAME` or `--neu`.
 
