@@ -25,7 +25,7 @@ impl<'a> Exec<'a> {
         if keys.is_empty() {
             let floats: Vec<bool> = arg_types.iter().map(|t| *t == Some(DataType::Float64)).collect();
             let simd = self.opts.simd;
-            let mut parts = self.fold(&p, || Totals::new(aggs, &floats, simd))?.into_iter();
+            let mut parts = self.fold(&p, || Totals::new(aggs, &floats, simd, self.cancel, self.memory))?.into_iter();
             let mut total = parts.next().expect("at least one worker");
             parts.for_each(|p| total.merge(p));
             let one = |(v, t): (Value, &DataType)| from_values(*t, std::iter::once(v));
@@ -81,11 +81,21 @@ impl<'a> Exec<'a> {
         }
         let merging = parts.iter_mut().map(|p| &mut p.groups);
         let parts_keys: Vec<Vec<Vector>> = merging.map(|g| g.take_cells(key_types)).collect();
-        parts.iter_mut().for_each(|p| p.groups.settle());
+        if shape.keeps_values() {
+            let (next, ready) = (AtomicUsize::new(0), parts.iter_mut().map(|p| Mutex::new(&mut p.groups)).collect::<Vec<_>>());
+            parallel(ready.len().min(threads), |_| {
+                while let Some(g) = ready.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    g.lock().unwrap_or_else(PoisonError::into_inner).settle()?;
+                }
+                Ok(())
+            })?;
+        } else {
+            parts.iter_mut().try_for_each(|p| p.groups.settle())?;
+        }
         // Merge by key partition, so that workers never touch the same group.
         let found: usize = parts.iter().map(|p| p.groups.len()).sum();
         let scattered = parts.iter().any(|p| !p.parts.is_empty());
-        let router = if scattered || found >= MIN_PARALLEL_MERGE {
+        let router = if scattered || found >= MIN_PARALLEL_MERGE || shape.keeps_values() {
             router
         } else {
             Router::Hash { partitions: 1 }
@@ -149,6 +159,11 @@ pub(super) struct Shape<'a> {
 impl<'a> Shape<'a> {
     pub(super) fn integers(&self) -> bool {
         self.key_types == [Some(DataType::Int64)]
+    }
+
+    /// Whether the work left at the end grows with the rows and not only with the groups.
+    fn keeps_values(&self) -> bool {
+        self.aggs.iter().any(|a| matches!(a.func, AggFunc::Quantile(_)))
     }
 
     /// No groups yet. With bounds of the only key, they are found by indexing.
@@ -402,12 +417,8 @@ pub(super) struct Groups<'a> {
 
 impl<'a> Groups<'a> {
     /// Needed before sums are read.
-    pub(super) fn settle(&mut self) {
-        for s in &mut self.states {
-            if let GroupState::SumFloat(s) = s {
-                s.settle();
-            }
-        }
+    pub(super) fn settle(&mut self) -> Result<()> {
+        self.states.iter_mut().try_for_each(|s| s.settle(&mut self.held, self.cancel))
     }
 
     pub(super) fn len(&self) -> usize {
@@ -625,7 +636,7 @@ impl<'a> Groups<'a> {
             }
         }
         for (s, t) in self.states.into_iter().zip(&types[width..]) {
-            cols.push(s.finish(*t, self.cancel)?);
+            cols.push(s.finish(*t, &mut self.held, self.cancel)?);
         }
         self.held.set(cols.iter().map(Vector::bytes).sum())?;
         Ok(Chunk { len, cols, _held: self.held })
@@ -663,7 +674,9 @@ impl<'a> Groups<'a> {
         let mut ids = std::mem::take(&mut self.ids);
         ids.clear();
         ids.resize(len, 0);
-        self.reserve(k::count(sel) as usize)?;
+        let rows = k::count(sel) as usize;
+        self.reserve(rows)?;
+        self.states.iter_mut().try_for_each(|s| s.reserve_rows(rows, &mut self.held))?;
         self.locate(kv, sel, &mut ids);
         for (state, arg) in self.states.iter_mut().zip(args) {
             match arg {

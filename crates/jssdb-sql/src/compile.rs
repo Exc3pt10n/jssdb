@@ -1,10 +1,10 @@
-use crate::parser::{Ast, Directions, Distance, Edge, Func, Input, Item, Join, Kind, Order, Recursive, Select, Share, Source, Window, WindowCall, clip, for_each_column, parse_select};
+use crate::parser::{Ast, Directions, Distance, Edge, Func, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, LongFn, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, ZoneFn, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, LongFn, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, Share, SortKey, WindowFunc, Windowed, ZoneFn, build};
 use crate::lexer::lex;
 use crate::params::Inferred;
 use crate::types::{Step, Type, Unit};
-use jssdb_types::{Reading, Rounding, Value, View, decimal, long, time};
+use jssdb_types::{DataType, Reading, Rounding, Value, View, decimal, long, time};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -448,31 +448,6 @@ fn best(keys: &[(String, Expr)], (value, ty): (Expr, Type), func: Func, by: Opti
     Node::Project { exprs, input: first.into() }
 }
 
-/// For each group how far its values are from their mean: the squares of the distances, added up. Yields the keys
-/// and then `name`, NULL without values.
-///
-/// Subtracting the mean first keeps the digits that large numbers close to each other differ in.
-fn squares(keys: &[(String, Expr)], value: Expr, name: String, input: Node) -> Node {
-    use build::{arith, cmp, col, float, if_else};
-    let n = keys.len();
-    let call = |name: &str, func| Windowed { name: name.into(), func: WindowFunc::Aggregate(func), arg: Some(n) };
-    let exprs = keys.iter().cloned().chain([("value".to_string(), value)]).collect();
-    let totals = Node::Project { exprs, input: input.into() }
-        .window(&(0..n).collect::<Vec<_>>(), vec![], vec![call("sum", AggFunc::Sum), call("count", AggFunc::Count)]);
-    let keep: Vec<_> = (0..n).map(|i| (keys[i].0.clone(), col(i))).collect();
-    let mean = arith(ArithOp::Div, col(n + 1), build::to_f64(col(n + 2)));
-    let far = keep.iter().cloned().chain([("far".to_string(), arith(ArithOp::Sub, col(n), mean))]).collect();
-    let sum = |name: &str, arg| Aggregate { name: name.into(), func: AggFunc::Sum, arg: Some(arg) };
-    let count = Aggregate { name: "count".into(), func: AggFunc::Count, arg: Some(col(n)) };
-    let aggs = vec![sum("squares", arith(ArithOp::Mul, col(n), col(n))), sum("rest", col(n)), count];
-    let found = Node::Aggregate { keys: keep.clone(), aggs, input: Node::Project { exprs: far, input: totals.into() }.into() };
-    // The mean is rounded, so the distances do not quite add up to 0. This takes out what that adds.
-    let rest = arith(ArithOp::Div, arith(ArithOp::Mul, col(n + 1), col(n + 1)), build::to_f64(col(n + 2)));
-    let exact = arith(ArithOp::Sub, col(n), rest);
-    let exprs = keep.into_iter().chain([(name, if_else(cmp(CmpOp::Lt, exact.clone(), float(0.0)), float(0.0), exact))]).collect();
-    Node::Project { exprs, input: found.into() }
-}
-
 /// For each group its texts one after the other, sorted by `order` and then by themselves, so that results do not
 /// change from run to run. Yields the keys and then `name`.
 fn collect(keys: &[(String, Expr)], text: Expr, order: Vec<Expr>, distinct: bool, to: Directions, name: String, input: Node) -> Node {
@@ -492,9 +467,10 @@ fn collect(keys: &[(String, Expr)], text: Expr, order: Vec<Expr>, distinct: bool
     Node::Aggregate { keys: (0..n).map(|i| (keys[i].0.clone(), build::col(i))).collect(), aggs: vec![only], input: together.into() }
 }
 
-/// For each group the value at this share of its sorted values. Yields the keys and then `name`.
+/// For each group the first of its sorted values with at least this share of them up to it. Yields the keys and then `name`.
+/// Numbers have an aggregate for that.
 fn quantile(keys: &[(String, Expr)], (value, ty): (Expr, Type), share: Share, name: String, input: Node) -> Node {
-    use build::{arith, cmp, col, if_else, int, or};
+    use build::{arith, cmp, col, if_else, int};
     let n = keys.len();
     let all: Vec<_> = (0..n).collect();
     let call = |name: &str, func, arg| Windowed { name: name.into(), func, arg };
@@ -503,30 +479,11 @@ fn quantile(keys: &[(String, Expr)], (value, ty): (Expr, Type), share: Share, na
     // Behind the value, how many there are in the group, and the number of each. NULLs come last.
     let numbered = Node::Project { exprs, input: input.into() }
         .window(&all, vec![key], vec![call("count", WindowFunc::Framed(FrameFunc::Aggregate(AggFunc::Count), EVERY_ROW), Some(n)), call("number", WindowFunc::RowNumber, None)]);
-    let whole = || int(share.whole);
-    let at = |place: Expr| if_else(cmp(CmpOp::Eq, col(n + 2), place), col(n), null(ty));
-    let max = |name: &str, arg| Aggregate { name: name.into(), func: AggFunc::Max, arg: Some(arg) };
-    let steps = |count: Expr| arith(ArithOp::Mul, count, int(share.part));
-    let keep: Vec<_> = (0..n).map(|i| (keys[i].0.clone(), col(i))).collect();
-    if !share.between {
-        // The first value with at least this share up to it.
-        let up = arith(ArithOp::Div, arith(ArithOp::Add, steps(col(n + 1)), int(share.whole - 1)), whole());
-        let place = if share.part == 0 { int(1) } else { up };
-        return Node::Aggregate { keys: keep, aggs: vec![max(&name, at(place))], input: numbered.into() };
-    }
-    let before = |count: Expr| steps(arith(ArithOp::Sub, count, int(1)));
-    let low = arith(ArithOp::Add, arith(ArithOp::Div, before(col(n + 1)), whole()), int(1));
-    let aggs = vec![max("low", at(low.clone())), max("high", at(arith(ArithOp::Add, low, int(1)))), max("count", col(n + 1))];
-    let found = Node::Aggregate { keys: keep.clone(), aggs, input: numbered.into() };
-    let (low, high) = (col(n), col(n + 1));
-    let exact = arith(ArithOp::Mul, arith(ArithOp::Div, before(col(n + 2)), whole()), whole());
-    let rest = || arith(ArithOp::Sub, before(col(n + 2)), exact.clone());
-    let part = arith(ArithOp::Div, build::to_f64(rest()), build::float(share.whole as f64));
-    let between = arith(ArithOp::Add, low.clone(), arith(ArithOp::Mul, arith(ArithOp::Sub, high.clone(), low.clone()), part));
-    // Two infinities have no difference.
-    let hit = or(cmp(CmpOp::Eq, rest(), int(0)), cmp(CmpOp::Eq, low.clone(), high));
-    let exprs = keep.into_iter().chain([(name, if_else(hit, low, between))]).collect();
-    Node::Project { exprs, input: found.into() }
+    let steps = arith(ArithOp::Mul, col(n + 1), int(share.part));
+    let up = arith(ArithOp::Div, arith(ArithOp::Add, steps, int(share.whole - 1)), int(share.whole));
+    let place = if share.part == 0 { int(1) } else { up };
+    let found = Aggregate { name, func: AggFunc::Max, arg: Some(if_else(cmp(CmpOp::Eq, col(n + 2), place), col(n), null(ty))) };
+    Node::Aggregate { keys: (0..n).map(|i| (keys[i].0.clone(), col(i))).collect(), aggs: vec![found], input: numbered.into() }
 }
 
 fn together(mut nodes: Vec<Node>) -> Node {
@@ -1126,7 +1083,6 @@ impl Compiler<'_> {
                     let values = Node::Aggregate { keys: by_value, aggs: vec![], input: input.clone().into() };
                     Node::Aggregate { keys: key_columns.clone(), aggs: vec![over], input: values.into() }
                 }
-                Func::Squares => squares(&own_keys, args.remove(0), name, input.clone()),
                 Func::Collect { distinct, order } => collect(&own_keys, args.remove(0), args, distinct, order, name, input.clone()),
                 Func::Quantile(share) => quantile(&own_keys, (args.remove(0), ty), share, name, input.clone()),
                 _ => {
@@ -2406,13 +2362,17 @@ impl Compiler<'_> {
             Bound { expr: build::col(keys + i), ty: Some(ty), fallible: false, size: 1, param: None }
         };
         match func {
-            Func::Quantile(Share { between: true, .. }) => {
+            Func::Quantile(share @ Share { between: true, .. }) => {
                 let x = bound.remove(0);
                 if !is_number(&x) {
                     let m = format!("cannot interpolate between two values of type {}; QUANTILE_DISC(x, 0.5) takes one of them", x.ty.expect("typed"));
                     return semantic(pos, m);
                 }
-                Ok(add(func, vec![to_f64(x).expr], Type::Float64))
+                Ok(add(Func::Plain(AggFunc::Quantile(share)), vec![to_f64(x).expr], Type::Float64))
+            }
+            Func::Quantile(share) if matches!(bound[0].ty.expect("typed").data(), DataType::Int64 | DataType::Float64) => {
+                let x = bound.remove(0);
+                Ok(add(Func::Plain(AggFunc::Quantile(share)), vec![x.expr], x.ty.expect("typed")))
             }
             Func::Spread { sample, root } => {
                 let x = match bound.remove(0) {
@@ -2425,8 +2385,8 @@ impl Compiler<'_> {
                     t => return semantic(pos, format!("a standard deviation or variance needs numbers, found {}", t.expect("typed"))),
                 };
                 let whole = Bound { ty: Some(if places > 0 { Type::Int64 } else { x.ty.expect("typed") }), ..x };
-                let (arg, count) = (to_f64(whole.clone()).expr, add(Func::Plain(AggFunc::Count), vec![whole.expr], Type::Int64));
-                let squares = add(Func::Squares, vec![arg], Type::Float64);
+                let count = add(Func::Plain(AggFunc::Count), vec![whole.expr.clone()], Type::Int64);
+                let squares = add(Func::Plain(AggFunc::Squares), vec![whole.expr], Type::Float64);
                 let by = if sample { build::arith(ArithOp::Sub, count.expr.clone(), build::int(1)) } else { count.expr.clone() };
                 let mut by = build::to_f64(by);
                 if places > 0 {

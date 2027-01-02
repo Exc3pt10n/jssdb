@@ -101,7 +101,12 @@ impl Writer {
                 self.uint(aggs.len() as u64);
                 for a in aggs {
                     self.text(&a.name);
-                    self.0.extend([a.func as u8, u8::from(a.arg.is_some())]);
+                    self.0.push(a.func.tag());
+                    if let AggFunc::Quantile(s) = a.func {
+                        self.uint(s.part as u64);
+                        self.uint(s.whole as u64);
+                    }
+                    self.0.push(u8::from(a.arg.is_some()));
                     if let Some(e) = &a.arg {
                         self.expr(e);
                     }
@@ -142,7 +147,7 @@ impl Writer {
                 self.uint(funcs.len() as u64);
                 for w in funcs {
                     self.text(&w.name);
-                    let tag = |f: &AggFunc| AggFunc::ALL.iter().position(|g| g == f).expect("listed") as u64;
+                    let tag = |f: &AggFunc| u64::from(f.tag());
                     let (kind, more) = match &w.func {
                         WindowFunc::RowNumber => (0, None),
                         WindowFunc::Rank => (1, None),
@@ -374,11 +379,19 @@ impl Reader<'_> {
                 keys: self.named()?,
                 aggs: self.many(|r| {
                     let name = r.text()?;
-                    let Some(func) = AggFunc::ALL.get(r.byte()? as usize) else {
-                        return err("unknown aggregate");
+                    let func = match r.byte()? {
+                        4 => AggFunc::Squares,
+                        tag @ (5 | 6) => {
+                            let mut number = || i64::try_from(r.uint()?).or_else(|_| err("a share is too large"));
+                            AggFunc::Quantile(Share { part: number()?, whole: number()?, between: tag == 6 })
+                        }
+                        tag => match AggFunc::ALL.get(usize::from(tag)) {
+                            Some(f) => *f,
+                            None => return err("unknown aggregate"),
+                        },
                     };
                     let arg = if r.flag()? { Some(r.expr(0)?) } else { None };
-                    Ok(Aggregate { name, func: *func, arg })
+                    Ok(Aggregate { name, func, arg })
                 })?,
                 input: self.node(d)?.into(),
             },

@@ -723,7 +723,7 @@ fn shape(n: &Node) -> u64 {
         Node::Filter { predicate, input } => hash(12, &[shape_expr(predicate), shape(input)]),
         Node::Project { exprs: es, input } => hash(13, &[exprs(es), shape(input)]),
         Node::Aggregate { keys, aggs, input } => {
-            let agg = |a: &jssdb_jqir::Aggregate| hash(a.func as u64, &[a.arg.as_ref().map_or(0, shape_expr)]);
+            let agg = |a: &jssdb_jqir::Aggregate| hash(u64::from(a.func.tag()), &[a.arg.as_ref().map_or(0, shape_expr)]);
             let aggs: Vec<u64> = aggs.iter().map(agg).collect();
             hash(14, &[exprs(keys), hash(15, &aggs), shape(input)])
         }
@@ -745,9 +745,9 @@ fn shape(n: &Node) -> u64 {
                     WindowFunc::DenseRank => 2,
                     WindowFunc::Lag(_) => 3,
                     WindowFunc::Lead(_) => 4,
-                    WindowFunc::Aggregate(f) => 8 + f as u64,
-                    WindowFunc::Running(f) => 16 + f as u64,
-                    WindowFunc::Framed(FrameFunc::Aggregate(f), _) => 32 + f as u64,
+                    WindowFunc::Aggregate(f) => 8 + u64::from(f.tag()),
+                    WindowFunc::Running(f) => 16 + u64::from(f.tag()),
+                    WindowFunc::Framed(FrameFunc::Aggregate(f), _) => 32 + u64::from(f.tag()),
                     WindowFunc::Collect => 48,
                     WindowFunc::Framed(FrameFunc::First(_), _) => 5,
                     WindowFunc::Framed(FrameFunc::Last(_), _) => 6,

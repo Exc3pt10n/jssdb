@@ -570,6 +570,29 @@ What was slow is the exact accumulator of about 600 bytes that each group had fo
 **Packed keys of up to 128 bits were not built.** The [experiment](experiments/joint-choice.md) had suggested them for these queries. Without the average the first query
 takes 590 to 637 ms, and the prototype of the experiment, which packs both keys into 128 bits, takes 831 to 857 ms on the same machine. For smaller results it is up to 70 ms faster.
 
+## Deviations and quantiles
+
+2 January 2027, a cloud machine with 4 threads, 3M rows of sales with a random group key, medians of 7 runs in ms, all three programs in the same hour.
+
+Before, `STDDEV` and `MEDIAN` were window functions over each group with a grouping above. Now they are aggregates like a sum.
+
+| Query | Before | Now | DuckDB 2.0.1 |
+|---|--:|--:|--:|
+| `STDDEV` of a double, no groups | 103 | 9.0 | 10 |
+| By 500 groups | 471 | 12 | 10 |
+| The same of an integer | 380 | 7.6 | 9 |
+| The same of a decimal | 443 | 7.5 | 16 |
+| By 100,000 groups | 364 | 32 | 31 |
+| By 1M groups | 1039 | 98 | 24 |
+| `MEDIAN`, no groups | 202 | 14 | 80 |
+| By 500 groups | 440 | 18 | 102 |
+| By 100,000 groups | 273 | 33 | 115 |
+| By 1M groups | 203 | 82 | 81 |
+| Three quantiles by 500 groups | 1614 | 57 | 302 |
+
+With a memory limit of 64 MiB all of them run. Before, the median without groups was refused even with 128 MiB.
+DuckDB's `STDDEV` rounds at each row, that of JSSDB is exact up to the last rounding, which is why three rows per group cost more here.
+
 ## Codes for text with many different values
 
 31 December 2026, a cloud machine with 4 threads, 10M made-up page views in memory: addresses (3.9M different ones, 802 MiB) and search texts (0.7M different ones,

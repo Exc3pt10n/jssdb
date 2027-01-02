@@ -448,18 +448,18 @@ results do not change from run to run; DuckDB gives the one it finds first. `ANY
 
 **MEDIAN and QUANTILE_CONT** take numbers, interpolate between the two nearest values and give an f64, for decimals too. `QUANTILE_DISC` takes one
 of the values, of any type: the first one up to which the given share of all lies. The share is a literal from 0 to 1 with at most 6 decimal
-places. These sort the values of each group, which is much slower than other aggregates: 0.6 s for 3M rows in 1,000 groups on 4 cores.
+places. These keep all values of each group, up to 20 bytes each while they work, and such a grouping counts against the [memory limit](execution-engine.md#memory-limit).
 
 **STDDEV and VARIANCE** are those of a sample, divided by one less than the number of values, and NULL for a single one; those with `_POP` divide by the
-number. They give an f64. The mean is subtracted before squaring, so large numbers close to each other lose nothing, except for decimals with more than 18 digits, which become f64 before. This needs the rows of each group together and
-takes as long as a median.
+number. They give an f64. The sum of the squared distances from the mean is computed exactly and rounded once, so large numbers close to each other lose nothing and results do not depend on the order of the rows
+or the number of threads. Decimals with more than 18 digits become f64 before.
 
 **STRING_AGG** passes over NULL and converts values as `CAST(x AS VARCHAR)` does. The separator is a constant text, a comma if it is missing. Without `ORDER BY`, and
 where that leaves a choice, the values are sorted as texts, so that results do not change from run to run; DuckDB takes them as they come. With `DISTINCT` they can only be
 sorted by themselves.
 
 **FILTER** computes nothing for the rows that it leaves out, so `SUM(a / b) FILTER (WHERE b <> 0)` is safe. `COUNT_IF` is 0 without rows, in DuckDB it is NULL.
-Each `DISTINCT`, mode, quantile, deviation, `STRING_AGG`, `ARG_MAX` or `ARG_MIN` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function.
+Each `DISTINCT`, mode, `QUANTILE_DISC` of a text, a bool or a decimal with more than 18 digits, `STRING_AGG`, `ARG_MAX` or `ARG_MIN` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function, nor can quantiles and deviations.
 
 **SELECT DISTINCT** groups by all output columns, so NULLs count as equal. It applies after `GROUP BY` and `HAVING` and before
 `LIMIT`. `ORDER BY` can then use only what is selected.
