@@ -61,6 +61,7 @@ Noch in Arbeit.
 - Summen und Durchschnitte von Dezimalzahlen mit mehr als 18 Stellen sind in SQL 10- bis 30-mal so schnell, Rechnungen mit ihnen 3- bis 20-mal.
 - Berichte, die Bewegungen je Kunde, Artikel oder Beleg summieren und dann Texte dazu nachschlagen, sind bis zu fünfmal so schnell. Ein einzelner Beleg wird ab der dritten Abfrage in etwa einer Millisekunde gefunden, wenn die Belegnummern mit den Zeilen steigen.
 - `ARG_MAX` und `ARG_MIN` in SQL sind je nach Zahl der Gruppen 2- bis 60-mal so schnell.
+- Gesamtsummen, kleinste und größte Werte über ganze Tabellen im Speicher brauchen in SQL weniger als die Hälfte der Zeit.
 - Ist eine Tabelle in MySQL oder MariaDB gesperrt, endet ein Lauf nach einer Minute mit einer Meldung, statt zu warten.
 
 ## 0.2.0
