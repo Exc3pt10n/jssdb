@@ -329,6 +329,8 @@ impl<'a> Source<'a> {
         // Equal ones stay in the order of their keys.
         out.series.sort_by_key(|s| std::cmp::Reverse(size(s)));
         out.strange.sort_by_key(|s| std::cmp::Reverse((s.at, (i128::from(s.value) - i128::from(s.usual)).abs())));
+        let nearer = out.nearer();
+        out.note = [out.note.as_str(), &nearer].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" ");
         Ok(out)
     }
 }
@@ -414,10 +416,18 @@ impl Outlook {
         out
     }
 
+    /// A short history tests only the near future, where the error is smaller.
+    fn nearer(&self) -> String {
+        let ahead = self.targets.last().map_or(0, |t| usize::try_from(t - self.last).unwrap_or(0)).min(years(self.steps.cycle()));
+        let tested: Vec<usize> = self.series.iter().filter_map(|s| s.forecast.test).map(|t| t.ahead).filter(|n| *n < ahead).collect();
+        let Some(least) = tested.iter().min() else { return String::new() };
+        format!("Bei {} von {} Reihen reicht der Test wegen der kurzen Geschichte nur bis zu {least} von {ahead} Zeiträumen voraus. Der Fehler danach ist meist größer als angegeben.", tested.len(), self.series.len())
+    }
+
     /// How far all series together were from known values.
     fn test(&self) -> Option<Test> {
         let tests = self.series.iter().filter_map(|s| s.forecast.test);
-        tests.reduce(|a, b| Test { error: a.error + b.error, last_year: a.last_year + b.last_year, size: a.size + b.size, count: a.count + b.count })
+        tests.reduce(|a, b| Test { error: a.error + b.error, last_year: a.last_year + b.last_year, size: a.size + b.size, count: a.count + b.count, ahead: a.ahead.min(b.ahead) })
     }
 }
 

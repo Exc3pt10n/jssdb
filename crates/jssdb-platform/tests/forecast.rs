@@ -217,6 +217,16 @@ fn a_forecast_keeps_to_rights_and_locks() {
 }
 
 #[test]
+fn a_short_history_says_how_far_its_test_reaches() {
+    for (months, note) in [(18, "Bei 4 von 4 Reihen reicht der Test wegen der kurzen Geschichte nur bis zu 6 von 12 Zeiträumen voraus."), (30, "")] {
+        let f = Folder::new(&[("A", 1000), ("B", 10)], 0..months, whole_months);
+        f.app("ausfuehren", &[]).unwrap();
+        let o = f.opened().look(None, &Reach::All, "2026-01-02").unwrap();
+        assert!(o.note.starts_with(note) && o.note.is_empty() == note.is_empty(), "{}", o.note);
+    }
+}
+
+#[test]
 fn what_cannot_be_foreseen_says_why() {
     let f = Folder::new(&[("A", 1000)], 0..36, whole_months);
     for (more, message) in [

@@ -80,6 +80,12 @@ Noch in Arbeit.
 - Fehlt in der Datenbank, bis wohin ein Strom gelesen ist, bricht der Lauf ab, statt alles doppelt zu laden.
 - Fehlt eine Tabelle mit Rohdaten, etwa nach einem Schaden, und die früheren Lieferungen sind nicht mehr da, bricht der Lauf ab. Vorher wurden die Berichte ohne Meldung kleiner.
 - Kopien aus Datenbanken mit mehr als 4 Millionen Zeilen: Tauschten zwei Zeilen dort ihre Werte, konnte der Lauf „unverändert“ melden. Solche Kopien werden nach dem Update einmal neu geschrieben.
+- Berichte sortieren nach berechneten Kennzahlen jetzt mit den genauen Werten. Bisher galten Werte als gleich, die gerundet gleich aussahen, und `hoechstens` konnte die falschen Zeilen zeigen.
+- Planungsfunktionen und berechnete Kennzahlen runden genaue Hälften jetzt immer auf, etwa 33,33 % von 50. Bisher waren einzelne Werte um 0,01 zu klein.
+- Prognosen aus höchstens etwa zwei Jahren sagen jetzt dazu, wenn ihr Test nur wenige Monate voraus reicht. Der angezeigte Fehler war für ein ganzes Jahr zu klein.
+- Ist das Log der Datenbank in der Mitte beschädigt, weil Bytes eingefügt sind oder fehlen, meldet `check` das jetzt immer. Bisher konnten die Einträge dahinter ohne Meldung wegfallen.
+- Meldungen einer OData-Quelle zeigen keine Zugangsdaten mehr, auch wenn der Dienst sie zurückschickt.
+- SQL: `CAST(2.675 AS DOUBLE)` rechnet und rundet jetzt genauso wie eine Spalte vom Typ `DOUBLE`. Ohne `CAST` bleibt die Zahl genau.
 - Zahlen mit mehr als 15 Ziffern aus OData, REST, Kafka und MQTT verloren die letzten Stellen. Schon geladene berichtigt `--tabelle NAME`, wo die Quelle alles noch einmal liefert.
 
 ## 0.2.0

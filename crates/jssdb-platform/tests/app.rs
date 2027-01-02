@@ -2023,6 +2023,16 @@ fn with_roles() -> Folder {
 }
 
 #[test]
+fn computed_figures_are_sorted_before_they_are_rounded() {
+    let f = with_roles();
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [produkt]\nkennzahlen: [menge]\nberechnet:\n  anteil: {formel: menge / 1000000, nachkommastellen: 0}\n  mehr: {formel: anteil + 1, nachkommastellen: 0}\nsortierung: {nach: anteil, hoechstens: 2}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let report = f.ok(&["bericht", "@p", "summe"]);
+    let at = |t: &str| report.find(t).unwrap_or_else(|| panic!("{t}: {report}"));
+    assert!(at("10.000") < at("1.100") && at("1.100") < at("Übrige (1)"), "{report}");
+}
+
+#[test]
 fn roles_limit_the_rows_behind_every_sum() {
     let f = with_roles();
     f.ok(&["ausfuehren", "@p"]);

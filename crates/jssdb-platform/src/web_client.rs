@@ -158,7 +158,8 @@ pub fn harmless(text: &str, secrets: &[&str]) -> String {
         let url = encoded(s);
         let inside = Json::String(s.to_string()).to_string();
         let code = BASE64_STANDARD.encode(s);
-        for form in [*s, &url, &url.replace("%20", "+"), &url.to_lowercase(), &inside[1..inside.len() - 1], &code] {
+        let xml = s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        for form in [*s, &xml, &url, &url.replace("%20", "+"), &url.to_lowercase(), &inside[1..inside.len() - 1], &code] {
             text = text.replace(form, "...");
         }
     }

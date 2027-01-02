@@ -7,7 +7,7 @@
 use crate::connect::{Access, Trust};
 use crate::exact;
 use crate::stream::{Message, Positions, Read, Stream};
-use crate::web_client::{self, Address, Way, basic, unreachable};
+use crate::web_client::{self, Address, Way, basic, harmless, unreachable};
 use quick_xml::events::{BytesStart, Event};
 use serde_json::{Map, Value as Json};
 use std::time::Duration;
@@ -56,6 +56,7 @@ pub fn check_address(address: &str) -> Result<(), String> {
 pub struct OData {
     service: Address,
     sign: Option<String>,
+    password: String,
     agent: Agent,
 }
 
@@ -133,7 +134,7 @@ impl OData {
         // A gateway is in the own network.
         let agent = web_client::agent(&a.trust, Way::Direct, PATIENCE)?;
         let sign = service.user.as_ref().map(|u| basic(u, a.password.as_deref()));
-        Ok(OData { service, sign, agent })
+        Ok(OData { service, sign, password: a.password.clone().unwrap_or_default(), agent })
     }
 
     fn get(&self, path: &str, link: &str, json: bool, prefer: &str) -> Result<String, String> {
@@ -154,6 +155,7 @@ impl OData {
         let mut answer = request.call().map_err(failed)?;
         let status = answer.status().as_u16();
         let body = answer.body_mut().with_config().limit(LARGEST).read_to_string().map_err(failed)?;
+        let complaint = |body: &str| complaint(&harmless(body, &[self.sign.as_deref().unwrap_or("").trim_start_matches("Basic "), &self.password]));
         match status {
             200 => Ok(body),
             301..=308 => Err("der Dienst verweist auf eine andere Adresse. Trag diese als Quelle ein".into()),

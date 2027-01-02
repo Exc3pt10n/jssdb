@@ -113,6 +113,7 @@ JSSDB zeigt dann einen Fehler statt falscher Zahlen. Liegt der Schaden in einer 
    |---|---|
    | ein Name mit `_journal` am Ende, `plattform_sperren`, `plattform_kommentare`, `plattform_freigaben` | Das sind Eingaben von Menschen. [Zurück zum neuesten Stand](#zurück-zu-einem-früheren-zeitpunkt) |
    | das Log, das Manifest, oder `check` bricht ab | Ebenso zurück zum neuesten Stand |
+   | `plattform_positionen` oder eine `_roh`-Tabelle, die aus Kafka, MQTT oder dem Log einer Datenbank kommt | Ebenso. Solche Quellen liefern Älteres oft nicht noch einmal |
    | nur andere Tabellen | Schritt 3. Er holt alles zurück, was noch in den Dateien und Quellen steht. Bei `plattform_laeufe` fehlt danach die Liste der alten Läufe |
 
 3. **Neu berechnen.** Lösche jede beschädigte Tabelle einzeln, hier `auftraege_roh`, und lass alles neu laden:

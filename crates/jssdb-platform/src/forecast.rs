@@ -43,6 +43,8 @@ pub struct Test {
     pub last_year: f64,
     pub size: f64,
     pub count: usize,
+    /// How far ahead the furthest of them was.
+    pub ahead: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +78,7 @@ pub fn forecast(y: &[f64], cycle: usize, ahead: usize) -> Option<Forecast> {
                 t.last_year += (base[at] - real).abs();
                 t.size += real.abs();
                 t.count += 1;
+                t.ahead = t.ahead.max(at + 1);
                 errors[i].push((v - real) / growth(at));
             }
         }
