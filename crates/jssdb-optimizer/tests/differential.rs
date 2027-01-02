@@ -474,13 +474,18 @@ fn grouping_before_a_join_keeps_the_rows() {
         let more = r.below(3);
         keys.extend(named(&mut r, &s, more, "m"));
         let side: Vec<usize> = if of_right { (a.fields.len()..s.fields.len()).collect() } else { all };
-        let aggs = (0..1 + r.below(3)).map(|i| {
+        let mut aggs: Vec<_> = (0..1 + r.below(3)).map(|i| {
             let c = r.pick(&side);
             let sums = matches!(s.fields[c].ty, DataType::Int64 | DataType::Float64);
             let func = r.pick(AggFunc::ALL);
             let func = if func == AggFunc::Sum && !sums { AggFunc::Count } else { func };
             agg(&format!("a{i}"), func, if func == AggFunc::Count && r.chance(50) { None } else { Some(col(c)) })
         }).collect();
+        if r.chance(15) {
+            // These keep the grouping where it is. Two may differ in nothing but what they compare by.
+            let (arg, greatest) = (r.pick(&side), r.chance(50));
+            aggs.extend((0..2).map(|i| arg_best(&format!("b{i}"), greatest, col(arg), col(r.pick(&side)))));
+        }
         let n = Node::Aggregate { keys, aggs, input: joined.into() };
         let v = validate(n.into_plan(&db), &db).unwrap();
         let mut stats = Statistics::new(1024);
