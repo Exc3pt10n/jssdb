@@ -89,7 +89,7 @@ Zum Ausprobieren, oder wenn nur ein paar Leute mit Zugang zum Server die Seite b
 ssh -N -L 4090:127.0.0.1:4080 DEIN-KONTO@server.firma.de
 ```
 
-Danach öffnest du `http://localhost:4090` im Browser. Auch `ausliefern`, `hochladen` und `testdaten` nehmen diese Adresse. Die vordere Zahl darfst du wählen. So kann unter `http://127.0.0.1:4080` zugleich ein Projekt auf deinem PC laufen.
+Danach öffnest du `http://localhost:4090` im Browser. Auch `ausliefern`, `hochladen` und `testdaten` nehmen diese Adresse. Die vordere Zahl darfst du wählen. So kann zugleich ein Projekt auf deinem PC laufen. Öffne das dann unter `http://127.0.0.1:4080` und den Server unter `localhost`, nicht beide unter demselben Namen: Sonst meldet dich die Anmeldung am einen beim anderen ab, und dein PC bekommt das Zeichen deiner Sitzung auf dem Server.
 
 ### Als Dienst auf einem Linux-Server
 
