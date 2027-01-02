@@ -315,6 +315,14 @@ fn window(w: &Windowed, partition: &[usize], order: &[SortKey], rows: &[Row], pe
         WindowFunc::Lead(n) => at(i.checked_add(distance(n))),
         WindowFunc::Aggregate(f) => aggregate(f, last_peer)?,
         WindowFunc::Running(f) => aggregate(f, i)?,
+        WindowFunc::Collect => {
+            let all = rows[i..].iter().enumerate().take_while(|(j, _)| inside(&(i + j)));
+            let texts: Vec<_> = all.filter_map(|(_, r)| match &r[w.arg.expect("validated argument")] {
+                Value::Utf8(s) => Some(&**s),
+                _ => None,
+            }).collect();
+            if i > start || texts.is_empty() { Value::Null } else { Value::Utf8(texts.concat()) }
+        }
         WindowFunc::Framed(f, frame) => {
             let last = (i..rows.len()).take_while(inside).last().expect("the row itself");
             let frame: Vec<usize> = (start..=last).filter(|j| is_in_frame(frame, order, rows, peers, i, *j)).collect();

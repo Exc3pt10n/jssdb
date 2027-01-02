@@ -155,6 +155,7 @@ impl Writer {
                         WindowFunc::Framed(FrameFunc::First(skip), _) => (8, Some(u64::from(*skip))),
                         WindowFunc::Framed(FrameFunc::Last(skip), _) => (9, Some(u64::from(*skip))),
                         WindowFunc::Framed(FrameFunc::Nth(n), _) => (10, Some(*n)),
+                        WindowFunc::Collect => (11, None),
                     };
                     self.0.push(kind);
                     more.into_iter().for_each(|n| self.uint(n));
@@ -222,6 +223,7 @@ impl Writer {
                     Rounding::Places(p) => self.0.extend([0, *p]),
                     Rounding::Decimal(p) => self.0.extend([1, *p]),
                     Rounding::Whole => self.0.push(2),
+                    Rounding::Root => self.0.push(3),
                 }
                 self.expr(a);
             }
@@ -426,6 +428,7 @@ impl Reader<'_> {
                             let Some(unit) = FrameUnit::ALL.get(usize::from(r.byte()?)) else { return err("unknown unit of a frame") };
                             WindowFunc::Framed(func, Frame { unit: *unit, from: r.edge()?, to: r.edge()? })
                         }
+                        11 => WindowFunc::Collect,
                         _ => return err("unknown window function"),
                     };
                     Ok(Windowed { name, func, arg: if r.flag()? { Some(r.index()?) } else { None } })
@@ -498,6 +501,7 @@ impl Reader<'_> {
                 0 => Rounding::Places(self.byte()?),
                 1 => Rounding::Decimal(self.byte()?),
                 2 => Rounding::Whole,
+                3 => Rounding::Root,
                 _ => return err("unknown way to round"),
             };
             return Ok(Expr::Round(rounding, self.expr(depth + 1)?.into()));

@@ -79,7 +79,7 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
         DataType::Float64 if r.chance(20) => to_f64(expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(10) => date_part(r.pick(DatePart::ALL), expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(15) => text_fn(TextFn::ByteLength, expr(r, s, DataType::Utf8, d)),
-        DataType::Float64 if r.chance(8) => round(Rounding::Places(r.pick(&[0, 1, 2])), expr(r, s, t, d)),
+        DataType::Float64 if r.chance(8) => round(r.pick(&[Rounding::Places(0), Rounding::Places(1), Rounding::Places(2), Rounding::Root]), expr(r, s, t, d)),
         DataType::Int64 if r.chance(5) => round(r.pick(&[Rounding::Whole, Rounding::Decimal(0), Rounding::Decimal(2)]), expr(r, s, DataType::Float64, d)),
         // Mostly texts of numbers, so that not every query fails.
         t if t != DataType::Utf8 && r.chance(6) => {
@@ -144,7 +144,8 @@ fn plan(r: &mut Rng, db: &Database) -> Node {
                     if frame.unit == FrameUnit::Range && !by_i64 {
                         frame.unit = FrameUnit::Groups;
                     }
-                    let (func, arg) = match r.below(13) {
+                    let (func, arg) = match r.below(14) {
+                        13 if s.fields[c].ty == DataType::Utf8 => (WindowFunc::Collect, Some(c)),
                         8 => (WindowFunc::Framed(r.pick(&[FrameFunc::First(false), FrameFunc::First(true), FrameFunc::Last(false), FrameFunc::Last(true)]), frame), Some(c)),
                         9 => (WindowFunc::Framed(FrameFunc::Nth(r.pick(&[1, 2, 5, u64::MAX])), frame), Some(c)),
                         10 if r.chance(20) => (WindowFunc::Framed(FrameFunc::Aggregate(AggFunc::Count), frame), None),

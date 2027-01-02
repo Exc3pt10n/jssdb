@@ -128,6 +128,9 @@ pub enum WindowFunc {
     Running(AggFunc),
     /// Over the rows of a frame.
     Framed(FrameFunc, Frame),
+    /// In the first row of the partition all its texts, one after the other without NULLs; NULL in the
+    /// other rows and if there is none.
+    Collect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

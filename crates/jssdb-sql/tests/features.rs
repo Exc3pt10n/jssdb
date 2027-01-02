@@ -424,6 +424,30 @@ fn quantiles() {
 }
 
 #[test]
+fn spreads() {
+    assert_eq!(rows("SELECT stddev(id), stddev_pop(id), variance(id), var_samp(id), var_pop(id) FROM t"), ["1.5811388300841898 1.4142135623730951 2.5 2.5 2.0"]);
+    // One value is no sample.
+    assert_eq!(rows("SELECT stddev(id), stddev_pop(id), var_pop(x) FROM t WHERE id = 1"), ["NULL 0.0 0.0"]);
+    assert_eq!(rows("SELECT stddev(id), stddev_pop(id) FROM empty"), ["NULL NULL"]);
+    assert_eq!(rows("SELECT g, var_pop(n), count(*) FROM t GROUP BY g"), ["NULL 0.0 1", "a 100.0 2", "b 0.0 2"]);
+    // Decimals have a scale, and large numbers close to each other keep their digits.
+    assert_eq!(rows("SELECT var_pop(p), var_pop(CAST(p AS DOUBLE)) FROM m"), ["24.733888888888888 24.733888888888888"]);
+    assert_eq!(rows("SELECT var_pop(id + 1000000000000), var_pop(CAST(id AS DOUBLE) + 1e12) FILTER (WHERE id < 3) FROM t"), ["2.0 0.25"]);
+    assert_eq!(rows("SELECT var_pop(0.1e0) FROM t"), ["0.0"]);
+    assert_eq!(rows("SELECT sqrt(16), sqrt(2.25), sqrt(NULL), sqrt(-1) FROM t WHERE id = 1"), ["4.0 1.5 NULL NaN"]);
+}
+
+#[test]
+fn collected_texts() {
+    assert_eq!(rows("SELECT string_agg(g, ', ' ORDER BY id DESC), string_agg(id, '' ORDER BY id), group_concat(g), listagg(id, '; ') WITHIN GROUP (ORDER BY id DESC) FROM t"), ["b, a, b, a 12345 a,a,b,b 5; 4; 3; 2; 1"]);
+    assert_eq!(rows("SELECT b, string_agg(DISTINCT g, '|'), string_agg(DISTINCT g, '|' ORDER BY g DESC), string_agg(id, '+' ORDER BY g NULLS FIRST, id DESC) FILTER (WHERE id <> 3) FROM t GROUP BY b"), ["NULL a a NULL", "false b b 5+2", "true a a 4+1"]);
+    assert_eq!(rows("SELECT string_agg(DISTINCT id, ',' ORDER BY id DESC) FILTER (WHERE id > 2) FROM u"), ["9,3"]);
+    assert_eq!(rows("SELECT string_agg(id, ',') FROM empty"), ["NULL"]);
+    assert_eq!(rows("SELECT string_agg(g, ',') IS NULL, string_agg('', 'ä' ORDER BY id) FROM t WHERE id < 4 AND id <> 2"), ["false ä"]);
+    assert_eq!(rows("SELECT id, (SELECT string_agg(u.g, ',') FROM u WHERE u.id = t.id) AS all_g FROM t WHERE id < 4"), ["1 a", "2 NULL", "3 c,d"]);
+}
+
+#[test]
 fn filtered_and_distinct_aggregates() {
     assert_eq!(rows("SELECT count(*) FILTER (WHERE b), sum(n) FILTER (WHERE g = 'a'), count(n) FILTER (WHERE id > 9), max(id) FILTER (WHERE id > 9) FROM t"), ["2 40 0 NULL"]);
     assert_eq!(rows("SELECT g, avg(id) FILTER (WHERE id > 1), arg_max(id, n) FILTER (WHERE n < 30), count(DISTINCT id) FILTER (WHERE x > 1) FROM t GROUP BY g"),

@@ -28,9 +28,8 @@ fn instead_of(function: &str) -> Option<&'static str> {
         }
         "approx_count_distinct" | "count_distinct" | "uniq" | "uniqexact" => "write COUNT(DISTINCT x)",
         "topk" | "approx_top_k" | "most_common" => "MODE(x) gives the most frequent value; for more of them, group by x and number the groups with ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC)",
-        "string_agg" | "group_concat" | "listagg" | "array_agg" | "list" => {
-            "there is no aggregate that collects values; select them as rows, or take MIN(x), MAX(x) and COUNT(DISTINCT x)"
-        }
+        "array_agg" | "list" => "STRING_AGG(x, ', ' ORDER BY x) joins the values to a text",
+        "power" | "pow" => "write x * x, and SQRT(x) for the square root",
         "ifnull" | "nvl" | "isnull" => "write COALESCE(x, y)",
         "if" | "iif" | "decode" => "write CASE WHEN condition THEN x ELSE y END",
         "greatest" | "least" => "write CASE WHEN a > b THEN a ELSE b END",
@@ -173,6 +172,19 @@ pub enum Func {
     Mode,
     /// The value below which this share of all values lies.
     Quantile(Share),
+    /// The variance: of a sample, so divided by one less than the number of values, and its square root.
+    Spread { sample: bool, root: bool },
+    /// The squared distances from the mean, added up. Only made by the compiler.
+    Squares,
+    /// The texts of the first argument, one after the other, sorted by the others if there are some.
+    Collect { distinct: bool, order: Directions },
+}
+
+/// Bit i is for the key i of an order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Directions {
+    pub descending: u16,
+    pub nulls_first: u16,
 }
 
 /// `part / whole`, and whether to interpolate between two values rather than to take one.
@@ -212,6 +224,7 @@ pub enum Kind {
     TryCast(Box<Ast>, Type),
     /// To so many decimal places.
     Round(Box<Ast>, u8),
+    Sqrt(Box<Ast>),
     /// The new value of a column of this type.
     Stored(Box<Ast>, Type),
     /// The operand, if any, pairs of condition and result, and the default.
@@ -301,7 +314,7 @@ impl Kind {
     pub fn children(&self) -> Vec<&Ast> {
         match self {
             Kind::Column { .. } | Kind::Literal(_) | Kind::Value(..) | Kind::Default | Kind::Param(..) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
-            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Epoch(a) | Kind::Round(a, _) | Kind::Text(_, a)
+            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Epoch(a) | Kind::Round(a, _) | Kind::Sqrt(a) | Kind::Text(_, a)
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
@@ -2326,6 +2339,11 @@ impl Parser<'_> {
             self.need_sym(")")?;
             return self.node(pos, Kind::NullIf([a, b].into()));
         }
+        if lower == "sqrt" {
+            let x = self.expr()?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::Sqrt(x.into()));
+        }
         if lower == "round" {
             let x = self.expr()?;
             let at = self.pos();
@@ -2553,6 +2571,11 @@ impl Parser<'_> {
             "arg_max" | "argmax" | "max_by" => Func::ArgMax,
             "arg_min" | "argmin" | "min_by" => Func::ArgMin,
             "mode" => Func::Mode,
+            "stddev" | "stddev_samp" | "std" | "stdev" => Func::Spread { sample: true, root: true },
+            "stddev_pop" => Func::Spread { sample: false, root: true },
+            "variance" | "var_samp" => Func::Spread { sample: true, root: false },
+            "var_pop" => Func::Spread { sample: false, root: false },
+            "string_agg" | "group_concat" | "listagg" => Func::Collect { distinct: false, order: Directions::default() },
             "median" => Func::Quantile(Share { part: 1, whole: 2, between: true }),
             "quantile_cont" | "percentile_cont" => Func::Quantile(Share { part: 0, whole: 1, between: true }),
             "quantile_disc" | "percentile_disc" => Func::Quantile(Share { part: 0, whole: 1, between: false }),
@@ -2570,6 +2593,7 @@ impl Parser<'_> {
                 Func::Plain(f @ (Count | Sum)) if lower != "count_if" && lower != "countif" => Func::Distinct(f),
                 Func::Avg => Func::AvgDistinct,
                 Func::Plain(Min | Max) => func,
+                Func::Collect { order, .. } => Func::Collect { distinct: true, order },
                 _ => return unsupported(at, format!("DISTINCT in {}", clip(name))),
             };
         }
@@ -2612,6 +2636,39 @@ impl Parser<'_> {
                 (share.part, share.whole) = self.share(name)?;
             }
         }
+        let mut skip = 0;
+        if let Func::Collect { distinct, .. } = func {
+            let separator = if self.sym(",") { self.separator(name)? } else { ",".into() };
+            skip = separator.chars().count() as u64;
+            let before = self.node(pos, Kind::Literal(Value::Utf8(separator)))?;
+            args = vec![self.node(pos, Kind::Concat(vec![before, args.remove(0)], true))?];
+            let within = self.is_sym(")") && matches!(self.tokens.get(self.at + 1), Some(t) if matches!(&t.tok, Tok::Word(w) if w.eq_ignore_ascii_case("WITHIN")));
+            if within {
+                self.need_sym(")")?;
+                self.need_word("WITHIN")?;
+                self.need_word("GROUP")?;
+                self.need_sym("(")?;
+            }
+            let mut order = Directions::default();
+            if within || self.is_word("ORDER") {
+                self.need_word("ORDER")?;
+                self.need_word("BY")?;
+                loop {
+                    let at = self.pos();
+                    let (o, bit) = (self.order()?, args.len() - 1);
+                    if bit == 16 {
+                        return too_large(at, format!("{} with more than 16 keys to sort by", clip(name)));
+                    }
+                    order.descending |= u16::from(o.descending) << bit;
+                    order.nulls_first |= u16::from(o.nulls_first) << bit;
+                    args.push(o.ast);
+                    if !self.sym(",") {
+                        break;
+                    }
+                }
+            }
+            func = Func::Collect { distinct, order };
+        }
         if self.is_word("ORDER") {
             return unsupported(self.pos(), format!("ORDER BY in {}; ARG_MIN(x, y) takes the x with the smallest y", clip(name)));
         }
@@ -2644,7 +2701,17 @@ impl Parser<'_> {
                 _ => unsupported(pos, format!("{} as a window function; group in a subquery and join it", clip(name))),
             };
         }
-        self.node(pos, Kind::Aggregate(func, args))
+        let all = self.node(pos, Kind::Aggregate(func, args))?;
+        // Each text has the separator in front, and so has all of them.
+        if skip == 0 { Ok(all) } else { self.node(pos, Kind::Text(TextFn::Substring { skip, take: u64::MAX }, all.into())) }
+    }
+
+    fn separator(&mut self, name: &str) -> Res<String> {
+        let Tok::Str(s) = self.tok().clone() else {
+            return unsupported(self.pos(), format!("{} with a separator that is no constant text", clip(name)));
+        };
+        self.advance();
+        Ok(s)
     }
 
     /// A number from 0 to 1 as a fraction.
