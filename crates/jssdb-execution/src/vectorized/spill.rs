@@ -20,6 +20,8 @@ const MIN_PARTITIONS: usize = 16;
 const SMALLEST_BLOCK: usize = 4 << 10;
 /// More memory for each worker makes it slower, because less of it is in the cache.
 const MAX_SHARE: usize = 32 << 20;
+/// Dividing more rows at once takes longer for each, because they are not in the cache then.
+const MOST_AT_ONCE: usize = 8 << 20;
 /// Rows that are read before they are used.
 const TOGETHER: usize = 1 << 13;
 /// Rows of a partition after which it is clear how many groups there will be.
@@ -374,7 +376,7 @@ impl<'a, 's> Scatter<'a, 's> {
         }
         let bytes = self.cols.iter().map(Gathered::bytes).sum::<usize>() + 2 * self.parts.capacity();
         // What goes to the file is put together in memory and takes less than this.
-        if bytes > self.share / 3 * 2 || self.held.set(2 * bytes).is_err() { self.flush() } else { Ok(()) }
+        if bytes > (self.share / 3 * 2).min(MOST_AT_ONCE) || self.held.set(2 * bytes).is_err() { self.flush() } else { Ok(()) }
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -861,6 +863,8 @@ impl<'a> Exec<'a> {
 mod tests {
     use super::*;
 
+    type Maker = Box<dyn Fn(i64) -> Value>;
+
     #[test]
     fn rows_come_back_from_the_file_as_they_were() {
         const PARTS: usize = 20;
@@ -875,8 +879,8 @@ mod tests {
             w => Value::Int64(i * 7919 % (1 << w) - 50),
         };
         let text = |i: i64| Value::Utf8("é".repeat((i * 31 % [3, 200, 9][i as usize / 400 % 3]) as usize));
-        let sometimes = |f: Box<dyn Fn(i64) -> Value>| move |i: i64| if i % 11 == 3 { Value::Null } else { f(i) };
-        let makers: Vec<(DataType, Box<dyn Fn(i64) -> Value>)> = vec![
+        let sometimes = |f: Maker| move |i: i64| if i % 11 == 3 { Value::Null } else { f(i) };
+        let makers: Vec<(DataType, Maker)> = vec![
             (DataType::Int64, Box::new(number(0))),
             (DataType::Int64, Box::new(number(7))),
             (DataType::Int64, Box::new(sometimes(Box::new(number(13))))),

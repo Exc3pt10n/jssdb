@@ -107,18 +107,25 @@ limits than the vectorized backend. JIT and GPU keep at most 65,536 groups and d
 Only the vectorized backend uses them, and only after a query was refused memory: it starts again, and everything that
 fits runs as before. Groupings with keys, joins on keys and window functions with `PARTITION BY` then work as follows (`vectorized/spill.rs`):
 
-- Workers divide rows by the hash of their key into 16 to 1024 partitions and write them to a file when their share
-  of the limit, an eighth to a quarter divided by the threads, is used up. A grouping first collects groups in memory, so with few
-  groups nothing is written. If hardly any key of the first rows repeats and the rest would not fit, it gives up early.
+- Workers divide rows by the hash of their key into 16 to 1024 partitions. They collect rows until their share of the limit, an eighth to a quarter divided by
+  the threads, is used up, and write them to a file, the partitions one behind the other in one piece. Numbers take as many bytes there as the largest distance
+  between them needs.
+- A worker of a grouping first collects groups of its own, so with few groups nothing is divided. After that all workers put their rows into the same
+  groups, a table for each partition, and only what has no room in them goes to the file. Groups of its own for each worker would take as many
+  times the memory as there are workers: that is why 16 threads once were slower than 4. All such tables of a query together take up to a quarter of the limit. If that leaves
+  too little for the rest of the query, it runs once more without them.
+- A query gives up its first run early if hardly any key of the first rows repeats and the rest would not fit.
   The same happens if the repeated keys among the first 65,536 rows of a worker suggest more groups than fit. That estimate
   also decides how large the hash table of a partition is at first. If the temporary files then fail, for example because the disk is full, the query
   runs once more and uses all of its memory. A join whose right side turns out to be small stays in memory, too.
 - Rows with equal keys are in the same partition. So each partition is grouped, joined or passed to the window functions as if it was all there is, and only when the
   operators above ask for its rows. They filter, count or keep the first rows without ever having all groups in memory.
-  Partitions run side by side as long as they are expected to take half of the limit together.
+  Partitions run side by side as long as they are expected to take half of what those tables leave of the limit.
 - The file is in the directory of the database, or in that of the system for temporary files if there is none or it cannot be
   written. It has no name on Linux and is deleted by Windows when it is closed, so nothing is left if the process
   is killed. There is no limit for its size; a full disk ends the query with an error.
+- On Windows each thread reads and writes through a handle of its own (`storage/src/handles.rs`), also in table files from 16 MiB on. Windows lets threads that share
+  one wait for each other, even if all they read is in its memory.
 
 What still has to fit into the limit: the rows of a result, sorts without a small `LIMIT`, window functions without `PARTITION BY`, and all rows of a partition, which can be too many if one value of the key is very frequent.
 

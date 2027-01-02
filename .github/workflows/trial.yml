@@ -28,7 +28,7 @@ jobs:
       - run: |
           duck=duck/duckdb_cli/duckdb.exe; ext=$(find duck -name "tpch*.duckdb_extension" | head -1); tduck=$duck
           pip install -q --no-deps --target duck200 duckdb-cli==2.0.0 && tduck=duck200/duckdb_cli/duckdb.exe
-          for t in 4 16 1; do for exe in "$PWD/../target-before/release/jssdb.exe" "$PWD/target/release/jssdb.exe"; do
+          for t in 1 16; do for exe in "$PWD/../target-before/release/jssdb.exe" "$PWD/target/release/jssdb.exe"; do
             echo "== $exe $t"
             target/release/examples/measure_duckdb.exe --jssdb "$exe" --duckdb "$PWD/$duck" --dir "$PWD/data" --out l.tsv --area large --threads $t --reps 3 --tpch "$PWD/$ext" --tpch-duckdb "$PWD/$tduck" 2>&1 | tail -4 || true
             cat l.tsv; rm -rf data/full/large.jssdb
