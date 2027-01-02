@@ -2,7 +2,7 @@
 
 **Data and queries**
 - Types are bool, i64, f64, utf8, date, timestamp, timestamptz and decimal with up to 38 digits. Sums and products of those
-  with up to 18 digits must fit into 18 digits as well, unless a `CAST` makes them longer. [Longer ones](sql.md#rules) are slower. Models of the platform have at most 18 digits. Times with a time zone are always shown in UTC, and months can only be added to constant dates.
+  with up to 18 digits must fit into 18 digits as well, unless a `CAST` makes them longer. [Longer ones](sql.md#rules) are slower. Models of the platform have at most 18 digits. Times with a time zone are always shown in UTC, and `CURRENT_DATE` is the day in UTC.
 - The [SQL subset](sql.md) is what the platform and common tools needed, not the whole language.
 - `DELETE`, `UPDATE` and `MERGE` change one table each. Each statement
   makes the next query [write the columns it reads anew](storage-design.md#noted-changes), about 30 ms for two columns of 10M rows, and logs updated

@@ -284,6 +284,7 @@ impl<'a> Emitter<'a> {
             Expr::ToF64(_) => return no("to-f64"),
             Expr::If(..) => return no("if"),
             Expr::DatePart(..) => return no("part of a date"),
+            Expr::Call(f, _) => return no(f.name()),
             Expr::Long(..) => return no("decimals with more than 18 digits"),
             Expr::Zone(..) => return no("time zones"),
             Expr::Concat(..) | Expr::ToText(..) => return no("making texts"),

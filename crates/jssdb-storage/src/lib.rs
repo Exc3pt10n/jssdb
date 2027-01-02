@@ -48,7 +48,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::AtomicU64;
 use stored::{Held, Values};
 
@@ -425,6 +425,18 @@ impl Table {
     }
 }
 
+/// The table that a SELECT without FROM reads. Every database has it, but does not list it. Nothing else can have this name:
+/// neither a statement nor an argument of a program can contain such a character. A table can well be called "".
+pub const ONE_ROW: &str = "\0one row";
+
+fn one_row() -> &'static Table {
+    static ONE: OnceLock<Table> = OnceLock::new();
+    ONE.get_or_init(|| {
+        let field = Field::new("x", DataType::Int64, false);
+        Table::from_rows(vec![field], &[vec![Value::Int64(0)]]).expect("one integer")
+    })
+}
+
 /// What a name in a database can stand for.
 #[derive(Clone, Debug)]
 pub enum Object {
@@ -491,14 +503,14 @@ impl Database {
     /// A copy of the table or view of this name, which shares the memory of the table.
     pub fn object(&self, name: &str) -> Option<Object> {
         let view = || self.views.get(name).map(|v| Object::View((**v).clone()));
-        self.table(name).cloned().map(Object::Table).or_else(view)
+        self.tables.get(name).map(|t| Object::Table((**t).clone())).or_else(view)
     }
     /// All views in name order.
     pub fn views(&self) -> impl Iterator<Item = (&str, &jssdb_types::View)> {
         self.views.iter().map(|(n, v)| (n.as_str(), &**v))
     }
     pub fn table(&self, name: &str) -> Option<&Table> {
-        self.tables.get(name).map(|t| &**t)
+        if name == ONE_ROW { Some(one_row()) } else { self.tables.get(name).map(|t| &**t) }
     }
     /// Makes a clone of the table first if a clone of the database shares it.
     pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {
@@ -533,7 +545,7 @@ impl Database {
 
 impl Catalog for Database {
     fn table_schema(&self, name: &str) -> Option<&Schema> {
-        self.tables.get(name).map(|t| &t.schema)
+        self.table(name).map(|t| &t.schema)
     }
     fn rules(&self, table: &str) -> Option<&Rules> {
         self.tables.get(table)?.rules.as_deref()

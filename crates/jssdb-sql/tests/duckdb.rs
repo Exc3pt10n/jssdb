@@ -383,7 +383,8 @@ impl Gen<'_> {
                     "t a FULL JOIN u b ON a.id = b.k AND a.n > b.n LEFT JOIN t c ON c.id = b.id",
                     "t a LEFT JOIN u b ON a.id = b.k FULL JOIN t c ON c.id = b.id AND a.x > c.x",
                     "t a FULL JOIN u b ON a.id = b.k FULL JOIN t c ON c.id = a.k",
-                    "t a CROSS JOIN u b RIGHT JOIN t c ON c.id = b.id AND c.k = a.id"]).into()
+                    "t a CROSS JOIN u b RIGHT JOIN t c ON c.id = b.id AND c.k = a.id",
+                    "t a JOIN u b USING (id) LEFT JOIN t c USING (id)", "t a JOIN u b USING (id, k) LEFT JOIN t c USING (k)", "t a FULL JOIN u b USING (k) JOIN t c ON c.id = b.id"]).into()
             }
             2 => {
                 self.tables = vec!["s"];
@@ -501,7 +502,16 @@ impl Gen<'_> {
                 items.push(format!("{call} OVER ({by}ORDER BY {} DESC)", self.aggregate_number()));
             }
             if !keys.is_empty() {
-                tail += &format!(" GROUP BY {}", keys.join(", "));
+                let by = keys.join(", ");
+                // DuckDB confuses keys that are the same column.
+                let same = keys.len() == 2 && keys[0].rsplit('.').next() == keys[1].rsplit('.').next();
+                let by = if !same && self.r.below(3) == 0 {
+                    items.push(format!("grouping({by})"));
+                    self.r.pick(&["ROLLUP (#)", "CUBE (#)", "GROUPING SETS ((#), ())", "GROUPING SETS (#, (#))"]).replace('#', &by)
+                } else {
+                    by
+                };
+                tail += &format!(" GROUP BY {by}");
             }
             match self.r.below(6) {
                 0 | 1 => tail += &format!(" HAVING {} > {}", self.aggregate_number(), self.r.below(4)),
@@ -854,6 +864,45 @@ fn fixed_queries() {
         "SELECT * FROM t",
         "SELECT id, id, n AS id_1 FROM t",
         "SELECT * FROM t JOIN u ON t.id = u.id",
+        "SELECT * FROM t JOIN u USING (id)",
+        "SELECT g, k, count(*) AS c, sum(n), avg(n), min(x), grouping(g), grouping(g, k) FROM t GROUP BY ROLLUP (g, k)",
+        "SELECT g, k, sum(p), count(DISTINCT n), median(n), grouping(k) AS a FROM t WHERE id > 3 GROUP BY CUBE (g, k) ORDER BY a, sum(p), 1, 2",
+        "SELECT g, k, b, count(*) FROM t GROUP BY GROUPING SETS ((g, k), (b), (), ())",
+        "SELECT g, k, count(*) FROM t GROUP BY g, ROLLUP (k)",
+        "SELECT g, k, b, count(*) FROM t GROUP BY ROLLUP ((g, k), b), CUBE (b)",
+        "SELECT g, k FROM t GROUP BY ROLLUP (g, k)",
+        "SELECT g FROM t GROUP BY ROLLUP (g, g)",
+        "SELECT DISTINCT g, k FROM t GROUP BY GROUPING SETS (ROLLUP (g, k), g, CUBE (k))",
+        "SELECT g, count(*), sum(n) FROM t WHERE id < 0 GROUP BY ROLLUP (g)",
+        "SELECT count(*), sum(n) FROM t WHERE id < 0 GROUP BY ()",
+        "SELECT 1 FROM t GROUP BY ()",
+        "SELECT g, k, sum(n) FROM t GROUP BY ROLLUP (g, k) HAVING grouping(k) = 1 AND count(*) > 1",
+        "SELECT k % 3 AS j, count(*) * 1.0 / max(count(*)) OVER () FROM t GROUP BY ROLLUP (k % 3)",
+        "SELECT id, count(*) FROM t FULL JOIN u USING (id) GROUP BY CUBE (id)",
+        "SELECT g, string_agg(CAST(id AS VARCHAR), ',' ORDER BY id), stddev(n) FILTER (WHERE id > 2) FROM t GROUP BY ROLLUP (g)",
+        "SELECT * FROM (SELECT g, k, n FROM t) s PIVOT (sum(n) FOR k IN (1, 2, NULL, 4))",
+        "SELECT * FROM (SELECT g, k, n, b FROM t) s PIVOT (sum(n) AS s, count(*) AS c FOR k IN (1 AS one, 2) b IN (true AS t, false AS f)) AS p WHERE g > 'a'",
+        "SELECT * FROM t PIVOT (count(*) FOR g IN ('a' AS a, 'b' AS b) GROUP BY k)",
+        "SELECT * FROM (SELECT d, n FROM t) s PIVOT (max(n) FOR d IN (DATE '1970-01-01' AS x, DATE '2013-07-01' AS y))",
+        "SELECT * FROM (SELECT k, n FROM t) s PIVOT (count(DISTINCT n) FILTER (WHERE n > 0) AS c, max(n) AS r FOR k IN (1, 2, 3))",
+        "SELECT * FROM (SELECT id, k, n FROM t) s UNPIVOT (v FOR what IN (k AS 'key', n))",
+        "SELECT * FROM (SELECT id, k, n FROM t) s UNPIVOT INCLUDE NULLS (v FOR what IN (k, n)) AS q WHERE id > 2",
+        "SELECT DISTINCT ON (k) k, id, g FROM t ORDER BY id DESC",
+        "SELECT DISTINCT ON (k, g) id FROM t ORDER BY k, g DESC, n, id LIMIT 7",
+        "SELECT DISTINCT ON (1) k % 3 AS j, count(*) AS c, sum(n) FROM t GROUP BY k ORDER BY count(*), k",
+        "SELECT * FROM (SELECT DISTINCT ON (g) id, rank() OVER (ORDER BY id) AS r FROM t ORDER BY n DESC NULLS LAST, id) q WHERE r > 3",
+        "SELECT id FROM t WHERE id IN (SELECT DISTINCT ON (g) id FROM u ORDER BY id) AND EXISTS (SELECT DISTINCT ON (g) 1 FROM u ORDER BY id)",
+        "SELECT * FROM t LEFT JOIN u USING (id, k)",
+        "SELECT * FROM t RIGHT JOIN u USING (k)",
+        "SELECT * FROM t FULL JOIN u USING (k, id)",
+        "SELECT u.*, id, t.id, u.id FROM t FULL JOIN u USING (id)",
+        "SELECT * FROM t JOIN u USING (id) LEFT JOIN t c USING (id)",
+        "SELECT * FROM t FULL JOIN u USING (id) FULL JOIN (SELECT id + 3 AS id, k AS z FROM t) c USING (id)",
+        "SELECT * FROM t RIGHT JOIN u USING (id) LEFT JOIN t c USING (id)",
+        "SELECT id, count(*), count(t.n), sum(u.n) FROM t FULL JOIN u USING (id) GROUP BY id HAVING id > 2",
+        "SELECT k + 1 AS j, max(id) FROM t FULL JOIN u USING (k, id) WHERE id % 2 = 1 GROUP BY k ORDER BY k",
+        "SELECT id, sum(count(*)) OVER (ORDER BY id) FROM t RIGHT JOIN u USING (id) GROUP BY id",
+        "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM u JOIN t c USING (id) WHERE id = t.k)",
         "SELECT * FROM t RIGHT JOIN u ON t.id = u.k",
         "SELECT * FROM t FULL JOIN u ON t.id = u.k",
         "SELECT count(*) FROM t FULL JOIN u ON t.id = u.k + 5",
@@ -900,6 +949,30 @@ fn fixed_queries() {
         "SELECT g || '-' || k AS key, count(*), min(d::VARCHAR) FROM t WHERE g || k LIKE '%1' OR g || k > 'b' GROUP BY key",
         "SELECT t.id, u.id FROM t JOIN u ON t.g || t.k = u.g || u.k",
         "WITH RECURSIVE r(id, path) AS (SELECT id, '/' || id FROM t WHERE id < 5 UNION ALL SELECT r.id + 1, path || '/' || r.id + 1 FROM r WHERE r.id < 8) SELECT * FROM r",
+        "SELECT abs(n), abs(x), abs(p), sign(n), sign(x), sign(p), abs(-2.5), abs(-3), sign(-0.5) FROM t WHERE n > -9000000000000000000 AND NOT x > 1e308",
+        "SELECT n % 7, mod(n, -3), p % 7, p % 0.03, x % 3.7, mod(id, 2), -7 % 3, 7.5 % 2, -7.5 % -2 FROM t",
+        "SELECT floor(x), ceil(x), ceiling(x), trunc(x), floor(p), ceil(p), trunc(p), floor(-p), ceil(-p), floor(2.5), ceil(-2.5), floor(-2.5), trunc(-2.5) FROM t",
+        "SELECT greatest(id, n), least(id, n, 3), greatest(g, k::VARCHAR, 'b'), least(x, p::DOUBLE, n::DOUBLE), greatest(d, DATE '2020-01-01'), greatest(NULL, n, NULL), least(p, 1.5), greatest(b, false), greatest(n) FROM t",
+        "SELECT exp(x), ln(abs(x) + 1), log10(abs(x) + 1), log(100), power(x, 2), pow(2, 10), exp(1) FROM t WHERE abs(x) < 100",
+        "SELECT trim('  a b '), ltrim('  a '), rtrim(' a  '), trim(g, 'ab'), trim('xxaxx', 'x'), ltrim(g || 'a', 'a'), rtrim(g || 'a', g), trim(BOTH 'x' FROM 'xax'), trim(LEADING FROM ' a '), trim(TRAILING 'x' FROM g || 'xx') FROM t",
+        "SELECT replace(g, 'a', 'xyz'), replace(g || g, g, k::VARCHAR), replace('aaa', 'aa', 'b'), replace(g, '', 'x'), length(g), length('größer'), len(g || g) FROM t",
+        "SELECT left(g || 'größer', 3), right(g || 'größer', 3), left('größer', -2), right('größer', -2), left('größer', id::INTEGER % 9 - 4), right('größer', id::INTEGER % 9 - 4), left(g, 0) FROM t",
+        "SELECT substring('größer', id % 5 + 1), substring('größer', id % 5 + 1, id % 3), substring(g || 'abc' FROM 2 FOR id) FROM t",
+        "SELECT split_part('a-b--c', '-', id::INTEGER % 11 - 5), split_part(g || ',' || k, ',', 2) FROM t WHERE id % 11 <> 5",
+        "SELECT strpos('größer', g), instr(g || 'ß', 'ß'), position('ß' IN 'größer'), strpos(g, ''), position(g || '' IN 'abab') FROM t",
+        "SELECT contains(g, 'a'), contains(g || '%', '%'), starts_with(g, 'a'), starts_with(g || 'b', g), ends_with(g, 'b'), ends_with(g || 'b', k::VARCHAR), contains('abc', g), starts_with('', '') FROM t",
+        "SELECT ifnull(n, 0), concat_ws(', ', g, NULL, n, 'x'), concat_ws('', g, 'y'), concat_ws('-', NULL) FROM t",
+        "SELECT year(d), month(ts), day(d), hour(ts), minute(ts), second(ts), date_part('year', ts), quarter(d), week(d), dayofyear(ts), isodow(d), isoyear(d) FROM t",
+        "SELECT extract(quarter FROM ts), extract(week FROM ts), extract(isoyear FROM ts), extract(dow FROM d), extract(isodow FROM ts), extract(doy FROM d), extract(quarter FROM DATE '1969-12-31'), extract(week FROM DATE '2021-01-03'), extract(dow FROM DATE '1969-12-28') FROM t",
+        "SELECT last_day(d), last_day(ts), (d + INTERVAL 1 MONTH)::DATE, ts + INTERVAL 13 MONTH, ts - INTERVAL 1 YEAR, (d - INTERVAL 2 QUARTER)::DATE, ts + INTERVAL 90 MINUTE, d + INTERVAL 5 HOUR, ts - INTERVAL 2 WEEK, date_add(ts, INTERVAL 1 MONTH) FROM t",
+        "SELECT g, count(*), sum(abs(n) % 10) FROM t WHERE left(g, 1) = 'a' OR n % 2 = 0 GROUP BY g, upper(left(g, 1)) ORDER BY length(g), g",
+        "SELECT 1, 'a' || 'b', 2 + 3",
+        "SELECT 1 AS a WHERE false",
+        "SELECT count(*), max(3)",
+        "SELECT 1 AS a UNION ALL SELECT id FROM t UNION SELECT 2 EXCEPT SELECT 3",
+        "SELECT * FROM (SELECT 7 AS a, NULL::VARCHAR AS b) q JOIN t ON q.a = t.id",
+        "SELECT id, (SELECT 5) AS f FROM t WHERE id IN (SELECT 3) AND id = (SELECT 3)",
+        "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 9) SELECT i, count(t.id) FROM r LEFT JOIN t ON t.id % 9 = r.i GROUP BY i",
         "SELECT a.id, s.m FROM t a JOIN (SELECT k, max(n) AS m FROM u GROUP BY k) s ON s.k = a.k ORDER BY s.m, 1",
     ];
     compare(&db, script, &queries.map(String::from));

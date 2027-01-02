@@ -4,6 +4,7 @@
 
 mod alter;
 mod change;
+mod clock;
 mod compile;
 mod content;
 mod define;
@@ -27,7 +28,7 @@ pub use rules::{Delta, check_changes, check_foreign, concerned};
 
 use jssdb_jqir::{Catalog, Plan};
 use jssdb_storage::Table;
-use jssdb_types::{DataType, Field, Meaning, Schema, Value};
+use jssdb_types::{Meaning, Schema, Value};
 use params::{Inferred, Params};
 use std::fmt;
 
@@ -93,6 +94,8 @@ pub struct Query {
     /// What the integers in the other output columns stand for. The plan does not know
     /// that, so `strip_hidden` adds it to the schema of the result.
     pub meanings: Vec<Meaning>,
+    /// Whether it asks for the current time, so that the same query has another result later without any change of the tables.
+    pub clock: bool,
 }
 
 impl Query {
@@ -138,19 +141,10 @@ pub fn compile(sql: &str, catalog: &dyn Catalog) -> Result<Query, SqlError> {
     }
 }
 
-/// The table that a SELECT without FROM reads. No statement can name it, and a catalog needs it only for
-/// `Environment::postgres`. It has one row, see `one_row`.
-pub const ONE_ROW: &str = "";
-
-pub fn one_row() -> Table {
-    let field = Field::new("x", DataType::Int64, false);
-    Table::from_rows(vec![field], &[vec![Value::Int64(0)]]).expect("one integer")
-}
-
 /// What a statement can refer to besides tables.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Environment<'a> {
-    /// Allow SELECT without FROM, and name columns without an alias as PostgreSQL does.
+    /// Name columns without an alias as PostgreSQL does.
     pub postgres: bool,
     /// Values of functions without arguments, in lower case. `current_user` and its like are also written without brackets.
     pub constants: &'a [(&'a str, Value)],
@@ -192,6 +186,14 @@ pub fn describe(
 }
 
 fn translate(sql: &str, catalog: &dyn Catalog, env: &Environment, params: Params) -> Result<Statement, SqlError> {
+    let (mut done, clock) = clock::with_clock(|| translate_now(sql, catalog, env, params));
+    if let Ok(Statement::Query(q)) = &mut done {
+        q.clock = clock;
+    }
+    done
+}
+
+fn translate_now(sql: &str, catalog: &dyn Catalog, env: &Environment, params: Params) -> Result<Statement, SqlError> {
     let fail = |(offset, kind, message)| SqlError::new(sql, offset, kind, message);
     if sql.len() > MAX_SQL_BYTES {
         return Err(fail((0, ErrorKind::TooLarge, format!("more than {MAX_SQL_BYTES} bytes"))));
