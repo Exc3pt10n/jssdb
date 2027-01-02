@@ -114,3 +114,16 @@ fn recursive_queries_and_errors_stay_the_same() {
     let r = planner.execute(&plan(STAR, &db), &db, Backend::Reference, Limits::default(), &cancel);
     assert_eq!(r.err(), Some(Error::Cancelled));
 }
+
+/// Aggregates that differ only in what they go by are two.
+#[test]
+fn the_same_value_by_different_measures() {
+    let sql = "SELECT product, ARG_MAX(amount, product + amount) AS a, ARG_MAX(amount, 0 - amount) AS b, ARG_MAX(amount, 0 - amount) AS c, AVG(amount) AS m \
+        FROM sales GROUP BY product ORDER BY product";
+    let db = setup(30_000);
+    let (seen, r) = runs(sql, &db, |_| false);
+    let rows = r.unwrap();
+    assert_eq!(rows, want(sql, &db));
+    assert!(rows.iter().any(|row| row[1] != row[2]) && rows.iter().all(|row| row[2] == row[3]));
+    assert_ne!(seen[0], *plan(sql, &db).plan());
+}

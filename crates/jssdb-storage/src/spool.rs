@@ -431,9 +431,13 @@ impl Source for Pieced {
         }
         Ok(c.zones.get_or_init(|| Arc::new(all)).clone())
     }
-    fn rest(&self) {
+    fn keep(&self, room: usize) {
         let parts = self.0.iter().flat_map(|c| &c.parts);
-        parts.for_each(|p| if let Place::Column(c) = p { c.rest() });
+        parts.for_each(|p| if let Place::Column(c) = p { c.keep(room) });
+    }
+    fn rest(&self, room: usize) {
+        let parts = self.0.iter().flat_map(|c| &c.parts);
+        parts.for_each(|p| if let Place::Column(c) = p { c.rest(room) });
     }
     fn bytes(&self, column: usize) -> usize {
         let c = &self.0[column];

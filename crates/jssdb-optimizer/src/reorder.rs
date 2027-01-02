@@ -117,7 +117,7 @@ impl Reducer<'_, '_> {
             let read: Option<Vec<&Expr>> = match &n {
                 Node::Project { exprs, .. } => Some(exprs.iter().map(|(_, e)| e).collect()),
                 Node::Aggregate { keys, aggs, .. } => {
-                    Some(keys.iter().map(|(_, e)| e).chain(aggs.iter().filter_map(|a| a.arg.as_ref())).collect())
+                    Some(keys.iter().map(|(_, e)| e).chain(aggs.iter().flat_map(|a| a.args())).collect())
                 }
                 _ => None,
             };

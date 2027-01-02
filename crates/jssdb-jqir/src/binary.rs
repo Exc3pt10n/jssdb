@@ -107,9 +107,7 @@ impl Writer {
                         self.uint(s.whole as u64);
                     }
                     self.0.push(u8::from(a.arg.is_some()));
-                    if let Some(e) = &a.arg {
-                        self.expr(e);
-                    }
+                    a.args().for_each(|e| self.expr(e));
                 }
                 self.node(input);
             }
@@ -381,6 +379,9 @@ impl Reader<'_> {
                     let name = r.text()?;
                     let func = match r.byte()? {
                         4 => AggFunc::Squares,
+                        7 => AggFunc::LongSum,
+                        8 => AggFunc::ArgMin,
+                        9 => AggFunc::ArgMax,
                         tag @ (5 | 6) => {
                             let mut number = || i64::try_from(r.uint()?).or_else(|_| err("a share is too large"));
                             AggFunc::Quantile(Share { part: number()?, whole: number()?, between: tag == 6 })
@@ -391,7 +392,8 @@ impl Reader<'_> {
                         },
                     };
                     let arg = if r.flag()? { Some(r.expr(0)?) } else { None };
-                    Ok(Aggregate { name, func, arg })
+                    let by = if matches!(func, AggFunc::ArgMin | AggFunc::ArgMax) { Some(r.expr(0)?) } else { None };
+                    Ok(Aggregate { name, func, arg, by })
                 })?,
                 input: self.node(d)?.into(),
             },

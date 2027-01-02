@@ -45,11 +45,16 @@ pub(crate) fn simplify(n: Node, r: &Reducer) -> Result<Node> {
             (AggFunc::Count, Some(Expr::Column(c))) if !schema.fields[c].nullable => {}
             (_, arg) => a.arg = arg,
         }
-        let equal = |b: &Option<Expr>| match (&a.arg, b) {
+        let equal = |a: &Option<Expr>, b: &Option<Expr>| match (a, b) {
             (Some(x), Some(y)) => same(x, y),
             (x, y) => x.is_none() && y.is_none(),
         };
-        let known = new.iter().position(|b| b.func == a.func && equal(&b.arg));
+        // Whoever adds a field to aggregates must compare it here.
+        let alike = |b: &Aggregate| {
+            let Aggregate { name: _, func, arg, by } = b;
+            *func == a.func && equal(arg, &a.arg) && equal(by, &a.by)
+        };
+        let known = new.iter().position(alike);
         from.push((known.unwrap_or(new.len()), float));
         if known.is_none() {
             new.push(a);

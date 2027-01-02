@@ -10,6 +10,7 @@ mod file;
 mod format;
 mod log;
 mod manifest;
+mod blocks;
 mod narrow;
 mod pack;
 mod piece;
