@@ -39,7 +39,7 @@ Noch in Arbeit.
 
 **Besser**
 
-- Abfragen, die mehrere Tabellen verbinden, sind schneller, im Test mit TPC-H bis zu doppelt so schnell.
+- Abfragen, die mehrere Tabellen verbinden, sind schneller, im Test mit TPC-H meist anderthalb- bis dreimal so schnell. Auch Durchschnitte und Filter mit mehreren Bedingungen brauchen weniger Zeit.
 - `vorschlag` legt Planungen nur noch mit `--mit-planung` an, rechnet Menge mal Preis aus und gibt Berichten lesbare Titel.
 - `CREATE TABLE ... AS SELECT` und `INSERT ... SELECT` mit vielen Zeilen sind in SQL fünf- bis zehnmal so schnell und brauchen viel weniger Speicher.
 - `UPDATE`, `DELETE` und `MERGE` in großen Tabellen sind drei- bis vierzehnmal so schnell. Die erste Abfrage danach dauert dafür einige Millisekunden länger.

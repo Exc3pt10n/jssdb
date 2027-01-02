@@ -37,8 +37,11 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
 - Which integer keys a build side has is kept as a set with one bit for each integer between the smallest and the largest key
   (`vectorized/keyset.rs`), if there are not too many gaps. A semi or anti join on one key without a further condition needs nothing else, so
   neither side gets an index. Before other joins such a set sorts out probe rows without a partner, straight from narrow numbers, if the join
-  looks up at least four times as many rows as it has keys and there are gaps. It pauses for some batches when it lets nearly all rows pass,
-  and is left out if memory is short.
+  looks up at least four times as many rows as it has keys and there are gaps. This happens as early as the column of the key is there: before
+  other joins, and before filters if the set has few of the keys, but never before something that could fail. It pauses for some batches
+  when it lets nearly all rows pass, and is left out if memory is short.
+- With a count of the keys before each word, a set also tells the place of a key among all keys. It then replaces the hash table.
+- A batch of which at most one row in 16 is left after a filter or a set is copied into a small one (`vectorized/compact.rs`).
 - `LIKE` on plain text searches the text of a whole batch at once for the longest part of the pattern, and checks only
   the rows where it occurs.
 - A join on text that comes in dictionary codes looks up each string of the dictionary once, not each row.

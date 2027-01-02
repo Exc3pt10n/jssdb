@@ -6,19 +6,21 @@
 //! keys, which no result depends on: rows are bags until sorted, and sorting breaks
 //! ties by value.
 
-use super::keyset::{CACHED, KeySet};
+use super::keyset::{CACHED, KeySet, Ranks};
 use super::*;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64};
 
 /// Finds the first build row for a key. Rows are stored plus one and 0 means none,
 /// because zeroed memory is free until it is used.
-enum JoinIndex {
+enum JoinIndex<'a> {
     /// Unique keys: the build columns themselves are stored in key order, so row
     /// `key - min` has the key if `present`, which is empty if every row is there.
     Direct { min: i64, rows: usize, present: Vec<u8> },
     /// First row for key `min + i`; used when build keys are dense integers.
     Dense { min: i64, first: Vec<u32> },
+    /// First row for each key that occurs, in the order of the keys; used for other integers that are not too far apart.
+    Ranked { ranks: Ranks<'a>, first: Vec<u32> },
     /// Open addressing with one slot per distinct key: low half of the hash, first row.
     Hash { slots: Vec<u64>, hash: IntHash },
 }
@@ -33,7 +35,7 @@ pub(super) struct JoinTable<'a> {
     probe_types: Vec<Option<DataType>>,
     build_types: Vec<Option<DataType>>,
     cols: Vec<Vector<'a>>,
-    index: JoinIndex,
+    index: JoinIndex<'a>,
     /// Next row with the same key, stored like in the index.
     next: Vec<u32>,
     /// For a text key: the first build row for each code of a dictionary, stored like in
@@ -53,7 +55,7 @@ pub(super) struct JoinTable<'a> {
     /// of each key until the probing has ended.
     marks: Option<Vec<AtomicU8>>,
     /// For some of the keys: which values the build side has, and the probe column.
-    sets: Vec<(KeySet<'a>, usize)>,
+    sets: Vec<(Arc<KeySet<'a>>, usize)>,
 }
 
 /// Hash the keys of some rows, leaving out those with a NULL.
@@ -228,6 +230,15 @@ impl<'a> JoinTable<'a> {
                     put(i as u32, row.wrapping_sub(1), row != 0);
                 });
             }
+            JoinIndex::Ranked { ranks, first } => {
+                let (sel, d) = live_ints(b, self.probe_keys[0]);
+                k::for_each_set(&sel, |i| {
+                    // All keys with a place have a row.
+                    if let Some(at) = ranks.place(d[i]) {
+                        put(i as u32, first[at] - 1, true);
+                    }
+                });
+            }
             JoinIndex::Hash { slots, hash } => {
                 let mut rows = Vec::with_capacity(live);
                 k::for_each_set(&b.sel, |i| rows.push(i));
@@ -265,12 +276,6 @@ impl<'a> JoinTable<'a> {
         !matches!(self.index, JoinIndex::Hash { .. })
     }
 
-    /// Drop probe rows that find no partner, if that is easy to see and they are not needed. Says whether any are left.
-    pub(super) fn thin(&self, b: &mut Batch) -> bool {
-        let wanted = self.marks.is_some() || matches!(self.kind, JoinKind::Inner | JoinKind::Semi);
-        !wanted || self.sets.iter().all(|(s, column)| s.thin(b, *column))
-    }
-
     /// Join one probe batch, emitting output batches of bounded size.
     /// `probe` needs the keys in plain form.
     pub(super) fn settle_keys(&self, b: &mut Batch, simd: SimdLevel) {
@@ -298,11 +303,28 @@ impl<'a> JoinTable<'a> {
 
     /// The output columns of some pairs of rows. `all`: these are all rows of `b`, in order.
     fn pairs(&self, b: &Batch<'a>, left: &[u32], right: &[u32], all: bool) -> Batch<'a> {
-        let l = b.cols.iter().zip(&self.probe_types).map(|(c, t)| match t {
+        self.some_pairs(b, left, right, all, &|_| true)
+    }
+
+    /// The same before the condition is checked. Semi and anti joins do not put out the pairs, so they need no other columns.
+    fn candidates(&self, b: &Batch<'a>, left: &[u32], right: &[u32], all: bool) -> Batch<'a> {
+        if self.kind == JoinKind::Left {
+            return self.pairs(b, left, right, all);
+        }
+        let mut used = vec![false; self.probe_types.len() + self.build_types.len()];
+        self.condition.iter().for_each(|c| mark(c, &mut used));
+        self.some_pairs(b, left, right, all, &|c| used[c])
+    }
+
+    /// Only columns that are `wanted`, by their place in the output.
+    fn some_pairs(&self, b: &Batch<'a>, left: &[u32], right: &[u32], all: bool, wanted: &dyn Fn(usize) -> bool) -> Batch<'a> {
+        // The left columns of the query come first, whichever side they are on here.
+        let (first_l, first_r) = if self.marks.is_some() { (self.build_types.len(), 0) } else { (0, self.probe_types.len()) };
+        let l = b.cols.iter().zip(&self.probe_types).enumerate().map(|(i, (c, t))| match t.filter(|_| wanted(first_l + i)) {
             Some(_) if all => c.clone(),
-            _ => gather(c, *t, left),
+            t => gather(c, t, left),
         });
-        let r = self.cols.iter().zip(&self.build_types).map(|(c, t)| gather(c, *t, right));
+        let r = self.cols.iter().zip(&self.build_types).enumerate().map(|(i, (c, t))| gather(c, t.filter(|_| wanted(first_r + i)), right));
         let (cols, len) = (if self.marks.is_some() { r.chain(l).collect() } else { l.chain(r).collect() }, left.len());
         Batch { len, cols, sel: ones(len).into() }
     }
@@ -356,11 +378,27 @@ impl<'a> JoinTable<'a> {
             return Ok(());
         }
         self.each_pair(left, right, o.batch, &mut |left, right| {
-            let pairs = self.hits(self.pairs(b, left, right, in_order && left.len() == b.len), o)?;
+            let pairs = self.hits(self.candidates(b, left, right, in_order && left.len() == b.len), o)?;
             k::for_each_set(&pairs.sel, |i| mark(right[i]));
             // Semi and anti joins have nothing to emit yet, but a chain can be long.
             emit(if outer { pairs } else { Batch { len: 0, cols: vec![], sel: vec![].into() } })
         })
+    }
+
+    /// Which probe rows cannot find a partner, if those are not needed.
+    pub(super) fn sets(&self) -> &[(Arc<KeySet<'a>>, usize)] {
+        let wanted = self.marks.is_some() || matches!(self.kind, JoinKind::Inner | JoinKind::Semi);
+        if wanted { &self.sets } else { &[] }
+    }
+
+    pub(super) fn probe_width(&self) -> usize {
+        self.probe_types.len()
+    }
+
+    /// Whether leaving out a probe row changes nothing but what the join yields for it, and the output begins with
+    /// the probe columns.
+    pub(super) fn is_plain(&self) -> bool {
+        self.marks.is_none() && self.condition.is_none_or(infallible)
     }
 
     pub(super) fn marks(&self) -> &[AtomicU8] {
@@ -390,7 +428,7 @@ impl<'a> JoinTable<'a> {
             left.iter().for_each(|i| set(*i));
         } else {
             self.each_pair(left, right, o.batch, &mut |left, right| {
-                let pairs = self.hits(self.pairs(b, left, right, false), o)?;
+                let pairs = self.hits(self.candidates(b, left, right, false), o)?;
                 k::for_each_set(&pairs.sel, |i| set(left[i]));
                 if outer { emit(pairs) } else { Ok(()) }
             })?;
@@ -541,7 +579,7 @@ impl<'a> Exec<'a> {
         let (kind, all_noted) = (table.kind, table.condition.is_some() || table.unique);
         let nulls = if kind == JoinKind::Left { table.probe_types.clone() } else { vec![] };
         let table = Arc::new(table);
-        right.iter_mut().for_each(|p| p.ops.push(Op::Probe(table.clone())));
+        right.iter_mut().for_each(|p| p.probe(table.clone()));
         let rest = |stage| Pipeline {
             source: Source::Marked { table: table.clone(), matched: kind == JoinKind::Semi, nulls: nulls.clone() },
             ops: vec![],
@@ -791,6 +829,15 @@ impl<'a> Exec<'a> {
                 }
                 return Ok(table);
             }
+            if let Some((ranks, held)) = self.ranks(&table.cols[c], count, (min, range))? {
+                table.held.join(held);
+                // It lies in the cache when it sorts out rows, so that pays nearly always.
+                if probe_rows >= 4 * count {
+                    table.sets.push((ranks.set.clone(), table.probe_keys[0]));
+                }
+                self.index_ranked(&mut table, count, ranks)?;
+                return Ok(table);
+            }
         }
         self.index_hash(&mut table, count)?;
         for (i, c) in table.build_keys.clone().into_iter().enumerate() {
@@ -805,7 +852,7 @@ impl<'a> Exec<'a> {
     /// Note the values of the `i`-th key if that pays. The index takes about so many `bytes`.
     fn add_set(&self, t: &mut JoinTable<'a>, i: usize, count: usize, bounds: (i64, i128), bytes: usize, probe_rows: usize) -> Result<()> {
         let set = self.keys_for(&t.cols[t.build_keys[i]], count, bounds, bytes, probe_rows)?;
-        t.sets.extend(set.map(|s| (s, t.probe_keys[i])));
+        t.sets.extend(set.map(|s| (Arc::new(s), t.probe_keys[i])));
         Ok(())
     }
 
@@ -886,15 +933,27 @@ impl<'a> Exec<'a> {
     }
 
     fn index_dense(&self, t: &mut JoinTable<'a>, count: usize, min: i64, range: usize) -> Result<()> {
+        let first = self.index_places(t, count, range, |k| (k as u64).wrapping_sub(min as u64) as usize)?;
+        t.index = JoinIndex::Dense { min, first };
+        Ok(())
+    }
+
+    fn index_ranked(&self, t: &mut JoinTable<'a>, count: usize, ranks: Ranks<'a>) -> Result<()> {
+        let first = self.index_places(t, count, ranks.len(), |k| ranks.place(k).expect("the set has all keys"))?;
+        t.index = JoinIndex::Ranked { ranks, first };
+        Ok(())
+    }
+
+    /// The first row for each of `places`, and the chains of the others.
+    fn index_places(&self, t: &mut JoinTable<'a>, count: usize, places: usize, place: impl Fn(i64) -> usize + Sync) -> Result<Vec<u32>> {
         let alone = self.workers(count) == 1;
-        t.held.add(4 * (range + count))?;
-        let (first, next) = (atomics!(AtomicU32, range), atomics!(AtomicU32, count));
+        t.held.add(4 * (places + count))?;
+        let (first, next) = (atomics!(AtomicU32, places), atomics!(AtomicU32, count));
         let twice = AtomicBool::new(false);
         self.by_rows(count, |rows| {
             let mut again = false;
             each_int(&t.cols[t.build_keys[0]], rows, |i, k| {
-                let at = (k as u64).wrapping_sub(min as u64) as usize;
-                let old = swap!(first[at], i as u32 + 1, alone);
+                let old = swap!(first[place(k)], i as u32 + 1, alone);
                 if old != 0 {
                     next[i].store(old, Ordering::Relaxed);
                     again = true;
@@ -902,9 +961,8 @@ impl<'a> Exec<'a> {
             });
             twice.fetch_or(again, Ordering::Relaxed);
         })?;
-        t.index = JoinIndex::Dense { min, first: plain!(first) };
         (t.next, t.unique) = (plain!(next), !twice.into_inner());
-        Ok(())
+        Ok(plain!(first))
     }
 
     fn index_hash(&self, t: &mut JoinTable<'a>, count: usize) -> Result<()> {
