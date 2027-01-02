@@ -615,3 +615,65 @@ fn odbc_drivers_are_sources_too() {
     }
     assert_eq!(s.client().query_one("SELECT COUNT(*) FROM buchung", &[]).unwrap().get::<_, i64>(0), 2503);
 }
+
+/// A MySQL or MariaDB that runs already, such as
+/// `Driver={MariaDB Unicode};Server=127.0.0.1;Port=3306;UID=root;PWD=root`. Uses a database `jssdb_test` of its own.
+#[test]
+fn mysql_is_a_source() {
+    let Ok(all) = std::env::var("JSSDB_ODBC_MYSQL") else {
+        eprintln!("SKIPPED: JSSDB_ODBC_MYSQL does not name a MySQL");
+        return;
+    };
+    let (address, password) = all.split_once(";PWD=").unwrap();
+    let admin = jssdb_odbc::Connection::new(&all, 15).unwrap();
+    let sql = |text: &str| admin.execute(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    sql("DROP DATABASE IF EXISTS jssdb_test");
+    sql("CREATE DATABASE jssdb_test CHARACTER SET utf8mb4");
+    sql("CREATE TABLE jssdb_test.`Auf trag` (`Auftrags-Nr` INT, pos SMALLINT UNSIGNED, kunde VARCHAR(20), betrag DECIMAL(15,2), \
+         geaendert DATETIME(6), bild VARBINARY(10), zeichen BIT(8), PRIMARY KEY (`Auftrags-Nr`, pos))");
+    sql("INSERT INTO jssdb_test.`Auf trag` VALUES (1, 1, 'Größe 😀', 10.5, '2027-01-01 10:00:00.0001', x'00FF1020', b'10100101'), \
+         (1, 2, 'K2', -3, '2027-01-01 10:00:00.0009', NULL, NULL)");
+    let p = Project::new("mysql");
+    let app = |args: &[&str]| p.run(password, &[&["app"], args].concat()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+    app(&["quelle", "PROJEKT", "erp", &format!("odbc:{address}")]);
+    let tables = app(&["quelle", "PROJEKT", "erp"]);
+    assert!(tables.contains("jssdb_test.\"Auf trag\"\n") && !tables.contains("performance_schema"), "{tables}");
+
+    // The driver of MariaDB does not find the key itself if the server is a MySQL.
+    let said = app(&["vorschlag", "PROJEKT", "jssdb_test.Auf trag", "--quelle", "erp"]);
+    assert!(!said.contains("keinen Primärschlüssel"), "{said}");
+    assert!(p.read("tabellen/auf_trag.yaml").contains("schluessel: [auftrags_nr, pos]"));
+    let raw = p.read("tabellen/auf_trag_roh.yaml");
+    assert!(raw.contains("betrag: {typ: \"dezimal(15,2)\"") && raw.contains("geaendert: {typ: \"zeitpunkt\""), "{raw}");
+    p.write("tabellen/auf_trag_roh.yaml", &raw.replace("felder:", "neu_ab: geaendert\nfelder:"));
+    app(&["ausfuehren", "PROJEKT"]);
+    assert_eq!(p.query("SELECT pos, kunde, betrag, geaendert, bild, zeichen FROM auf_trag_roh ORDER BY pos"),
+        ["1|Größe 😀|10.50|2027-01-01 10:00:00.0001|00FF1020|A5", "2|K2|-3.00|2027-01-01 10:00:00.0009|NULL|NULL"]);
+    sql("INSERT INTO jssdb_test.`Auf trag` (`Auftrags-Nr`, pos, geaendert) VALUES (2, 1, '2027-01-01 10:00:00.0002'), (2, 2, '2027-01-02')");
+    assert!(app(&["ausfuehren", "PROJEKT"]).contains("auf_trag_roh: 3 Zeilen (vorher 2)"));
+    assert!(app(&["ausfuehren", "PROJEKT"]).contains("nichts Neues in der Quelle"));
+
+    // Names that differ only in capitals.
+    sql("CREATE TABLE jssdb_test.Kunde (gross INT PRIMARY KEY)");
+    sql("CREATE TABLE jssdb_test.kunde (klein INT PRIMARY KEY)");
+    app(&["vorschlag", "PROJEKT", "jssdb_test.Kunde", "--quelle", "erp", "--name", "kunde_a"]);
+    app(&["vorschlag", "PROJEKT", "jssdb_test.kunde", "--quelle", "erp", "--name", "kunde_b"]);
+    assert!(p.read("abfragen/kunde_a_roh.sql").contains("`gross`") && p.read("abfragen/kunde_b_roh.sql").contains("`klein`"));
+
+    // Several blocks of rows, where a value follows at the place of a NULL in the block before.
+    let p = Project::new("mysql-blocks");
+    let app = |args: &[&str]| p.run(password, &[&["app"], args].concat()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+    sql("CREATE TABLE jssdb_test.viele (nr INT PRIMARY KEY, b BIT(1), t TINYINT, f DOUBLE, d DATE, z DATETIME, v VARBINARY(4))");
+    for block in 0..3 {
+        let rows = (0..1000).map(|i| {
+            let nr = block * 1000 + i;
+            if (i + block) % 3 == 0 { format!("({nr}, NULL, NULL, NULL, NULL, NULL, NULL)") } else { format!("({nr}, b'1', 1, 1, '2027-01-01', '2027-01-01', x'01')") }
+        });
+        sql(&format!("INSERT INTO jssdb_test.viele VALUES {}", rows.collect::<Vec<_>>().join(", ")));
+    }
+    app(&["quelle", "PROJEKT", "erp", &format!("odbc:{address}")]);
+    app(&["vorschlag", "PROJEKT", "jssdb_test.viele", "--quelle", "erp"]);
+    app(&["ausfuehren", "PROJEKT"]);
+    assert_eq!(p.query("SELECT COUNT(*), COUNT(b), COUNT(t), COUNT(f), COUNT(d), COUNT(z), COUNT(v) FROM viele_roh"), ["3000|2000|2000|2000|2000|2000|2000"]);
+    sql("DROP DATABASE jssdb_test");
+}
