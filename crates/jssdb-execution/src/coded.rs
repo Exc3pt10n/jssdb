@@ -78,7 +78,7 @@ impl<'p> Uses<'p> {
                     match (&a.func, &a.arg) {
                         // Does not look at the text.
                         (AggFunc::Count, None | Some(Expr::Column(_))) => {}
-                        (_, e) => e.iter().for_each(|e| self.expr(e, input)),
+                        _ => a.args().for_each(|e| self.expr(e, input)),
                     }
                 }
                 self.add(input);

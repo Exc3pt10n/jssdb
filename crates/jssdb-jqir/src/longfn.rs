@@ -21,7 +21,7 @@ pub enum LongFn {
     Add,
     Sub,
     Mul,
-    /// So that sums need no aggregate of their own: one of four numbers that stand for 32 bits each.
+    /// So that sums of a window need no function of their own: one of four numbers that stand for 32 bits each.
     /// The last one carries the sign. Sums of 2^31 of them fit an i64.
     Part(u8),
     /// Of the sums of the four.
@@ -105,45 +105,70 @@ impl LongFn {
         if args.iter().any(Value::is_null) {
             return Ok(Value::Null);
         }
-        let int = |i: usize| if let Value::Int64(v) = args[i] { i128::from(v) } else { unreachable!("validated operand types") };
-        let long = |i: usize| if let Value::Utf8(s) = &args[i] { long::value(s) } else { unreachable!("validated operand types") };
+        let mut numbers = [0; PARTS as usize];
+        for (n, a) in numbers.iter_mut().zip(args) {
+            *n = match a {
+                Value::Int64(v) => i128::from(*v),
+                Value::Utf8(s) => long::value(s)?,
+                Value::Float64(x) => {
+                    let LongFn::FromF64(places) = self else { unreachable!("validated operand types") };
+                    return Ok(Value::Utf8(long::encode(long::from_f64(*x, places)?)));
+                }
+                _ => unreachable!("validated operand types"),
+            };
+        }
+        Ok(match self.compute(numbers)? {
+            LongResult::Long(v) => Value::Utf8(long::encode(v)),
+            LongResult::Int(v) => Value::Int64(v),
+            LongResult::Float(v) => Value::Float64(v),
+        })
+    }
+
+    /// Of the numbers that the operands stand for, and 0 for those that it does not have. Not for `FromF64`.
+    #[inline]
+    pub fn compute(self, args: [i128; PARTS as usize]) -> Result<LongResult> {
+        let [a, b, ..] = args;
         let some = |v: Option<i128>| v.ok_or(Error::Overflow);
         let power = |n: u8| 10i128.pow(n.into());
         let v = match self {
-            LongFn::Of => int(0),
-            LongFn::FromF64(places) => match args[0] {
-                Value::Float64(x) => long::from_f64(x, places)?,
-                _ => unreachable!("validated operand types"),
-            },
-            LongFn::ToI64 => return i64::try_from(long(0)?).map(Value::Int64).map_err(|_| Error::Overflow),
-            LongFn::ToF64(places) => return Ok(Value::Float64(long::to_f64(long(0)?, places))),
+            LongFn::Of => a,
+            LongFn::FromF64(_) => unreachable!("its operand is no whole number"),
+            LongFn::ToI64 => return i64::try_from(a).map(LongResult::Int).map_err(|_| Error::Overflow),
+            LongFn::ToF64(places) => return Ok(LongResult::Float(long::to_f64(a, places))),
             LongFn::Part(n) => {
-                let bits = long(0)? >> (32 * u32::from(n));
-                return Ok(Value::Int64(if n + 1 == PARTS { bits as i64 } else { (bits & 0xffff_ffff) as i64 }));
+                let bits = a >> (32 * u32::from(n));
+                return Ok(LongResult::Int(if n + 1 == PARTS { bits as i64 } else { (bits & 0xffff_ffff) as i64 }));
             }
-            LongFn::Up(n) => some(long(0)?.checked_mul(power(n)))?,
+            LongFn::Up(n) => some(a.checked_mul(power(n)))?,
             LongFn::UpTo(n) => {
-                let v = long(0)?;
                 let limit = power(long::MAX_DIGITS);
-                let up = v.checked_mul(power(n)).filter(|v| v.abs() < limit).unwrap_or(limit * v.signum());
-                return Ok(Value::Utf8(long::encode(up)));
+                let up = a.checked_mul(power(n)).filter(|v| v.abs() < limit).unwrap_or(limit * a.signum());
+                return Ok(LongResult::Long(up));
             }
-            LongFn::Down(n) => long::without(long(0)?, n),
+            LongFn::Down(n) => long::without(a, n),
             // Twice the largest one is too large for an i128.
-            LongFn::Add => some(long(0)?.checked_add(long(1)?))?,
-            LongFn::Sub => some(long(0)?.checked_sub(long(1)?))?,
-            LongFn::Mul => some(long(0)?.checked_mul(long(1)?))?,
+            LongFn::Add => some(a.checked_add(b))?,
+            LongFn::Sub => some(a.checked_sub(b))?,
+            LongFn::Mul => some(a.checked_mul(b))?,
             LongFn::Join => {
                 // From the top, so that only a sum that is too large overflows.
-                let mut sum = int(3);
+                let mut sum = args[3];
                 for i in [2, 1, 0] {
-                    sum = some(sum.checked_mul(1 << 32).and_then(|s| s.checked_add(int(i))))?;
+                    sum = some(sum.checked_mul(1 << 32).and_then(|s| s.checked_add(args[i])))?;
                 }
                 sum
             }
         };
-        Ok(Value::Utf8(long::encode(long::checked(v)?)))
+        Ok(LongResult::Long(long::checked(v)?))
     }
+}
+
+/// What a function gives before it is written down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LongResult {
+    Long(i128),
+    Int(i64),
+    Float(f64),
 }
 
 #[cfg(test)]

@@ -55,6 +55,8 @@ Noch in Arbeit.
 - Spalten mit Binärdaten aus Datenbanken kommen mit jedem ODBC-Treiber als Text wie `00FF10` an. Mit dem von MariaDB brach das Laden ab oder der Text war falsch.
 - `STDDEV`, `VARIANCE`, `MEDIAN` und Quantile in SQL sind meist 10- bis 40-mal so schnell und brauchen weniger Speicher. `STDDEV` und `VARIANCE` rechnen jetzt genau und runden erst am Ende, die letzte Stelle kann deshalb von früheren Ergebnissen abweichen.
 - Abfragen auf Tabellen, die nicht in den Speicher passen, brauchen bis zu einem Viertel weniger Zeit.
+- Summen und Durchschnitte von Dezimalzahlen mit mehr als 18 Stellen sind in SQL 10- bis 30-mal so schnell, Rechnungen mit ihnen 3- bis 20-mal.
+- `ARG_MAX` und `ARG_MIN` in SQL sind je nach Zahl der Gruppen 2- bis 60-mal so schnell.
 - Ist eine Tabelle in MySQL oder MariaDB gesperrt, endet ein Lauf nach einer Minute mit einer Meldung, statt zu warten.
 
 ## 0.2.0
