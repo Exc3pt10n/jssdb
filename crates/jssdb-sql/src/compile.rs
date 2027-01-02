@@ -3109,6 +3109,8 @@ fn comparable(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, Type)> {
 
 fn compare(at: usize, op: CmpOp, a: Bound, b: Bound) -> Res<Bound> {
     let (a, b, _) = comparable(at, a, b)?;
+    // Both have one type now, and only a plain constant is compared with the bounds of a block.
+    let (a, b) = (written(a), written(b));
     let (fallible, size) = (a.fallible || b.fallible, a.size + b.size + 1);
     Ok(Bound { expr: build::cmp(op, a.expr, b.expr), ty: Some(Type::Bool), fallible, size, param: None })
 }
