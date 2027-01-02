@@ -551,6 +551,8 @@ What helped, with the three sums by region as the example (in the process, 160 m
 - Blocks that were read and checked stay as long as there is room: 76 ms.
 - Conditions compare codes instead of values: 80 to 53 ms for two regions and large quantities.
 - For the largest rows, the keys are read first, and other columns only where a row can still be among them: 56 to 14 ms.
+- Without grouping, counts, sums of integers and the smallest and largest value come from the codes: `totals` in the area `reports`, 10M rows in memory,
+  21.4 to 8.6 ms, 0.86 times DuckDB's time instead of 2.48.
 - Year and month of dates with AVX2: 216 to 157 ms for the sums by month and article group.
 
 ## Averages and float sums of many groups
