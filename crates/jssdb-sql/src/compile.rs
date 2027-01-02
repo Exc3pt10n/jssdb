@@ -1,4 +1,4 @@
-use crate::parser::{Ast, BEFORE, Calendar, Directions, Distance, Edge, Func, Function, HERE, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
+use crate::parser::{Ast, BEFORE, Calendar, Directions, Distance, Edge, Func, Function, HERE, Input, Item, Join, Kind, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CallFn, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, LongFn, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, Share, SortKey, TextFn, WindowFunc, Windowed, ZoneFn, build};
 use crate::lexer::lex;
@@ -330,14 +330,14 @@ fn windows<'a>(a: &'a Ast, out: &mut Vec<(usize, &'a Window)>) {
 fn is_grouped(s: &Select) -> bool {
     let in_items = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_aggregate);
     let filter = s.qualify.as_ref().is_some_and(|a| a.has_aggregate);
-    !s.group.is_empty() || s.having.is_some() || filter || s.items.iter().any(in_items) || s.order.iter().any(|o| o.ast.has_aggregate)
+    !s.group.is_empty() || s.having.is_some() || filter || s.items.iter().any(in_items) || s.last().any(|a| a.has_aggregate)
 }
 
 /// Whether all but SELECT, FROM and WHERE is missing, apart from grouping. DISTINCT does not
 /// count, since it changes neither what EXISTS and IN find nor a single row.
 fn is_plain(s: &Select) -> bool {
     let window = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_window);
-    !s.items.iter().any(window) && s.group.is_empty() && s.having.is_none() && s.qualify.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
+    !s.items.iter().any(window) && s.on.is_empty() && s.group.is_empty() && s.having.is_none() && s.qualify.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
 }
 
 fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
@@ -939,7 +939,7 @@ impl Compiler<'_> {
         // Subqueries used as values are joined to the rows, or to the groups if there are any.
         let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
         let mut found = Vec::new();
-        items.chain(&s.having).chain(s.qualify.as_deref()).chain(s.order.iter().map(|o| &o.ast)).for_each(|a| subqueries(a, &mut found));
+        items.chain(&s.having).chain(s.qualify.as_deref()).chain(s.last()).for_each(|a| subqueries(a, &mut found));
         only_values(&mut found);
         let mut late = Vec::new();
         if grouped {
@@ -959,7 +959,7 @@ impl Compiler<'_> {
         };
         let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
         let mut calls = Vec::new();
-        items.chain(s.qualify.as_deref()).chain(s.order.iter().map(|o| &o.ast)).for_each(|a| windows(a, &mut calls));
+        items.chain(s.qualify.as_deref()).chain(s.last()).for_each(|a| windows(a, &mut calls));
         let mut over = Vec::new();
         for (pos, w) in &calls {
             let value = self.window(*pos, w, &mut ctx, &mut over)?;
@@ -983,9 +983,10 @@ impl Compiler<'_> {
             self.aliases.clear();
             qualify = bound?;
         }
+        let on = s.on.iter().map(|a| self.order_key(a, "DISTINCT ON", visible, &mut outputs, &mut ctx)).collect::<Res<Vec<_>>>()?;
         let mut sort = Vec::new();
         for o in &s.order {
-            let column = self.order_key(o, visible, &mut outputs, &mut ctx)?;
+            let column = self.order_key(&o.ast, "ORDER BY", visible, &mut outputs, &mut ctx)?;
             if s.distinct && column >= visible {
                 return semantic(o.ast.pos, "with SELECT DISTINCT, ORDER BY can only use what is selected");
             }
@@ -1035,6 +1036,12 @@ impl Compiler<'_> {
             Node::Project { exprs: exprs.collect(), input: node.into() }
         };
         let hidden = columns.len() - visible;
+        if !on.is_empty() {
+            let names: Vec<_> = columns.iter().map(|(n, _)| n.clone()).collect();
+            let number = Windowed { name: unused(&names, 1).remove(0), func: WindowFunc::RowNumber, arg: None };
+            let first = build::cmp(CmpOp::Eq, build::col(names.len()), build::int(1));
+            node = Node::Project { exprs: columns_in_order(names), input: node.window(&on, sort.clone(), vec![number]).filter(first).into() };
+        }
         // With no keys the sort orders by all columns, which makes LIMIT deterministic.
         if !sort.is_empty() || s.limit.is_some() || s.offset > 0 {
             node = Node::Sort { keys: sort, input: node.into() };
@@ -1339,7 +1346,7 @@ impl Compiler<'_> {
         }
         asts.extend(s.from.iter().filter_map(|f| f.on.as_ref()));
         asts.extend(s.filter.iter().chain(&s.group).chain(&s.having).chain(s.qualify.as_deref()));
-        asts.extend(s.order.iter().map(|o| &o.ast));
+        asts.extend(s.last());
         for a in asts {
             let mut names = Vec::new();
             let mut add = |a: &Ast| for_each_column(a, &mut |t, n| names.push((t.map(str::to_string), n.to_string())));
@@ -1904,25 +1911,25 @@ impl Compiler<'_> {
     }
 
     /// The output column to sort by, added as a hidden one if there is none yet.
-    fn order_key(&mut self, o: &Order, visible: usize, outputs: &mut Vec<Output>, ctx: &mut Context) -> Res<usize> {
-        let pos = o.ast.pos;
+    fn order_key(&mut self, ast: &Ast, clause: &str, visible: usize, outputs: &mut Vec<Output>, ctx: &mut Context) -> Res<usize> {
+        let pos = ast.pos;
         self.spend(pos, 1 + outputs.len() / 8)?;
-        if let Kind::Literal(Value::Int64(n)) = &o.ast.kind {
+        if let Kind::Literal(Value::Int64(n)) = &ast.kind {
             return match usize::try_from(*n) {
                 Ok(n) if (1..=visible).contains(&n) => Ok(n - 1),
-                _ => semantic(pos, format!("ORDER BY position {n} is out of range")),
+                _ => semantic(pos, format!("{clause} position {n} is out of range")),
             };
         }
-        if let Kind::Column { table: None, name } = &o.ast.kind {
+        if let Kind::Column { table: None, name } = &ast.kind {
             let mut hits = (0..visible).filter(|i| outputs[*i].name == *name);
             if let Some(first) = hits.next() {
                 if hits.all(|i| same(&outputs[i].bound.expr, &outputs[first].bound.expr)) {
                     return Ok(first);
                 }
-                return semantic(pos, format!("ORDER BY '{}' matches several outputs", clip(name)));
+                return semantic(pos, format!("{clause} '{}' matches several outputs", clip(name)));
             }
         }
-        let b = self.bind(&o.ast, ctx)?;
+        let b = self.bind(ast, ctx)?;
         let bound = typed(pos, b)?;
         if let Some(i) = outputs.iter().position(|x| same(&x.bound.expr, &bound.expr)) {
             return Ok(i);

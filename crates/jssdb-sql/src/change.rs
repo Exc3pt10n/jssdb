@@ -185,7 +185,7 @@ impl<'a> Target<'a> {
 pub(crate) fn select(values: Vec<Ast>, from: Vec<Source>, filter: Option<Ast>) -> Select {
     let item = |(i, ast)| Item::Expr { ast, alias: None, name: format!("v{i}") };
     let items = values.into_iter().enumerate().map(item).collect();
-    Select { distinct: false, items, from, filter, group: vec![], having: None, qualify: None, order: vec![], limit: None, offset: 0 }
+    Select { items, from, filter, ..Select::default() }
 }
 
 /// The columns of a table that a plan reads.

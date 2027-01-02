@@ -126,3 +126,15 @@ fn joins_by_columns_of_the_same_name() {
         assert!(m.contains(says), "{sql}: {m}");
     }
 }
+
+#[test]
+fn the_first_row_of_each() {
+    assert_eq!(rows("SELECT DISTINCT ON (g) g, id FROM t ORDER BY g, id DESC"), ["a 3", "b 5", "NULL 4"]);
+    assert_eq!(names("SELECT DISTINCT ON (g) id FROM t ORDER BY n"), ["id"]);
+    // Without an order the smallest rows, so that the result does not depend on chance.
+    assert_eq!(rows("SELECT DISTINCT ON (n > 10) id FROM t ORDER BY 1"), ["1", "2", "3"]);
+    assert_eq!(rows("SELECT DISTINCT ON (g) id FROM t ORDER BY (SELECT max(id) FROM u) - id LIMIT 2"), ["5", "4"]);
+    assert_eq!(rows("SELECT DISTINCT ON (g) id FROM t UNION ALL SELECT 7 ORDER BY id DESC"), ["7", "4", "2", "1"]);
+    assert!(error("SELECT DISTINCT ON (3) id FROM t").message.contains("DISTINCT ON position 3 is out of range"));
+    assert!(error("SELECT DISTINCT ON (x) g FROM t GROUP BY g").message.contains("must appear in GROUP BY"));
+}

@@ -22,7 +22,6 @@ fn unsupported_constructs_are_named() {
         ("ROLLBACK TO a", "savepoints"),
         ("SAVEPOINT a", "savepoints"),
         ("BEGIN", "anything but SELECT"),
-        ("SELECT DISTINCT ON (g) g FROM t", "DISTINCT ON"),
         ("SELECT t.id FROM t, m RIGHT JOIN u ON m.id = u.id", "RIGHT or FULL JOIN behind a comma"),
         ("SELECT t.id FROM t, m FULL JOIN u ON m.id = u.id", "RIGHT or FULL JOIN behind a comma"),
         ("SELECT id FROM t WHERE id = (SELECT id FROM u EXCEPT SELECT id FROM u)", "several rows"),
@@ -375,6 +374,7 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT count(*) FROM (SELECT id FROM t UNION SELECT id FROM u) q WHERE id IN (SELECT n FROM t UNION ALL SELECT id FROM m)",
         "SELECT DISTINCT g, n + 1 AS m, b FROM t WHERE id IN (SELECT DISTINCT id FROM u) ORDER BY m DESC, 1 LIMIT 2",
         "SELECT id, g, a.g AS h, count(w) FROM t a FULL JOIN u b USING (id, g) JOIN m USING (id) WHERE id > 1 AND a.n < 50 GROUP BY id, g, a.g ORDER BY g, id",
+        "SELECT DISTINCT ON (g, 2) id, n + 1 AS k, rank() OVER (ORDER BY id) FROM t WHERE id > 1 ORDER BY x DESC, k LIMIT 3",
         "SELECT p * (1 - r), sum(CASE WHEN p > 0.05 THEN p ELSE 0 END) / sum(p), CAST(id AS DECIMAL(9,2)) FROM m WHERE r BETWEEN 0.06 - 0.01 AND 1 GROUP BY p, r, id HAVING avg(r) < 2e0",
     ];
     let changes = [

@@ -57,9 +57,11 @@ const UNSUPPORTED: [&str; 28] = [
     "GLOB", "EXISTS", "VALUES", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Select {
     pub distinct: bool,
+    /// DISTINCT ON: of the rows that are equal in these, only the first stays.
+    pub on: Vec<Ast>,
     pub items: Vec<Item>,
     pub from: Vec<Source>,
     pub filter: Option<Ast>,
@@ -77,7 +79,11 @@ impl Select {
     pub fn all_of(input: Input, pos: usize) -> Select {
         let from = Source { input, name: None, columns: vec![], pos, on: None, join: Join::Inner, using: vec![], apart: true };
         let items = vec![Item::Star { table: None, pos }];
-        Select { distinct: false, items, from: vec![from], filter: None, group: vec![], having: None, qualify: None, order: vec![], limit: None, offset: 0 }
+        Select { items, from: vec![from], ..Select::default() }
+    }
+    /// What is computed last: DISTINCT ON and ORDER BY.
+    pub fn last(&self) -> impl Iterator<Item = &Ast> {
+        self.on.iter().chain(self.order.iter().map(|o| &o.ast))
     }
 }
 
@@ -1559,8 +1565,8 @@ impl Parser<'_> {
         }
         let grouped = |a: &Ast| a.has_aggregate || a.has_window;
         let items = |i: &Item| matches!(i, Item::Expr { ast, .. } if grouped(ast));
-        if !step.group.is_empty() || step.having.is_some() || step.qualify.is_some() || step.items.iter().any(items) || !step.order.is_empty() || step.limit.is_some() || step.offset > 0 {
-            return unsupported(pos, "grouping, window functions, ORDER BY or LIMIT in the recursive part of a definition");
+        if !step.on.is_empty() || !step.group.is_empty() || step.having.is_some() || step.qualify.is_some() || step.items.iter().any(items) || !step.order.is_empty() || step.limit.is_some() || step.offset > 0 {
+            return unsupported(pos, "grouping, window functions, DISTINCT ON, ORDER BY or LIMIT in the recursive part of a definition");
         }
         let (all, before) = (parts.len() + 1, distinct.min(parts.len()));
         let first = if parts.len() == 1 { parts.remove(0) } else { Select::all_of(Input::Union { parts, distinct: before }, pos) };
@@ -1685,11 +1691,17 @@ impl Parser<'_> {
     fn body(&mut self) -> Res<Select> {
         self.need_word("SELECT")?;
         self.windows = self.named_windows();
-        let distinct = self.word("DISTINCT");
-        if distinct && self.is_word("ON") {
-            return unsupported(self.pos(), "DISTINCT ON");
-        }
-        if !distinct {
+        let mut distinct = self.word("DISTINCT");
+        let mut on = Vec::new();
+        if distinct && self.word("ON") {
+            distinct = false;
+            self.need_sym("(")?;
+            on.push(self.expr()?);
+            while self.sym(",") {
+                on.push(self.expr()?);
+            }
+            self.need_sym(")")?;
+        } else if !distinct {
             self.word("ALL");
         }
         let mut items = vec![self.item()?];
@@ -1725,7 +1737,7 @@ impl Parser<'_> {
             self.define_windows()?;
         }
         let qualify = if self.word("QUALIFY") { Some(self.expr()?.into()) } else { None };
-        Ok(Select { distinct, items, from, filter, group, having, qualify, order: vec![], limit: None, offset: 0 })
+        Ok(Select { distinct, on, items, from, filter, group, having, qualify, ..Select::default() })
     }
 
     /// Joins behind the first source. `comma`: whether there is one before.
