@@ -596,17 +596,32 @@ pub fn suggest_from(p: &Project, (name, own): (&str, bool), file: &str, sheet: O
                                     Reihenfolge ihrer Namen. Stimmt das?"));
         }
         let mut raw = format!("datei: {}\n", quote(pattern.as_deref().unwrap_or(file)));
-        let (mut types, mut folders) = (Vec::new(), Vec::new());
+        let (mut types, mut folders, mut turned) = (Vec::new(), Vec::new(), turned);
         if let Some(c) = &cloud {
             raw.insert_str(0, &format!("quelle: {}\n", c.source));
             types.resize(records[0].values.len(), None);
-            for (heading, number, ty, value) in &c.folders {
-                // Some programs write the value into the file as well.
-                if !records[0].values.iter().any(|h| h.trim().eq_ignore_ascii_case(heading)) {
-                    records.iter_mut().enumerate().for_each(|(i, r)| r.values.push(if i == 0 { heading.clone() } else { value.clone() }));
-                    types.push(Some(*ty));
-                    folders.push((heading.clone(), *number));
-                }
+            let has = |records: &[Record], heading: &str| records[0].values.iter().any(|h| h.trim().eq_ignore_ascii_case(heading));
+            // Some programs write the value into the file as well.
+            let mut more: Vec<_> = c.folders.iter().filter(|f| !has(&records, &f.0)).cloned().collect();
+            let place = |names: [&str; 2]| more.iter().position(|f| f.2 == Type::INTEGER && names.iter().any(|n| f.0.eq_ignore_ascii_case(n)));
+            let one_month = |y: usize, m: usize| Some(more[y].3.parse::<u32>().ok()? * 100 + more[m].3.parse::<u32>().ok().filter(|m| (1..=12).contains(m))?);
+            if let (None, Some(y), Some(m)) = (&turned, place(["jahr", "year"]), place(["monat", "month"])) && !has(&records, MONTH) && let Some(month) = one_month(y, m) {
+                let field = |name: &str, i: usize| format!("  {name}: {{typ: ganzzahl, aus_dateiname: {}}}\n", more[i].1);
+                // As if the months had stood side by side, since nothing else makes one of two fields.
+                let fields = field("jahr", y) + &field("monat_nr", m);
+                turned = Some(Turned { raw: String::new(), fields, sql: "\"jahr\" * 100 + \"monat_nr\"".into(), this_year_only: false, dated: true });
+                more.remove(y.max(m));
+                more.remove(y.min(m));
+                more.push((MONTH.into(), 0, Type::INTEGER, month.to_string()));
+            }
+            for (heading, number, ty, value) in more {
+                records.iter_mut().enumerate().for_each(|(i, r)| r.values.push(if i == 0 { heading.clone() } else { value.clone() }));
+                types.push(Some(ty));
+                folders.push((heading, number));
+            }
+            if !folders.is_empty() {
+                questions.push("Was in den Namen der Ordner steht, gehört mit zum Schlüssel, damit gleiche Nummern aus verschiedenen Ordnern nebeneinander stehen. Nur wenn spätere Dateien \
+                                Zeilen aus anderen Ordnern berichtigen, muss es aus dem 'schluessel' heraus. Stimmt das?".into());
             }
         }
         let encoding = if format.latin { "windows-1252" } else { "utf-8" };
@@ -1017,6 +1032,8 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
     }
     let part = sap::part(&found.records[0].values);
     let mut columns = profile(p, name, &found, &mut s.questions);
+    let in_folder = |c: &Column| found.folders.iter().any(|f| f.0 == c.heading);
+    columns.iter_mut().filter(|c| in_folder(c)).for_each(|c| c.is_trait = true);
     // Long numbers that all stand in another column too are no amounts.
     for i in 0..columns.len() {
         let values = |i: usize| filled(&found.records, i).into_iter().map(str::trim).collect::<HashSet<_>>();
@@ -1124,6 +1141,10 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
                 "Gilt eine Zeile nur von '{0}' bis '{1}', sodass Berichte sie an anderen Tagen nicht zeigen sollen? Dann ergänze tabellen/{name}.yaml um 'gilt: {{von: {0}, bis: {1}}}'. '{0}' gehört dann in den 'schluessel' und '{1}' in die 'felder'", from.name, to.name));
         }
     }
+    // In the one file that was looked at they are all the same.
+    let (folders, others): (Vec<&Column>, Vec<&Column>) = attributes.into_iter().partition(|c| in_folder(c));
+    key.extend(folders);
+    let attributes = others;
     let kind = if (found.stream.is_none() || !found.key.is_empty()) && !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
     let names = |c: &[&Column]| c.iter().flat_map(|c| std::iter::once(c.name.clone()).chain(c.through.as_ref().and_then(|t| t.beside.clone()))).collect::<Vec<_>>();
 

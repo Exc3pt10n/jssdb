@@ -8,17 +8,16 @@ use crate::disk::Reason;
 use crate::http;
 use crate::source::fits;
 use crate::stream::Parts;
+use crate::web_client::{self, Way, agent, token, unreachable, way};
 use aws_lc_rs::{digest, hmac};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use quick_xml::events::Event;
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject;
-use serde_json::Value as Json;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use ureq::tls::{Certificate, RootCerts, TlsConfig};
-use ureq::{Agent, Proxy};
+use ureq::Agent;
 
 pub const S3: &str = "s3://";
 pub const AZURE: &str = "azure://";
@@ -34,8 +33,8 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const LARGEST: u64 = 64 << 20;
 /// Each is remembered. More of them belong into folders.
 const MOST: usize = 1_000_000;
-/// A request is tried again after so many milliseconds if the server is busy or the connection broke.
-const AGAIN: [u64; 3] = [500, 1500, 4000];
+/// An answer that broke off or an error inside the service is tried again after so many milliseconds.
+const AGAIN: [u64; 2] = [500, 3000];
 
 pub fn is_cloud(address: &str) -> bool {
     [S3, AZURE].iter().any(|p| address.starts_with(p))
@@ -203,6 +202,7 @@ pub struct Cloud {
     place: Place,
     sign: Sign,
     agent: Agent,
+    way: Way,
 }
 
 impl Cloud {
@@ -219,36 +219,26 @@ impl Cloud {
                 Sign::Given(all.map(|(k, v)| (k.to_string(), v.to_string())).collect())
             }
             (true, _, Some(s), Some(u)) => {
-                use base64::Engine;
-                let key = base64::engine::general_purpose::STANDARD.decode(s);
+                let key = BASE64_STANDARD.decode(s);
                 Sign::Shared { account: u.clone(), key: key.map_err(|_| "das ist weder ein Zugriffsschlüssel des Kontos noch ein SAS-Token (mit sig=)")? }
             }
             (_, _, Some(_), None) => return Err("in der Adresse fehlt vor dem @, wem das Geheimnis gehört".into()),
             (_, _, None, Some(_)) if !place.azure => return Err("der geheime Zugriffsschlüssel fehlt. Ohne Anmeldung geht es nur ohne SCHLUESSEL@ in der Adresse".into()),
             (_, _, None, _) => Sign::Nobody,
         };
-        Ok(Cloud { place, sign, agent: agent(&a.trust)? })
+        let way = way(&place.server);
+        Ok(Cloud { agent: agent(&a.trust, way, PATIENCE)?, place, sign, way })
     }
 
     /// The token of an application, which holds for about an hour.
-    fn token(&self) -> Tried<Option<String>> {
-        let Sign::Entra { url, client, secret, token } = &self.sign else { return Ok(None) };
-        let mut token = token.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((t, _)) = token.as_ref().filter(|t| t.1 > Instant::now()) {
-            return Ok(Some(t.clone()));
+    fn token(&self) -> Result<String, String> {
+        let Sign::Entra { url, client, secret, token: known } = &self.sign else { return Ok(String::new()) };
+        let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((t, _)) = known.as_ref().filter(|t| t.1 > Instant::now()) {
+            return Ok(t.clone());
         }
-        let form = [("grant_type", "client_credentials"), ("client_id", client), ("client_secret", secret), ("scope", "https://storage.azure.com/.default")];
-        let mut answer = self.agent.post(url).send_form(form).map_err(|e| (format!("Entra ID ist nicht erreichbar: {e}"), true))?;
-        let (status, body) = (answer.status().as_u16(), answer.body_mut().with_config().limit(LARGEST).read_to_string());
-        let body: Json = body.ok().and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default();
-        let Some(new) = body["access_token"].as_str().filter(|_| status == 200) else {
-            // AADSTS7000215 and so on; the description would name the application and more.
-            let why = body["error_codes"][0].as_i64().map_or(String::new(), |c| format!(" (AADSTS{c})"));
-            return Err((format!("Entra ID nimmt die Anwendung nicht an{why}. Stimmen Mandant, Anwendungs-ID und Geheimnis, und ist das Geheimnis noch gültig?"), status >= 500 || status == 429));
-        };
-        let seconds = body["expires_in"].as_u64().unwrap_or(0).saturating_sub(300);
-        *token = Some((new.into(), Instant::now() + Duration::from_secs(seconds.min(86_400))));
-        Ok(Some(new.into()))
+        let new = token(&self.agent, url, (client, secret), Some("https://storage.azure.com/.default"))?;
+        Ok(known.insert(new).0.clone())
     }
 
     /// Ask for something below the bucket. With a `tag` only if it is still the same.
@@ -257,45 +247,57 @@ impl Cloud {
         let path = if path.is_empty() && self.place.azure { self.place.root.clone() } else { format!("{}/{path}", self.place.root) };
         let mut query: Vec<(String, String)> = query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         query.sort();
-        let now = Now::of(jiff::Timestamp::now());
-        let signed: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", http::encode(k), http::encode(v))).collect();
-        let mut line = signed.join("&");
-        let mut headers: Vec<(&str, String)> = Vec::new();
-        if !tag.is_empty() {
-            headers.push(("If-Match", tag.into()));
-        }
-        if self.place.azure {
-            headers.extend([("x-ms-version", AZURE_VERSION.into()), ("x-ms-date", now.long.clone())]);
-        }
-        match &self.sign {
-            Sign::Nobody => {}
-            Sign::S3 { key, secret, region } => headers.extend([
-                ("x-amz-date", now.basic.clone()),
-                ("x-amz-content-sha256", EMPTY.into()),
-                ("Authorization", sign_s3((key, secret, region), &self.place.host, &path, &line, &now)),
-            ]),
-            Sign::Shared { account, key } => {
-                use base64::Engine;
-                let text = shared_text(account, &path, &query, tag, &now);
-                let signature = base64::engine::general_purpose::STANDARD.encode(hmac(key, &text));
-                headers.push(("Authorization", format!("SharedKey {account}:{signature}")));
-            }
-            Sign::Given(all) => line = signed.into_iter().chain(all.iter().map(|(k, v)| format!("{k}={v}"))).collect::<Vec<_>>().join("&"),
-            Sign::Entra { .. } => headers.push(("Authorization", format!("Bearer {}", self.token()?.unwrap_or_default()))),
-        }
-        let url = format!("{}{path}{}{line}", self.place.server, if line.is_empty() { "" } else { "?" });
-        let mut request = self.agent.get(&url).header("Host", &self.place.host).header("Accept-Encoding", "identity");
-        for (k, v) in &headers {
-            request = request.header(*k, v);
-        }
-        let answer = request.call().map_err(unreachable)?;
+        let token = self.token().map_err(|e| (e, false))?;
+        // Signed anew each time, since a signature holds only for some minutes.
+        let answer = web_client::patiently(|| {
+            let (url, headers) = self.signed(&path, &query, tag, &token, &Now::of(jiff::Timestamp::now()));
+            let request = self.agent.get(&url).config().timeout_global(None).timeout_recv_response(Some(PATIENCE)).timeout_per_read(Some(PATIENCE)).build();
+            headers.iter().fold(request.header("Host", &self.place.host).header("Accept-Encoding", "identity"), |r, (k, v)| r.header(*k, v)).call()
+        });
+        let answer = answer.map_err(|e| (self.unreachable(&e), false))?;
         let status = answer.status().as_u16();
         if (200..300).contains(&status) {
             return Ok(answer);
         }
         let region = answer.headers().get("x-amz-bucket-region").and_then(|r| r.to_str().ok()).map(str::to_string);
         let body = answer.into_body().into_with_config().limit(LARGEST).read_to_string().unwrap_or_default();
-        Err((self.complaint(status, &body, region), matches!(status, 408 | 429 | 500 | 502 | 503 | 504)))
+        Err((self.complaint(status, &body, region), matches!(status, 408 | 500)))
+    }
+
+    /// An address and headers for a question, with whatever proves who asks.
+    fn signed(&self, path: &str, query: &[(String, String)], tag: &str, token: &str, now: &Now) -> (String, Vec<(&'static str, String)>) {
+        let coded: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", http::encode(k), http::encode(v))).collect();
+        let mut line = coded.join("&");
+        let mut headers = Vec::new();
+        if !tag.is_empty() {
+            headers.push(("If-Match", tag.to_string()));
+        }
+        if self.place.azure {
+            headers.extend([("x-ms-version", AZURE_VERSION.to_string()), ("x-ms-date", now.long.clone())]);
+        }
+        match &self.sign {
+            Sign::Nobody => {}
+            Sign::S3 { key, secret, region } => headers.extend([
+                ("x-amz-date", now.basic.clone()),
+                ("x-amz-content-sha256", EMPTY.into()),
+                ("Authorization", sign_s3((key, secret, region), &self.place.host, path, &line, now)),
+            ]),
+            Sign::Shared { account, key } => {
+                let signature = BASE64_STANDARD.encode(hmac(key, &shared_text(account, path, query, tag, now)));
+                headers.push(("Authorization", format!("SharedKey {account}:{signature}")));
+            }
+            Sign::Given(all) => line = coded.into_iter().chain(all.iter().map(|(k, v)| format!("{k}={v}"))).collect::<Vec<_>>().join("&"),
+            Sign::Entra { .. } => headers.push(("Authorization", format!("Bearer {token}"))),
+        }
+        (format!("{}{path}{}{line}", self.place.server, if line.is_empty() { "" } else { "?" }), headers)
+    }
+
+    /// Why there is no answer. Never the whole address, which can have a signature in it.
+    fn unreachable(&self, e: &ureq::Error) -> String {
+        match e {
+            ureq::Error::BadUri(_) | ureq::Error::Http(_) => "aus der Adresse und dem Geheimnis wird keine gültige Anfrage. Richte die Quelle neu ein".into(),
+            e => unreachable(&self.place.server, self.way, e),
+        }
     }
 
     /// What the service says is wrong, in words that say what to do.
@@ -339,7 +341,7 @@ impl Cloud {
                 .filter(|(k, v)| !v.is_empty() && (flat || *k != "delimiter")));
             let body = patiently(|| {
                 let answer = self.ask("", &query, "")?;
-                answer.into_body().into_with_config().limit(LARGEST).read_to_string().map_err(unreachable)
+                answer.into_body().into_with_config().limit(LARGEST).read_to_string().map_err(|e| (self.unreachable(&e), true))
             })?;
             let (root, item) = if azure { ("EnumerationResults", "Blob") } else { ("ListBucketResult", "Contents") };
             let odd = || format!("unter der Adresse antwortet etwas anderes als {}", if azure { "Azure Blob Storage" } else { "ein Speicher mit dem Protokoll von S3" });
@@ -455,36 +457,6 @@ fn patiently<T>(mut act: impl FnMut() -> Tried<T>) -> Result<T, String> {
         }
     }
     act().map_err(|e| e.0)
-}
-
-/// No address, since it can have a signature in it.
-fn unreachable(e: ureq::Error) -> (String, bool) {
-    let again = !matches!(e, ureq::Error::HostNotFound | ureq::Error::BadUri(_) | ureq::Error::Http(_) | ureq::Error::Rustls(_) | ureq::Error::BodyExceedsLimit(_));
-    let why = if matches!(e, ureq::Error::BadUri(_) | ureq::Error::Http(_)) { "die Adresse ist ungültig".into() } else { e.to_string() };
-    (format!("der Server ist nicht erreichbar: {why}"), again)
-}
-
-fn agent(trust: &Trust) -> Result<Agent, String> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let roots = match trust {
-        Trust::Authority(pem) => {
-            let all = CertificateDer::pem_slice_iter(pem.as_bytes()).map(|c| c.map(|c| Certificate::from_der(&c).to_owned()));
-            RootCerts::from(all.collect::<Result<Vec<_>, _>>().map_err(|e| format!("--ca: {e}"))?)
-        }
-        _ => RootCerts::PlatformVerifier,
-    };
-    let config = Agent::config_builder()
-        .tls_config(TlsConfig::builder().root_certs(roots).unversioned_rustls_crypto_provider(provider).build())
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(PATIENCE))
-        .timeout_per_read(Some(PATIENCE))
-        .http_status_as_error(false)
-        // Nobody else may learn what is asked for.
-        .max_redirects(0)
-        // The cloud is outside, and companies let nobody out without one.
-        .proxy(Proxy::try_from_env())
-        .user_agent("jssdb");
-    Ok(config.build().new_agent())
 }
 
 /// What the stars of a pattern stand for, with a slash between them, if a name fits. Each part of a path may have one.

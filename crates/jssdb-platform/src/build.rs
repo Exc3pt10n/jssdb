@@ -276,6 +276,9 @@ fn definition(t: &Table, schema: &[Field]) -> String {
         // With another pattern the `*` stands for something else.
         text += &t.file;
     }
+    if t.fields.iter().any(|f| f.star > 0) {
+        text += &format!(" {:?}", t.fields.iter().map(|f| f.star).collect::<Vec<_>>());
+    }
     checksum(text.as_bytes())
 }
 
