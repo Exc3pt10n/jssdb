@@ -9,19 +9,24 @@ What a version number means and what an update keeps is promised to users [in th
 - **A change of the storage format or of what models may contain** needs a new middle number (0.2.x to 0.3.0). The database has to be kept as it was, [as for format 2](storage-design.md#compressed-table-files), and every older format must still open.
 - **GitHub tries the update** for every pull request: [Server package](running-on-a-server.md#building-the-package) and [Windows setup](windows-installer.md#trying-it-on-a-real-windows), each from the first version that was handed out and from the newest published one.
 
-## The button
+## A release
 
-1. Wait until the workflow "Checks" is green for the commit on `main` that shall be the version. The newest green one is taken, and the run names it.
-2. On GitHub: Actions, **New version**, Run workflow, with the number. Or `gh workflow run release.yml -f version=0.2.0`.
-3. After about 20 minutes there is a draft under Releases. Only people who may write to the repository see it. Download both packages from there and try them.
-4. **Publish** it there. Only now everybody can see it, and GitHub sets the tag `v0.2.0` on the commit it was built from. This step is never done by a workflow.
-5. Raise `version` in `Cargo.toml`, and add the next part to the change log. This may come before step 4, when the draft is final but other work has to go on: as soon as "Checks" is green for that commit on `main`, the workflow refuses the old number, so nothing replaces the draft, and publishing it later still sets the tag on its own commit. Until then, do not run the workflow. The checks update from the newest published version; while there is none, from the commit named in both files under `.github/actions`.
+1. On GitHub: **Releases**, "Draft a new release", enter the tag `v0.3.0` with the number from `Cargo.toml`, leave the target at `main`, and "Publish release". Title and text may stay empty: the part of the change log is put there.
+2. About 25 minutes later the files below are in the release. If something fails, none is added, and GitHub sends an e-mail. Mend it, or start the failed jobs again in the run.
+3. Raise `version` in `Cargo.toml`, and add the next part to the change log. The first update from this release is tried with that pull request.
 
-**A draft whose number `main` has left** can still get missing notices: bring a commit with them, made on the commit of the draft, into the history of `main` with a merge that keeps the files of `main`, and run the workflow with the number and that commit (`-f commit=...`, in full). It refuses if anything but license texts, `lizenzen.py` and the pages in the top folder has changed since a commit whose "Checks" passed on `main`. It replaces the draft like any other run.
+The workflow "Release" (`.github/workflows/release.yml`) does the rest, from the commit of the tag. It
 
-To give up a draft, delete it. Running the workflow again replaces a draft of the same number, never a published version.
+- refuses a tag that does not match `Cargo.toml` and the change log, and a commit that is not in the history of `main`,
+- runs "Checks", unless they have passed for this commit on `main`,
+- builds and tries both packages with the same steps as for a pull request, so what is handed out is exactly what was tried,
+- adds the files only if all of that has passed and each still has the checksum from where it was built. `SHA256SUMS` comes last, and JSSDB tells nobody about a version without it.
 
-The workflow (`.github/workflows/release.yml`) refuses to start from another branch, if `Cargo.toml` or the change log does not fit, or if the version is out already. It builds and tries both packages with the same steps as for a pull request, so what is handed out is exactly what was tried. Every file gets its checksum where it is built, and the last job compares them with what has arrived in the draft. The work is done by `packaging/release.sh`.
+**A release that has its files already is left alone.** So the finished draft of 0.2.0, which was made before this workflow, keeps the files that were tried when it is published.
+
+**To try it before**, run the workflow by hand: Actions, **Release**, Run workflow. It does the same without a release. The files are kept with the run for 7 days, where everybody who is signed in to GitHub can get them.
+
+A workflow never publishes a release. It needs "immutable releases" to be off in the settings of the repository, because it adds the files later.
 
 | File | Content |
 |---|---|
@@ -36,6 +41,6 @@ Versions before 1.0 are marked as previews.
 
 Nothing is signed yet, because there is no certificate. The place for it is `JSSDB_SIGN` in `packaging/windows/build.sh`: a command of Windows that signs the file `$f`. Inno Setup calls it for the program, the uninstaller and the setup. The check "Windows setup" tries this with a certificate of its own that nobody trusts.
 
-With a certificate, set `JSSDB_SIGN` in the job `windows` of `release.yml`. Keep its secrets in an environment of the repository that only `main` may use and that asks a person, never in the checks of pull requests. Use a time stamp, or the signatures end with the certificate.
+With a certificate, set `JSSDB_SIGN` in the job `windows` of `release.yml`. Keep its secrets in an environment of the repository that only tags `v*` may use and that asks a person, never in the checks of pull requests. Use a time stamp, or the signatures end with the certificate.
 
 The package for Linux has no place for a signature yet. `SHA256SUMS` proves that a download is complete, not who made it: whoever can replace a file in a release can replace the checksums, too.
