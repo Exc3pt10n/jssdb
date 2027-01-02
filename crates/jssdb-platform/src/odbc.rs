@@ -8,6 +8,8 @@ use jiff::{SignedDuration, ToSpan};
 use jssdb_odbc::{Column, Error, kind};
 use jssdb_types::Meaning;
 
+pub mod log;
+
 pub const PREFIX: &str = "odbc:";
 
 /// As long as those of PostgreSQL.
@@ -158,6 +160,13 @@ pub fn advice(address: &str) -> Option<String> {
 
 impl Odbc {
     pub fn connect(a: &Access) -> Result<Odbc, String> {
+        let mut out = Odbc::open(a)?;
+        out.begin()?;
+        Ok(out)
+    }
+
+    /// Without a transaction, so that each query sees what is there by then.
+    fn open(a: &Access) -> Result<Odbc, String> {
         check_address(&a.address)?;
         if a.trust != Trust::System {
             return Err("--ca und --unverschluesselt gelten nicht für ODBC. Schreib in die Adresse, was der Treiber dafür kennt".into());
@@ -179,9 +188,7 @@ impl Odbc {
         let connection = jssdb_odbc::Connection::new(&text, LOGIN_SECONDS).map_err(hide)?;
         let quote = connection.quote().chars().next().filter(|c| !c.is_whitespace()).unwrap_or('"');
         let product = Product::of(&connection.product());
-        let mut out = Odbc { connection, quote, product };
-        out.begin()?;
-        Ok(out)
+        Ok(Odbc { connection, quote, product })
     }
 
     /// See to it that all tables are read as of one moment, where that disturbs nobody who writes.

@@ -138,6 +138,8 @@ pub struct Origin {
     pub since: Option<Since>,
     /// It is a stream of messages, and has no query.
     pub topic: Option<Topic>,
+    /// `aenderungen_von`: a table of the source that is followed through its log. There is no query either.
+    pub log: Option<String>,
 }
 
 /// `thema` of a stream, or `entitaet` of a service.
@@ -157,10 +159,15 @@ impl Topic {
 }
 
 impl Origin {
+    /// Whether it tells what happened one after the other, so that several rows can be about the same thing.
+    pub fn is_stream(&self) -> bool {
+        self.topic.is_some() || self.log.is_some()
+    }
+
     /// Whether it can be asked for what is new, without looking at everything.
     pub fn is_quick(&self) -> bool {
         // Each question to a service makes work for the system behind it.
-        self.since.is_some() || self.topic.as_ref().is_some_and(|t| !t.service)
+        self.since.is_some() || self.log.is_some() || self.topic.as_ref().is_some_and(|t| !t.service)
     }
 }
 
@@ -1649,6 +1656,7 @@ impl Reader<'_> {
                     let wanted = match a {
                         About::Number => "ganzzahl",
                         About::Time => "zeitpunkt",
+                        About::Gone => "ja_nein",
                         _ => "text",
                     };
                     inner.problem(line, format!("'{name}' ist mit 'aus_nachricht: {text}' vom Typ {wanted}, nicht {}", ty.name()));
@@ -2263,13 +2271,16 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         deleted: None,
     };
     if kind == Kind::Raw {
-        let from_cloud = r.get("quelle").is_some() && r.get("datei").is_some() && ["abfrage", "thema", "entitaet"].iter().all(|k| r.get(k).is_none());
+        let from_cloud = r.get("quelle").is_some() && r.get("datei").is_some() && ["abfrage", "thema", "entitaet", "aenderungen_von"].iter().all(|k| r.get(k).is_none());
         let from_database = r.get("quelle").is_some() && !from_cloud;
         let from_stream = from_database && (r.get("thema").is_some() || r.get("entitaet").is_some());
-        if from_stream {
+        let from_log = from_database && r.get("aenderungen_von").is_some();
+        if from_log {
+            r.only(&["tabelle", "beschreibung", "art", "quelle", "aenderungen_von", "felder", "falsche_zeilen", "hoechstens_alt"]);
+        } else if from_stream {
             r.only(&["tabelle", "beschreibung", "art", "quelle", if r.get("entitaet").is_some() { "entitaet" } else { "thema" }, "zeilen_aus", "felder", "falsche_zeilen", "hoechstens_alt"]);
         } else if from_database {
-            r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen", "hoechstens_alt"]);
+            r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "aenderungen_von", "neu_ab", "ueberlappung", "felder", "falsche_zeilen", "hoechstens_alt"]);
         } else {
             r.only(&["tabelle", "beschreibung", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung", "hoechstens_alt"]);
         }
@@ -2296,13 +2307,16 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         }
         t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)])
             // Nobody can take back a message, so a wrong one would stop all runs from then on.
-            .unwrap_or(from_stream);
-        let known: &[&str] = if from_stream { &["typ", "spalte", "beschreibung", "aus_nachricht"] } else if from_database { &["typ", "spalte", "beschreibung"] } else { &["typ", "spalte", "beschreibung", "aus_dateiname", "aus_blatt"] };
+            .unwrap_or(from_stream || from_log);
+        let known: &[&str] = if from_stream || from_log { &["typ", "spalte", "beschreibung", "aus_nachricht"] } else if from_database { &["typ", "spalte", "beschreibung"] } else { &["typ", "spalte", "beschreibung", "aus_dateiname", "aus_blatt"] };
         t.fields = r.fields("felder", known);
         for f in &t.fields {
             if [crate::build::DELIVERY, crate::build::CHECKSUM].contains(&f.name.as_str()) {
                 r.problem(f.line, format!("den Namen '{}' vergibt die Plattform selbst", f.name));
             }
+        }
+        for f in t.fields.iter().filter(|f| f.message.as_ref().is_some_and(|m| if from_log { !m.is_logged() } else { *m == About::Gone })) {
+            r.problem(f.line, format!("'{}': 'aus_nachricht' gibt es hier so nicht. Bei 'aenderungen_von' gehen nummer, zeit und geloescht, und geloescht nur dort", f.name));
         }
         if from_database {
             t.origin = Some(read_origin(root, r, &t)?);
@@ -2321,7 +2335,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         if from_cloud {
             let (source, line) = r.required("quelle")?;
             check_source(r, &source, line);
-            t.origin = Some(Origin { source, sql: Default::default(), since: None, topic: None });
+            t.origin = Some(Origin { source, sql: Default::default(), since: None, topic: None, log: None });
         }
         let (file, line) = r.required("datei")?;
         t.file = if from_cloud { file } else { inside(r, file, line)? };
@@ -2447,6 +2461,12 @@ fn check_source(r: &mut Reader, source: &str, line: usize) {
 fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
     let (source, line) = r.required("quelle")?;
     check_source(r, &source, line);
+    if let Some((name, line)) = r.text("aenderungen_von") {
+        if name.trim().is_empty() {
+            r.problem(line, "'aenderungen_von' ist leer. Dort steht der Name der Tabelle in der Quelle, etwa verkauf.auftrag");
+        }
+        return Some(Origin { source, sql: Default::default(), since: None, topic: None, log: Some(name) });
+    }
     let service = r.get("entitaet").is_some();
     let key = if service { "entitaet" } else { "thema" };
     if let Some((name, line)) = r.text(key) {
@@ -2454,7 +2474,7 @@ fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
             r.problem(line, format!("'{key}' ist leer"));
         }
         let topic = Some(Topic { name, list: r.text("zeilen_aus").map(|t| t.0), service });
-        return Some(Origin { source, sql: Default::default(), since: None, topic });
+        return Some(Origin { source, sql: Default::default(), since: None, topic, log: None });
     }
     let mut since = None;
     if let Some((name, line)) = r.text("neu_ab") {
@@ -2480,7 +2500,7 @@ fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
             _ => r.problem(line, "'ueberlappung' muss eine ganze Zahl sein: Nummern, Tage oder Minuten, je nach Typ von 'neu_ab'"),
         }
     }
-    Some(Origin { source, sql: read_sql(root, r, "abfrage")?, since, topic: None })
+    Some(Origin { source, sql: read_sql(root, r, "abfrage")?, since, topic: None, log: None })
 }
 
 /// A path that stays inside the project, also on Windows.

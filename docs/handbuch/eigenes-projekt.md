@@ -108,7 +108,7 @@ jssdb app vorschlag wohnen public.reparaturen --quelle technik --name reparature
 
 Der zweite Befehl zeigt die Tabellen, die dieser Nutzer lesen darf. Ab dem dritten ist alles wie bei einer Datei. Zwei Dinge sind anders:
 
-- **Jeder Lauf liest die ganze Tabelle,** wenn du nichts anderes sagst. Hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit, lädt `neu_ab: SPALTE` nur neue Zeilen. Gelöschte bemerkt JSSDB dann nicht.
+- **Jeder Lauf liest die ganze Tabelle,** wenn du nichts anderes sagst. Hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit, lädt `neu_ab: SPALTE` nur neue Zeilen. Gelöschte bemerkt JSSDB dann nicht. Aus PostgreSQL und SQL Server holt `vorschlag` mit `--aus-log` stattdessen nach dem ersten Lauf nur noch, was neu, geändert oder gelöscht ist. Dafür muss ein Verwalter der Datenbank sie einmal einrichten, siehe [Changes from the log of a database](../database-log.md).
 - **Adresse und Passwort** bleiben auf diesem Rechner, in `zugang/quellen.yaml`. Auf einem Server und nach dem Wiederherstellen einer Sicherung richtest du die Quelle noch einmal ein. Was fehlt, zeigt `jssdb app einrichten wohnen`.
 
 Andere Datenbanken gehen über ODBC, siehe [Datenbanken als Quellen](../platform.md#databases-as-sources). Messwerte aus InfluxDB lädt JSSDB direkt und danach nur noch neue, siehe [InfluxDB](../platform.md#influxdb).

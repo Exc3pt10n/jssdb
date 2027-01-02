@@ -394,7 +394,7 @@ pub fn check(p: &Project, mut problems: Vec<Problem>) -> Vec<Problem> {
     if let Some((_, line)) = p.schedule.as_ref().and_then(|s| s.quick)
         && !p.tables.values().any(|t| t.origin.as_ref().is_some_and(|o| o.is_quick()))
     {
-        c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab' und aus Strömen mit 'thema', und davon gibt es keine. Nimm 'alle_minuten'");
+        c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab' oder 'aenderungen_von' und aus Strömen mit 'thema', und davon gibt es keine. Nimm 'alle_minuten'");
     }
     problems.extend(crate::area::check(p));
     problems.extend(crate::testdata::check(p));
@@ -464,7 +464,7 @@ impl Checker<'_> {
                 "die Umrechnung liest mehrere Rohdaten ({}). Erlaubt ist eine, weil sie je Lieferung läuft. \
                  Lade jede in eine eigene Tabelle und verbinde diese", names.join(", ")));
         }
-        if let (Kind::State, [r]) = (t.kind, &raw[..]) && t.order.is_none() && self.p.tables[r.as_str()].origin.as_ref().is_some_and(|o| o.topic.is_some()) {
+        if let (Kind::State, [r]) = (t.kind, &raw[..]) && t.order.is_none() && self.p.tables[r.as_str()].origin.as_ref().is_some_and(|o| o.is_stream()) {
             let replaces = !t.attributes.is_empty() || t.deleted.is_some() || t.fields.iter().any(|f| f.update == Update::Overwrite);
             if replaces {
                 self.problem(format!("tabellen/{name}.yaml"), t.line, format!(
@@ -506,7 +506,7 @@ impl Checker<'_> {
             self.problem(&yaml, c.1, format!("'reihenfolge' braucht eine Spalte vom Typ ganzzahl, datum oder zeitpunkt, '{}' ist {}", c.0, Type::of(&f).name()));
         }
         // Which messages come together depends only on when somebody looked, so any other order holds only by chance.
-        if let (Some((c, line)), [r]) = (&t.order, &raw[..]) && let Some(from) = self.p.tables.get(*r).filter(|r| r.origin.as_ref().is_some_and(|o| o.topic.is_some())) {
+        if let (Some((c, line)), [r]) = (&t.order, &raw[..]) && let Some(from) = self.p.tables.get(*r).filter(|r| r.origin.as_ref().is_some_and(|o| o.is_stream())) {
             let numbered = |f: &str| from.fields.iter().any(|x| x.name == f && x.message == Some(crate::stream::About::Number));
             let places = crate::database::origins(sql, &db).and_then(|o| o.columns.into_iter().find(|x| x.0 == *c)).map(|x| x.1).unwrap_or_default();
             if places.is_empty() || !places.iter().all(|(t, f)| t == *r && numbered(f)) {

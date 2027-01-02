@@ -5,6 +5,7 @@
 use crate::cloud::{self, Cloud, is_cloud};
 use crate::csv::{Bad, Format, value};
 use crate::influx::{self, Influx};
+use crate::log::{self, Log, Reader};
 use crate::model::{Field, hint};
 use crate::odbc::{self, Odbc};
 use crate::postgres::Postgres;
@@ -187,7 +188,7 @@ const UNKNOWN: &str = "die Adresse muss so aussehen: postgresql://NUTZER@SERVER:
     Für andere Datenbanken, über deren ODBC-Treiber: \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\". Für InfluxDB: influxdb:https://SERVER:8086/DATENBANK. Für Ströme: kafka://NUTZER@SERVER:9092 oder mqtt://NUTZER@SERVER:8883. \
     Für Dateien in der Cloud: s3://SCHLUESSEL@SERVER/BUCKET oder azure://KONTO@KONTO.blob.core.windows.net/CONTAINER";
 
-fn is_postgres(address: &str) -> bool {
+pub fn is_postgres(address: &str) -> bool {
     ["postgresql://", "postgres://"].iter().any(|p| address.starts_with(p))
 }
 
@@ -200,11 +201,33 @@ pub struct Links {
     open: BTreeMap<String, Box<dyn Connection>>,
     streams: BTreeMap<String, Box<dyn Stream>>,
     clouds: BTreeMap<String, Cloud>,
+    logs: BTreeMap<String, Box<dyn Log>>,
+    /// Nothing will be stored, so nothing may change in a source.
+    look: bool,
 }
 
 impl Links {
     pub fn of(project: &Path) -> Links {
-        Links { project: project.into(), sources: Sources::of(project), open: BTreeMap::new(), streams: BTreeMap::new(), clouds: BTreeMap::new() }
+        Links { project: project.into(), sources: Sources::of(project), open: BTreeMap::new(), streams: BTreeMap::new(), clouds: BTreeMap::new(), logs: BTreeMap::new(), look: false }
+    }
+
+    /// For a preview.
+    pub fn looking(self) -> Links {
+        Links { look: true, ..self }
+    }
+
+    pub fn is_looking(&self) -> bool {
+        self.look
+    }
+
+    /// The log of a source. `readers` are all tables that follow it, also those that are not loaded now.
+    pub fn log(&mut self, name: &str, readers: impl FnOnce() -> Vec<Reader>) -> Result<&mut dyn Log, String> {
+        if !self.logs.contains_key(name) {
+            let access = self.access(name)?;
+            let new = log::connect(&access, &self.project, name, readers(), self.look).map_err(|e| format!("Quelle '{name}': {e}"))?;
+            self.logs.insert(name.into(), new);
+        }
+        self.logs.get_mut(name).map(|c| &mut **c as _).ok_or_else(|| name.to_string())
     }
 
     pub fn access(&self, name: &str) -> Result<Access, String> {
@@ -274,6 +297,20 @@ pub struct Sent {
 /// So many rows are told apart from others by their sorted hashes, more of them by their sum, which takes no memory.
 pub const HASHES: usize = 1 << 22;
 
+/// The value of a field. Here NULL and an empty text are told apart, other than in files.
+pub fn cell(f: &Field, text: Option<&str>, line: usize, format: &Format) -> Result<Value, Bad> {
+    match text {
+        None => Ok(Value::Null),
+        Some(t) if f.ty == crate::model::Type::TEXT => Ok(Value::Utf8(t.into())),
+        Some(t) => value(t, f.ty, format).ok_or_else(|| Bad {
+            line,
+            column: f.heading.clone(),
+            value: t.into(),
+            reason: format!("ist kein Wert vom Typ {}", f.ty.name()),
+        }),
+    }
+}
+
 /// Read the columns of a table and pass on each row that fits. The error names the file with the query.
 pub fn rows(
     c: &mut dyn Connection, (file, sql): &(String, String), fields: &[Field], from: Option<(&str, &str)>, hash: impl Fn(&[u8]) -> u128,
@@ -306,18 +343,7 @@ pub fn rows(
             0..=HASHES => out.hashes.push(one),
             _ => out.hashes = Vec::new(),
         }
-        let read = |(f, t): (&Field, &Option<String>)| match t {
-            None => Ok(Value::Null),
-            // Here NULL and an empty text are told apart, other than in files.
-            Some(t) if f.ty == crate::model::Type::TEXT => Ok(Value::Utf8(t.clone())),
-            Some(t) => value(t, f.ty, &format).ok_or_else(|| Bad {
-                line: out.rows,
-                column: f.heading.clone(),
-                value: t.clone(),
-                reason: format!("ist kein Wert vom Typ {}", f.ty.name()),
-            }),
-        };
-        match fields.iter().zip(&texts).map(read).collect() {
+        match fields.iter().zip(&texts).map(|(f, t)| cell(f, t.as_deref(), out.rows, &format)).collect() {
             Ok(row) => failed = each(row).err(),
             Err(bad) => out.bad.push(bad),
         }

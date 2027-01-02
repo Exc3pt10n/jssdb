@@ -237,7 +237,7 @@ fn wrong_passwords_names_and_keys_are_explained() {
 fn documented_tables_fit_the_format() {
     let g = Gateway::start();
     let f = Folder::new("documented", &g);
-    let texts = [include_str!("../../../docs/sap.md"), include_str!("../../../docs/streams.md"), include_str!("../src/quellen.md")];
+    let texts = [include_str!("../../../docs/sap.md"), include_str!("../../../docs/streams.md"), include_str!("../../../docs/database-log.md"), include_str!("../src/quellen.md")];
     let mut found = 0;
     for text in texts {
         let text = text.replace("\r\n", "\n");
@@ -251,5 +251,5 @@ fn documented_tables_fit_the_format() {
             found += 1;
         }
     }
-    assert_eq!(found, 4);
+    assert_eq!(found, 6);
 }

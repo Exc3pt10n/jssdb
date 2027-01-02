@@ -3,7 +3,7 @@
 use crate::backup::back_up;
 use crate::points;
 use crate::restoring::{no_backup, rehearse, restore};
-use crate::build::{Change, Load, compute, is_log_long};
+use crate::build::{Change, Load, is_log_long, preview};
 use crate::check::{check, hints};
 use crate::cloud::{Cloud, is_cloud};
 use crate::model::{hint, Kind, Project, is_name};
@@ -51,7 +51,9 @@ jssdb app - Anwendungen aus Textdateien
                                                   mit --bereich NAME in diesem Bereich,
                                                   mit --mit-planung auch eine Planung
   jssdb app vorschlag  PROJEKT TABELLE --quelle NAME [--name NAME]
-                                                  dasselbe für eine Tabelle in einer Datenbank
+                                                  dasselbe für eine Tabelle in einer Datenbank; mit
+                                                  --aus-log kommen nach dem ersten Lauf nur noch
+                                                  Änderungen aus deren Log (PostgreSQL, SQL Server)
   jssdb app quelle     PROJEKT                    zeigen, welche Datenbanken dieser Rechner kennt
   jssdb app quelle     PROJEKT NAME               deren Tabellen zeigen
   jssdb app quelle     PROJEKT NAME postgresql://NUTZER@SERVER:5432/DATENBANK
@@ -231,6 +233,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let (mut release, mut save, mut releasers, mut only, mut emergency, mut reason_given, mut own) = (None, None, None, None, None, None, false);
     let (mut verify, mut visits, mut forward_to, mut stay): (_, _, Option<String>, Option<String>) = (false, false, None, None);
     let mut planning = false;
+    let mut logged = false;
     let (mut keep_sums, mut empty): (bool, Vec<String>) = (false, Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -309,6 +312,10 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 open_line = true;
                 continue;
             }
+            "--aus-log" => {
+                logged = true;
+                continue;
+            }
             "--mit-planung" => {
                 planning = true;
                 continue;
@@ -340,6 +347,9 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     }
     if area.is_some() && positional.first() != Some(&"vorschlag") && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren" | &"ausliefern" | &"freigabe")) {
         return Err("--bereich gehört nur zu 'vorschlag', 'vorschau', 'ausfuehren', 'ausliefern' und 'freigabe'".into());
+    }
+    if logged && !(positional.first() == Some(&"vorschlag") && source.is_some()) {
+        return Err("--aus-log gehört nur zu 'vorschlag' mit --quelle".into());
     }
     if (name.is_some() || sheet.is_some() || source.is_some() || planning) && positional.first() != Some(&"vorschlag") {
         return Err("--name, --blatt, --mit-planung und --quelle gehören nur zu 'vorschlag'".into());
@@ -428,7 +438,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     match positional[..] {
         [] => say(out, USAGE),
         ["vorschlag", project, table] if source.is_some() => {
-            propose_table(Path::new(project), table, source.unwrap_or_default(), &Wish { name, sheet, area: area.as_deref(), planning }, out)
+            propose_table(Path::new(project), table, source.unwrap_or_default(), &Wish { name, sheet, area: area.as_deref(), planning }, logged, out)
         }
         ["quelle", project] => {
             let all = Sources::of(Path::new(project)).read()?;
@@ -442,6 +452,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             Ok(())
         }
         ["quelle", project, name] if delete => {
+            let_go_of_log(Path::new(project), name, out)?;
             Sources::of(&existing(Path::new(project))?).change(&user(), |all| all.remove(name).map(|_| ()).ok_or(format!("die Quelle '{name}' gibt es nicht")))?;
             say(out, &format!("'{name}' ist gelöscht. Geladene Daten bleiben"))
         }
@@ -584,7 +595,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             let dir = database(project);
             // Opening a database would create it.
             let db = if dir.is_dir() { open(&dir)?.database().clone() } else { Database::default() };
-            show(&compute(&p, &db, load, &Progress::default())?, out)?;
+            show(&preview(&p, &db, load)?, out)?;
             if let Some(text) = since_last_run(&p).filter(|t| !t.is_empty()) {
                 say(out, &format!("\n{text}"))?;
             }
@@ -1353,6 +1364,22 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
          Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(), if cloud { "\"ORDNER/*.csv\"" } else if address.starts_with(crate::odata::PREFIX) { "ENTITAET" } else if stream { "THEMA" } else { "TABELLE" }))
 }
 
+/// A source that is forgotten must not go on keeping its log for us. If it cannot be told, it is forgotten all the same.
+fn let_go_of_log(project: &Path, name: &str, out: &mut dyn Write) -> Done {
+    let Some(access) = Sources::of(project).read()?.remove(name) else { return Ok(()) };
+    let place = crate::log::name_there(project, name, true)?;
+    // Without a name of our own, no log was ever read.
+    if !project.join("zugang").join(crate::log::FILE).exists() {
+        return Ok(());
+    }
+    match crate::log::end(&access, &place) {
+        Ok(false) => Ok(()),
+        Ok(true) => say(out, "Die Datenbank hebt ihr Log nicht länger für JSSDB auf"),
+        Err(e) => say(out, &format!("Achtung: Falls JSSDB Änderungen aus dem Log dieser Datenbank las, hebt sie es weiter auf, bis ihre Platte voll ist. Abmelden ging nicht: {e}. \
+            Ein Verwalter der Datenbank führt dort aus: SELECT pg_drop_replication_slot('{place}');")),
+    }
+}
+
 /// So many rows tell what a table is like.
 const SAMPLE: u32 = 10_000;
 
@@ -1385,17 +1412,26 @@ impl Wish<'_> {
     }
 }
 
-fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: &mut dyn Write) -> Done {
+fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, logged: bool, out: &mut dyn Write) -> Done {
     let (name, area) = (wish.name.clone(), wish.area);
     let p = read(project)?;
     let mut links = Links::of(project);
-    if is_cloud(&links.access(&source)?.address) {
+    let access = links.access(&source)?;
+    if logged && is_cloud(&access.address) {
+        return Err(format!("die Quelle '{source}' enthält Dateien. --aus-log ist für Datenbanken"));
+    }
+    if is_cloud(&access.address) {
         return propose_cloud(project, &p, links.cloud(&source)?, &source, table, wish, out);
     }
     if wish.sheet.is_some() {
         return Err("--blatt gibt es bei --quelle nur für Excel-Dateien in der Cloud".into());
     }
-    if is_stream(&links.access(&source)?.address) {
+    if logged && is_stream(&access.address) {
+        return Err(format!("die Quelle '{source}' ist ein Strom und bringt ohnehin nur Neues. --aus-log ist für Datenbanken"));
+    }
+    // First, because it says what an administrator of the database has to do.
+    let told = if logged { Some(crate::log::check(&access, table).map_err(|e| format!("Quelle '{source}': {e}"))?) } else { None };
+    if is_stream(&access.address) {
         // The gateway of SAP puts before each name what kind of data it is.
         let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| table.strip_prefix(p)).unwrap_or(table);
         let name = name.unwrap_or_else(|| name_of(short));
@@ -1429,7 +1465,13 @@ fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: 
         return Ok(());
     }
     let link = links.get(&source)?;
-    let described = link.describe(table)?;
+    let mut described = link.describe(table)?;
+    if let Some(l) = told {
+        described.columns.retain(|c| l.columns.contains(&c.0));
+        if !l.key.is_empty() {
+            described.key = l.key;
+        }
+    }
     // Names in SAP systems look like /BIC/AZSALES2.
     let parts = parts(table);
     let last = parts.last().and_then(|p| p.rsplit('/').next()).unwrap_or(table);
@@ -1439,7 +1481,7 @@ fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: 
     link.read(&described.sql, &columns, None, Some(SAMPLE), &mut |r| rows.push(r))?;
     // Where rows are only added, others will come.
     let complete = rows.len() < SAMPLE as usize && described.since.is_none();
-    let mut s = suggest_table(&crate::area::within(&p, area), &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
+    let mut s = suggest_table(&crate::area::within(&p, area), &name, Sample { source, table: described, rows, complete, log: logged.then(|| table.to_string()) }).map_err(|e| format!("{table}: {e}"))?;
     wish.grant(&p, &mut s);
     write_suggestion(project, &s, None)?;
     s.questions.extend(known_before(project, &p)?);

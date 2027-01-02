@@ -30,6 +30,7 @@ use std::time::{Duration, SystemTime};
 mod buckets;
 mod depot;
 mod gather;
+mod log;
 mod repeated;
 pub use repeated::adds_up;
 pub mod stream;
@@ -259,6 +260,9 @@ fn definition(t: &Table, schema: &[Field]) -> String {
     if let Some(o) = &t.origin {
         // How far to go back changes nothing in what is there.
         text += &format!(" {:?}", (&o.source, &o.sql.1, o.since.as_ref().map(|s| &s.field)));
+        if let Some(log) = &o.log {
+            text += &format!(" log {log:?} {:?}", t.fields.iter().map(|f| &f.message).collect::<Vec<_>>());
+        }
         if let Some(topic) = &o.topic {
             text += &format!(" {:?} {:?}", topic, t.fields.iter().map(|f| &f.message).collect::<Vec<_>>());
         }
@@ -447,11 +451,12 @@ pub fn fits(changes: &[Change], db: &Database) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn load_raw(
     p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, links: &mut Links,
-    positions: &mut AllPositions, room: Room,
+    positions: &mut AllPositions, tests: &std::collections::BTreeSet<String>, room: Room,
 ) -> Result<Change, String> {
     let mut notes = Notes::default();
     let mut c = match &t.origin {
         Some(o) if let Some(topic) = &o.topic => load_stream(p, (name, t), o, topic, old, &mut notes, stream::Known { bases, errors, links, positions })?,
+        Some(o) if let Some(relation) = &o.log => log::load_log(p, (name, t), o, relation, old, &mut notes, stream::Known { bases, errors, links, positions }, tests, room)?,
         Some(o) if t.file.is_empty() => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links, room)?,
         _ => {
             let (c, memory) = load_delivery(p, name, t, old, bases, errors, &mut notes, Depot::of(p, name, t, links, positions.get(name), room)?, room)?;
@@ -1319,7 +1324,7 @@ fn derive(
             let mut all: Vec<_> = deliveries(source)?.into_iter().filter(|d| d.1 > done).map(|d| d.0).collect();
             // Where one ends says only when somebody looked, and there can be thousands of them. Together they
             // must yield the same as one by one.
-            if p.tables[r].origin.as_ref().is_some_and(|o| o.topic.is_some()) && any_number_at_once(&p.tables[r], t, sql, &input) {
+            if p.tables[r].origin.as_ref().is_some_and(|o| o.is_stream()) && any_number_at_once(&p.tables[r], t, sql, &input) {
                 all.dedup_by(|next, whole| {
                     let fits = whole.end == next.start && next.end - whole.start <= AT_ONCE;
                     whole.end = if fits { next.end } else { whole.end };
@@ -1407,6 +1412,15 @@ fn is_present(p: &Project, name: &str, t: &Table, db: &Database, bases: &Bases) 
 /// Compute what a run would change. The project must have passed `check`.
 /// `progress` learns how far it is.
 pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> Result<Vec<Change>, String> {
+    compute_with(p, db, load, progress, Links::of(&p.root))
+}
+
+/// The same for somebody who only wants to see it, and will not store it. Nothing changes in a source either.
+pub fn preview(p: &Project, db: &Database, load: Load) -> Result<Vec<Change>, String> {
+    compute_with(p, db, load, &Progress::default(), Links::of(&p.root).looking())
+}
+
+fn compute_with(p: &Project, db: &Database, load: Load, progress: &Progress, mut links: Links) -> Result<Vec<Change>, String> {
     load_own(db)?;
     let before = db;
     let (stored, mut db) = (read_bases(db), db.clone());
@@ -1425,7 +1439,6 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     }
     let mut changes: Vec<Change> = Vec::new();
     let mut budget = Budget::of(&db);
-    let mut links = Links::of(&p.root);
     let mut raw: Vec<_> = p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw).collect();
     if load == Load::Quick {
         raw.retain(|(name, t)| t.origin.as_ref().is_some_and(|o| o.is_quick()) || !is_present(p, name, t, &db, &bases));
@@ -1459,7 +1472,7 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
             db.load_some(name, &[0, 1], &Cancel::new()).map_err(storage)?;
         }
         let room = budget.left(&db);
-        let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions, room)?;
+        let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions, &tests, room)?;
         let mut is_sifted = false;
         if !(c.is_nothing() && c.warnings.is_empty()) && gone.is_none() {
             gone = Some(crate::person::Gone::of(p)?);
@@ -1489,6 +1502,7 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         changes.push(c);
     }
     let mut run = Before { bases: &stored, deltas: BTreeMap::new() };
+    let left = if links.is_looking() { Vec::new() } else { log::let_go(p, &tests, &known_positions, &mut positions, &links) };
     // Sources need not wait for what is computed from them.
     drop(links);
     for (name, reads) in order {
@@ -1561,7 +1575,9 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         changes.push(own_table(ERRORS, error_schema(), &rows, &db, "aussortierte Zeilen")?);
     }
     if positions != known_positions {
-        changes.push(own_table(POSITIONS, stream::schema(), &position_rows(&positions), &db, "merkt sich, was gelesen ist")?);
+        let mut c = own_table(POSITIONS, stream::schema(), &position_rows(&positions), &db, "merkt sich, was gelesen ist")?;
+        c.warnings = left;
+        changes.push(c);
     }
     if bases != stored {
         changes.push(own_table(STATE, state_schema(), &base_rows(&bases), &db, "merkt sich, was verarbeitet ist")?);
