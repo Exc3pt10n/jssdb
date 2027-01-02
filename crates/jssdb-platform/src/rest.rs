@@ -1017,12 +1017,8 @@ impl Rest {
             // What is missing may come next time, so that asks from the same time on.
             let seen = last_of(g.seen.into_iter());
             g.from.map_or_else(Positions::new, |mut k| {
-                for (name, mut prints) in seen {
-                    // Of several with one name, some may be among the missing.
-                    let old = k.entries.remove(&name).filter(|old| old.len() > 1);
-                    prints.extend(old.unwrap_or_default());
-                    k.entries.insert(name, prints);
-                }
+                // Of several with one name some may be among the missing. Rather load those again than miss one that went back.
+                k.entries.extend(seen);
                 k.positions()
             })
         };

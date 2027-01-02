@@ -49,6 +49,7 @@ Noch in Arbeit.
 - Gibt es Zeilen, aber nichts zu zählen, steht dort 0 statt einer leeren Zelle, auch bei Quoten daraus.
 - Programme, die über PostgreSQL verbunden sind, können Dezimalzahlen auch als `6E-8` übergeben, wie es Python bei sehr kleinen tut. Bisher kam eine Fehlermeldung.
 - **Falsche Daten behoben:** Aus Tabellen mit mehr als etwa 1.000 Zeilen kamen Ja/Nein-Spalten (`BIT(1)`) über den ODBC-Treiber von MariaDB teilweise leer an, ohne Meldung. Wer solche Spalten geladen hat, liest sie mit `jssdb app ausfuehren PROJEKT --neu` noch einmal.
+- **Falsche Ergebnisse behoben:** Programme, die über das Protokoll von PostgreSQL verbunden sind, bekamen für eine Spalte namens `version` die Versionsnummer des Servers statt ihrer Werte, auch in Bedingungen. `DELETE ... WHERE version = ...` löschte deshalb nichts. Dasselbe galt für Spalten wie `current_database` oder `pg_backend_pid`. Die Plattform und `jssdb sql` waren nicht betroffen.
 - Spalten mit Binärdaten aus Datenbanken kommen mit jedem ODBC-Treiber als Text wie `00FF10` an. Mit dem von MariaDB brach das Laden ab oder der Text war falsch.
 - Abfragen auf Tabellen, die nicht in den Speicher passen, brauchen meist nur noch die Hälfte der Zeit, die größten Zeilen einer Tabelle ein Sechstel. Gelesene Teile der Dateien bleiben dafür im Speicher, solange die Grenze aus `--cache` Platz lässt.
 - Ist eine Tabelle in MySQL oder MariaDB gesperrt, endet ein Lauf nach einer Minute mit einer Meldung, statt zu warten.
