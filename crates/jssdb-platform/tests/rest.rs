@@ -352,6 +352,25 @@ fn entries_may_share_a_number() {
 }
 
 #[test]
+fn what_went_back_is_loaded_even_if_a_number_is_on_two_pages() {
+    let g = Service::start();
+    let f = Folder::new("split", &g);
+    let line = |n: i64, name: &str| (n, name.to_string(), 1.0, "2026-12-01T10:00:00Z".to_string());
+    f.table(&format!("abruf: offset\nseiten: {{versatz: offset}}\nneu_ab: {{feld: stand, parameter: since}}\n{FIELDS}"));
+    g.state().orders = vec![line(1, "a"), line(2, "x")];
+    f.loads("vollständig gelesen, 2 Zeilen");
+    // From now on the lines of 1 are split over two pages.
+    g.state().orders.push(line(1, "c"));
+    f.loads("1 Änderungen");
+    for name in ["b", "a"] {
+        g.state().orders[0].1 = name.into();
+        let out = f.loads("1 Änderungen");
+        assert!(out.contains("auf zwei Seiten"), "{out}");
+    }
+    f.holds("SELECT kunde FROM bestellung_roh WHERE id = 1 ORDER BY ladung", &["a", "c", "b", "a"]);
+}
+
+#[test]
 fn a_secret_at_the_cut_of_a_message_stays_hidden() {
     let g = Service::start();
     let f = Folder::new("cut", &g);

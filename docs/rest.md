@@ -71,7 +71,7 @@ If the answer shows that there are more pages than `seiten` found, for example b
 
 `ueberlappung` goes back further in each run, in minutes, days or numbers, for services that show some changes late. A run always asks from one second (or day) before the latest value, because some services give out only what came after the time they are asked for. It also goes back by as long as the run before took, because an entry can change after its page was read.
 
-An entry is known again by its `id`, `uuid` or `guid`. Entries without one are told apart by all of their content.
+An entry is known again by its `id`, `uuid` or `guid`. Entries without one are told apart by all of their content. If several entries share an `id`, as the lines of an order may, and pages shift, one of them can come twice. So build sums on the `bestand`, not on the `rohdaten`.
 
 A number in `feld` must be one that only new entries have, such as `id`. If the service counts changes, a low count can become visible after a higher one, so set `ueberlappung`. If a service ignores the parameter, nothing is lost or doubled, but the run warns.
 
