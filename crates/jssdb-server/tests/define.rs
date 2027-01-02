@@ -48,6 +48,40 @@ fn tables_are_created_replaced_and_dropped() {
     check(&start(&disk, Options::default()));
 }
 
+/// Results of many rows are gathered in another way than those of few.
+#[test]
+fn many_rows_are_stored_like_few() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let mut c = Client::new(&s);
+    let values = "i, CASE WHEN k BETWEEN 20 AND 40 THEN NULL ELSE k END AS k, CASE WHEN k > 5 THEN 'text ' || CAST(k AS VARCHAR) END AS s, \
+                  k > 50 AS b, CAST(i AS DOUBLE) / 3 AS f, CAST(k AS DECIMAL(9,2)) AS d, 'ü' || CAST(i AS VARCHAR) AS u";
+    let few = (0..3).map(|n| format!("i BETWEEN {} AND {}", n * 60_000, n * 60_000 + 59_999));
+    let few: Vec<_> = few.chain(["i >= 180000".into()]).collect();
+    assert_eq!(c.sql(&format!("CREATE TABLE whole AS SELECT {values} FROM big")), ["DONE 200000 created"]);
+    assert_eq!(c.sql(&format!("CREATE TABLE added AS SELECT {values} FROM big WHERE i < 0")), ["DONE 0 created"]);
+    assert_eq!(c.sql(&format!("INSERT INTO added SELECT {values} FROM big")), ["DONE 200000 inserted"]);
+    // Single rows by way of small tables.
+    assert_eq!(c.sql(&format!("CREATE TABLE parts AS SELECT {values} FROM big WHERE i < 0")), ["DONE 0 created"]);
+    for (n, w) in few.iter().enumerate() {
+        assert!(c.sql(&format!("CREATE TABLE p{n} AS SELECT * FROM big WHERE {w}"))[0].ends_with("created"));
+        assert!(c.sql(&format!("INSERT INTO parts SELECT {values} FROM p{n}"))[0].ends_with("inserted"));
+    }
+    for (a, b) in [("whole", "parts"), ("added", "parts"), ("parts", "whole")] {
+        assert_eq!(c.sql(&format!("SELECT count(*) AS n FROM (SELECT * FROM {a} EXCEPT ALL SELECT * FROM {b}) x"))[1], "ROW 0");
+    }
+    // The order of a query that has one stays.
+    assert_eq!(c.sql("CREATE TABLE sorted AS SELECT i, k FROM big ORDER BY k DESC, i"), ["DONE 200000 created"]);
+    assert_error(&c.sql("CREATE TABLE bad AS SELECT 1 / (i - 150000) AS a FROM big"), "execution integer division by zero");
+    assert_error(&c.sql("SELECT * FROM bad"), "sql");
+    drop(c);
+    s.shutdown();
+    let store = disk.store();
+    let sorted = store.database().table("sorted").unwrap();
+    let row = |r| sorted.columns().iter().map(|c| c.get(r).to_string()).collect::<Vec<_>>();
+    assert_eq!([row(0), row(1), row(199_999)], [["96", "96"], ["193", "96"], ["199917", "0"]]);
+}
+
 #[test]
 fn a_running_query_keeps_a_table_that_is_replaced_or_dropped() {
     let (started, starts) = mpsc::channel();
