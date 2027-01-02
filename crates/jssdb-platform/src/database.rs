@@ -71,6 +71,11 @@ pub fn describe(sql: &str, db: &Database) -> Result<Described, SqlError> {
     Ok(Described { columns, tables })
 }
 
+/// Whether a query yields something else at another time, although the data are the same.
+pub fn reads_clock(sql: &str, db: &Database) -> bool {
+    jssdb_sql::compile(sql, db).is_ok_and(|q| q.clock)
+}
+
 /// The plan of a query. Behind its columns there can be others that only its order needs.
 pub fn plan(sql: &str, db: &Database) -> Result<Node, SqlError> {
     Ok(jssdb_sql::compile(sql, db)?.plan.root)
