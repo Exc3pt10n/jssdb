@@ -1,8 +1,8 @@
 # Known limitations
 
 **Data and queries**
-- Types are bool, i64, f64, utf8, date, timestamp and decimal with up to 18 digits, whose sums and
-  products must fit as well. No time zones, and months can only be added to constant dates.
+- Types are bool, i64, f64, utf8, date, timestamp, timestamptz and decimal with up to 18 digits, whose sums and
+  products must fit as well. Times with a time zone are always shown in UTC, and months can only be added to constant dates.
 - The [SQL subset](sql.md) is what the platform and common tools needed, not the whole language.
 - `DELETE`, `UPDATE` and `MERGE` change one table each. Each statement
   [rewrites the table in memory](storage-design.md#removing-rows), about 60 ms for 10M rows of four columns, and logs updated

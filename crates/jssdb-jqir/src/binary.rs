@@ -213,8 +213,14 @@ impl Writer {
                     Meaning::Plain => self.0.push(0),
                     Meaning::Date => self.0.push(1),
                     Meaning::Timestamp => self.0.push(2),
+                    Meaning::Instant => self.0.push(4),
                     Meaning::Decimal(scale) => self.0.extend([3, *scale]),
                 }
+                self.expr(a);
+            }
+            Expr::Zone(z, a) => {
+                self.0.extend([31, z.to_utc.into()]);
+                self.text(z.zone.name());
                 self.expr(a);
             }
             Expr::Round(r, a) => {
@@ -235,6 +241,7 @@ impl Writer {
                     (_, Meaning::Plain) => self.0.push(0),
                     (_, Meaning::Date) => self.0.push(1),
                     (_, Meaning::Timestamp) => self.0.push(2),
+                    (_, Meaning::Instant) => self.0.push(6),
                     (_, Meaning::Decimal(scale)) => self.0.extend([3, scale]),
                 }
                 self.expr(a);
@@ -492,9 +499,15 @@ impl Reader<'_> {
                 1 => Meaning::Date,
                 2 => Meaning::Timestamp,
                 3 => Meaning::Decimal(self.byte()?),
+                4 => Meaning::Instant,
                 _ => return err("unknown meaning"),
             };
             return Ok(Expr::ToText(meaning, self.expr(depth + 1)?.into()));
+        }
+        if tag == 31 {
+            let to_utc = self.flag()?;
+            let Some(zone) = Zone::find(&self.text()?) else { return err("unknown time zone") };
+            return Ok(Expr::Zone(ZoneFn { zone, to_utc }, self.expr(depth + 1)?.into()));
         }
         if tag == 30 {
             let rounding = match self.byte()? {
@@ -515,6 +528,7 @@ impl Reader<'_> {
                 3 => (DataType::Int64, Meaning::Decimal(self.byte()?)),
                 4 => (DataType::Bool, Meaning::Plain),
                 5 => (DataType::Float64, Meaning::Plain),
+                6 => (DataType::Int64, Meaning::Instant),
                 _ => return err("unknown type of a text"),
             };
             return Ok(Expr::FromText(Reading { ty, meaning, strict }, self.expr(depth + 1)?.into()));

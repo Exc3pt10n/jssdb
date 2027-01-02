@@ -57,6 +57,7 @@ impl Params<'_> {
             // The compiler reads these from texts.
             (Value::Int64(v), Meaning::Date) => Value::Utf8(jssdb_types::time::format_date(*v)),
             (Value::Int64(v), Meaning::Timestamp) => Value::Utf8(jssdb_types::time::format_timestamp(*v)),
+            (Value::Int64(v), Meaning::Instant) => Value::Utf8(jssdb_types::time::format_instant(*v)),
             (Value::Int64(v), Meaning::Decimal(s)) => Value::Utf8(jssdb_types::decimal::format(*v, *s)),
             (v, _) => v.clone(),
         };

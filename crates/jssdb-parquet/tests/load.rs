@@ -245,6 +245,10 @@ fn types_and_their_limits() {
     ok("required int64 a", i64s(&[1500]), &read_as("a", "timestamp_ms"), "timestamp", &[t]);
     ok("required int64 a", i64s(&[1_500_000]), &read_as("a", "timestamp_us"), "timestamp", &[t]);
 
+    for declared in ["required int64 a (TIMESTAMP(MICROS,true))", "required int64 a (TIMESTAMP_MICROS)"] {
+        ok(declared, i64s(&[1_500_000]), &plain, "timestamptz", &[&format!("{t}+00")]);
+    }
+
     let no = |declared: &str, c: Cells, rows: usize, options: &Options, why: &str| {
         let e = shown(&one(declared, c, rows), options).expect_err(declared);
         assert!(e.contains(why) && e.contains('a'), "{declared}: {e}");
@@ -258,8 +262,6 @@ fn types_and_their_limits() {
     no("required binary a (UTF8)", text(b"\xff"), 1, &plain, "row 1: not valid UTF-8");
     no("required binary a (JSON)", text(b"{}"), 1, &plain, "json");
     no("required binary a", text(b"x"), 1, &plain, "binary");
-    no("required int64 a (TIMESTAMP(MICROS,true))", i64s(&[1]), 1, &plain, "points in time");
-    no("required int64 a (TIMESTAMP_MICROS)", i64s(&[1]), 1, &plain, "points in time");
     no("required int96 a", old, 1, &plain, "INT96");
     no("required int64 a (TIME(MICROS,false))", i64s(&[1]), 1, &plain, "times of day");
     no("required int64 a (TIME_MICROS)", i64s(&[1]), 1, &plain, "times of day");

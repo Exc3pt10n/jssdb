@@ -2,6 +2,7 @@ use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
 use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, FrameFunc, FrameUnit, MAX_DEPTH, MAX_PAD, MAX_REGEXES, TextFn, WindowFunc};
 use crate::types::{Step, Type, Unit};
+use jssdb_types::zone::Zone;
 use jssdb_types::{DataType, Meaning, Value, View};
 use crate::params::{Inferred, Params};
 use crate::Environment;
@@ -240,6 +241,10 @@ pub enum Kind {
     Shift { from: Box<Ast>, months: i64, days: i64 },
     Extract(Unit, Box<Ast>),
     DatePart(DatePart, Box<Ast>),
+    /// `DATE_TRUNC` to a day or more.
+    Begin(DatePart, Box<Ast>),
+    /// `AT TIME ZONE`.
+    Zone(Zone, Box<Ast>),
     Trunc(Unit, Box<Ast>),
     /// How many units begin after the first and up to the second.
     DateDiff(Step, Box<[Ast; 2]>),
@@ -315,7 +320,7 @@ impl Kind {
         match self {
             Kind::Column { .. } | Kind::Literal(_) | Kind::Value(..) | Kind::Default | Kind::Param(..) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
             Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Epoch(a) | Kind::Round(a, _) | Kind::Sqrt(a) | Kind::Text(_, a)
-            | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
+            | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Begin(_, a) | Kind::Zone(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
             Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) | Kind::Concat(v, _) | Kind::Aggregate(_, v) => v.iter().collect(),
@@ -2117,13 +2122,41 @@ impl Parser<'_> {
         self.casts(pos, a)
     }
 
-    /// `a::type`, any number of times.
+    /// `a::type` and `a AT TIME ZONE 'name'`, any number of times.
     fn casts(&mut self, pos: usize, mut a: Ast) -> Res<Ast> {
-        while self.sym("::") {
-            let ty = self.cast_type(&a)?;
-            a = self.node(pos, Kind::Cast(a.into(), ty))?;
+        loop {
+            if self.sym("::") {
+                let ty = self.cast_type(&a)?;
+                a = self.node(pos, Kind::Cast(a.into(), ty))?;
+            } else if self.words(&["AT", "TIME", "ZONE"]) {
+                let zone = self.zone()?;
+                a = self.node(pos, Kind::Zone(zone, a.into()))?;
+            } else {
+                return Ok(a);
+            }
         }
-        Ok(a)
+    }
+
+    /// Skip these words if they come next, all of them.
+    fn words(&mut self, words: &[&str]) -> bool {
+        let next = self.tokens.iter().skip(self.at).map(|t| &t.tok);
+        let hit = next.zip(words).filter(|(t, w)| matches!(t, Tok::Word(x) if x.eq_ignore_ascii_case(w))).count() == words.len();
+        if hit {
+            self.at += words.len();
+        }
+        hit
+    }
+
+    fn zone(&mut self) -> Res<Zone> {
+        let pos = self.pos();
+        let Tok::Str(name) = self.tok().clone() else {
+            return unsupported(pos, "a time zone that is no text literal such as 'Europe/Berlin'");
+        };
+        self.advance();
+        match Zone::find(&name) {
+            Some(z) => Ok(z),
+            None => semantic(pos, format!("unknown time zone '{}'; write a name such as 'Europe/Berlin' or 'UTC'", clip(&name))),
+        }
     }
 
     fn number(&mut self, pos: usize, negative: bool) -> Res<Ast> {
@@ -2208,6 +2241,11 @@ impl Parser<'_> {
                 self.at += 2;
                 return self.call(pos, &w);
             }
+        }
+        if self.words(&["TIMESTAMP", "WITH", "TIME", "ZONE"]) {
+            let Tok::Str(_) = self.tok() else { return self.unexpected("a text literal") };
+            let text = self.primary()?;
+            return self.node(pos, Kind::Cast(text.into(), Type::Instant));
         }
         let first = self.ident("an expression")?;
         if matches!(self.tok(), Tok::Str(_)) {
@@ -2381,6 +2419,14 @@ impl Parser<'_> {
                 _ => unsupported(at, format!("EXTRACT of '{}'", clip(&unit))),
             };
         }
+        // What `AT TIME ZONE` is called inside PostgreSQL.
+        if lower == "timezone" {
+            let zone = self.zone()?;
+            self.need_sym(",")?;
+            let x = self.expr()?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::Zone(zone, x.into()));
+        }
         if lower == "epoch" {
             let x = self.expr()?;
             self.need_sym(")")?;
@@ -2454,8 +2500,7 @@ impl Parser<'_> {
                 _ => None,
             };
             if let Some(p) = start {
-                let day = self.node(pos, Kind::DatePart(p, x.into()))?;
-                return self.node(pos, Kind::Cast(day.into(), Type::Timestamp));
+                return self.node(pos, Kind::Begin(p, x.into()));
             }
             return match Unit::parse(&unit) {
                 Some(u) => self.node(pos, Kind::Trunc(u, x.into())),
@@ -2986,7 +3031,12 @@ impl Parser<'_> {
             "BIGINT" | "INT8" => Type::Int64,
             "BOOLEAN" | "BOOL" => Type::Bool,
             "DATE" => Type::Date,
-            "TIMESTAMP" => Type::Timestamp,
+            "TIMESTAMP" if self.words(&["WITH", "TIME", "ZONE"]) => Type::Instant,
+            "TIMESTAMP" => {
+                self.words(&["WITHOUT", "TIME", "ZONE"]);
+                Type::Timestamp
+            }
+            "TIMESTAMPTZ" => Type::Instant,
             "VARCHAR" | "TEXT" => Type::Utf8,
             "DECIMAL" | "NUMERIC" => {
                 if !self.sym("(") {

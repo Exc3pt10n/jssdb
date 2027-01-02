@@ -29,6 +29,7 @@ pub fn oid((ty, meaning): ParamType) -> u32 {
         (DataType::Int64, Meaning::Plain) => INT8,
         (DataType::Int64, Meaning::Date) => DATE,
         (DataType::Int64, Meaning::Timestamp) => TIMESTAMP,
+        (DataType::Int64, Meaning::Instant) => TIMESTAMPTZ,
         (DataType::Int64, Meaning::Decimal(_)) => NUMERIC,
         (DataType::Float64, _) => FLOAT8,
         (DataType::Utf8, _) => TEXT,
@@ -40,7 +41,7 @@ pub fn size(f: &Field) -> (i16, i32) {
     match oid((f.ty, f.meaning)) {
         BOOL => (1, -1),
         DATE => (4, -1),
-        INT8 | FLOAT8 | TIMESTAMP => (8, -1),
+        INT8 | FLOAT8 | TIMESTAMP | TIMESTAMPTZ => (8, -1),
         _ => match f.meaning {
             Meaning::Decimal(places) => (-1, (i32::from(decimal::MAX_SCALE) << 16 | i32::from(places)) + 4),
             _ => (-1, -1),
@@ -59,7 +60,8 @@ pub fn declared(oid: u32) -> Res<Option<ParamType>> {
         TEXT => plain(DataType::Utf8),
         o if OTHER_TEXTS.contains(&o) => plain(DataType::Utf8),
         DATE => Ok(Some((DataType::Int64, Meaning::Date))),
-        TIMESTAMP | TIMESTAMPTZ => Ok(Some((DataType::Int64, Meaning::Timestamp))),
+        TIMESTAMP => Ok(Some((DataType::Int64, Meaning::Timestamp))),
+        TIMESTAMPTZ => Ok(Some((DataType::Int64, Meaning::Instant))),
         // How many places it has turns out with its value.
         NUMERIC => Ok(Some((DataType::Int64, Meaning::Decimal(0)))),
         o => Err(Problem::unsupported(format!("parameters of the type with the number {o}"))),
@@ -99,11 +101,12 @@ pub fn write(out: &mut Vec<u8>, f: &Field, v: &Value, oid: u32, binary: bool) ->
             (Meaning::Decimal(places), true) => write_numeric(out, &decimal::format(*v, places)),
             (Meaning::Date, false) => out.extend(era(*v, time::format_date).as_bytes()),
             (Meaning::Timestamp, false) => out.extend(era(*v, time::format_timestamp).as_bytes()),
+            (Meaning::Instant, false) => out.extend(era(*v, time::format_instant).as_bytes()),
             (Meaning::Date, true) => match v.checked_sub(TO_2000).and_then(|v| i32::try_from(v).ok()) {
                 Some(v) => out.extend(v.to_be_bytes()),
                 None => return fail("22008", "a date outside the range of the protocol"),
             },
-            (Meaning::Timestamp, true) => match v.checked_sub(TO_2000 * time::MICROS_PER_DAY) {
+            (Meaning::Timestamp | Meaning::Instant, true) => match v.checked_sub(TO_2000 * time::MICROS_PER_DAY) {
                 Some(v) => out.extend(v.to_be_bytes()),
                 None => return fail("22008", "a timestamp outside the range of the protocol"),
             },
@@ -246,8 +249,9 @@ pub fn read(b: &[u8], ty: ParamType, oid: u32, binary: bool) -> Res<(ParamType, 
             (_, Meaning::Decimal(_)) => number(s),
             (_, Meaning::Date) => s.get(..10).filter(|_| s.len() == 10 || time::parse_timestamp(without_zone(s)).is_some())
                 .and_then(time::parse_date).map(int),
-            (_, Meaning::Timestamp) => {
-                let ahead = if oid == TIMESTAMPTZ { zone(s).ok_or_else(bad)? } else { 0 };
+            (_, Meaning::Timestamp | Meaning::Instant) => {
+                let has_zone = ty.1 == Meaning::Instant || oid == TIMESTAMPTZ;
+                let ahead = if has_zone { zone(s).ok_or_else(bad)? } else { 0 };
                 time::parse_timestamp(without_zone(s)).map(|t| int(t - ahead))
             }
         };
@@ -274,16 +278,16 @@ pub fn read(b: &[u8], ty: ParamType, oid: u32, binary: bool) -> Res<(ParamType, 
         (_, Meaning::Decimal(_)) => read_numeric(b).and_then(|s| number(&s)),
         (_, Meaning::Date) if b.len() == 4 => whole().map(|v| int(v + TO_2000)),
         (_, Meaning::Date) => None,
-        (_, Meaning::Timestamp) if b.len() == 8 => {
+        (_, Meaning::Timestamp | Meaning::Instant) if b.len() == 8 => {
             whole().and_then(|v| v.checked_add(TO_2000 * time::MICROS_PER_DAY)).map(int)
         }
-        (_, Meaning::Timestamp) => None,
+        (_, Meaning::Timestamp | Meaning::Instant) => None,
     };
     let v = v.ok_or_else(bad)?;
     // The compiler reads them as text, which holds years 0001 to 9999.
     let known = match (&v.1, ty.1) {
         (Value::Int64(d), Meaning::Date) => time::parse_date(&time::format_date(*d)).is_some(),
-        (Value::Int64(t), Meaning::Timestamp) => time::parse_timestamp(&time::format_timestamp(*t)).is_some(),
+        (Value::Int64(t), Meaning::Timestamp | Meaning::Instant) => time::parse_timestamp(&time::format_timestamp(*t)).is_some(),
         _ => true,
     };
     if known { Ok(v) } else { fail("22008", "a parameter outside the years 0001 to 9999") }
