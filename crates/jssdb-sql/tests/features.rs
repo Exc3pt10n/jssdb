@@ -39,6 +39,9 @@ fn arithmetic_and_precedence() {
     assert_eq!(one("-7 / 2"), "-3");
     assert_eq!(one("CAST(-7 AS DOUBLE) / 2"), "-3.5");
     assert_eq!(one("-7 / 2.0"), "-3.5");
+    // A constant that is an f64 by name rounds like an f64 in a column, a literal is exact.
+    assert_eq!(one("CAST(CAST(2.5 AS DOUBLE) AS BIGINT), CAST(2.5 AS BIGINT), CAST(CAST('2.5' AS DOUBLE) AS BIGINT)"), "2 3 2");
+    assert_eq!(one("ROUND(CAST(2.675 AS DOUBLE), 2), ROUND(2.675, 2), CAST(0.1 AS DOUBLE) * 3 = 0.3, 0.1 * 3 = 0.3"), "2.67 2.68 false false");
     // Integers meeting floats are converted.
     assert_eq!(one("id + x"), "9.0");
     assert_eq!(one("x > 3"), "true");

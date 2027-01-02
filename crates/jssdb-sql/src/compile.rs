@@ -2046,7 +2046,8 @@ impl Compiler<'_> {
                     },
                     _ => self.bind(x, ctx)?,
                 };
-                self.cast(pos, x, *to)?
+                let x = self.cast(pos, x, *to)?;
+                if *to == Type::Float64 { binary(x) } else { x }
             }
             Kind::Case(operand, whens, other) => self.case(pos, operand.as_deref(), whens, other.as_deref(), ctx)?,
             Kind::Coalesce(values) => {
@@ -2251,6 +2252,7 @@ impl Compiler<'_> {
 
     /// A value for a column of a table. A text is read as another type only where the query asks for it.
     fn stored(&mut self, pos: usize, x: Bound, to: Type) -> Res<Bound> {
+        let x = written(x);
         let text = x.ty == Some(Type::Utf8) && to != Type::Utf8;
         let loses = match (x.ty, to) {
             (Some(Type::Float64), Type::Decimal(to)) => rescaled(&x, to).is_none(),
@@ -2726,6 +2728,29 @@ fn typed(at: usize, b: Bound) -> Res<Bound> {
     }
 }
 
+/// What tells `CAST(2.675 AS DOUBLE)` from the literal 2.675: adding it changes no f64.
+const NOTHING: f64 = -0.0;
+
+/// A constant that somebody wants as an f64, which computes and rounds like one in a column.
+fn binary(b: Bound) -> Bound {
+    if constant(&b.expr).is_none() {
+        return b;
+    }
+    Bound { expr: build::arith(ArithOp::Add, b.expr, build::float(NOTHING)), size: b.size + 2, param: None, ..b }
+}
+
+/// The constant that `binary` was given.
+fn written(b: Bound) -> Bound {
+    match b.expr {
+        Expr::Arith(ArithOp::Add, x, y) if is_nothing(&y) => Bound { expr: *x, size: b.size - 2, ..b },
+        expr => Bound { expr, ..b },
+    }
+}
+
+fn is_nothing(e: &Expr) -> bool {
+    matches!(e, Expr::Literal(_, Value::Float64(v)) if v.to_bits() == NOTHING.to_bits())
+}
+
 /// The exact value of a numeric constant, as an integer and a scale without trailing zeros.
 /// The f64 of a literal such as 0.05 shows as the digits it was written with, and sums,
 /// differences and products of literals are computed anew: 0.06 - 0.01 is 0.05 here.
@@ -2744,6 +2769,7 @@ fn constant(e: &Expr) -> Option<(i64, u8)> {
             let scale = u8::try_from(scale).ok().filter(|s| *s <= decimal::MAX_SCALE)?;
             Some(shortest(decimal::parse(&text, scale)?, scale))
         }
+        Expr::Arith(_, _, b) if is_nothing(b) => None,
         Expr::Arith(op, a, b) => {
             let ((a, i), (b, j)) = (constant(a)?, constant(b)?);
             if *op == ArithOp::Mul {
