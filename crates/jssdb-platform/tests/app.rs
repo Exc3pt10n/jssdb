@@ -5508,6 +5508,11 @@ fn untidy_files_are_understood_or_asked_about() {
     f.ok(&["ausfuehren", "@p"]);
     assert_eq!(f.query("SELECT SUM(betrag), MIN(datum) FROM posten"), ["1152.00|1998-02-15"]);
 
+    let (f, out) = propose("untidy-codes", "Kunde;Telefon;Artikel;Code\nA;+49 170 123 456;123 456;100-\nB;+49 171 222 333;123 457;200-\n");
+    assert_eq!(out.matches("Ich nehme sie als Text").count(), 3, "{out}");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT telefon, artikel, code FROM posten_roh ORDER BY telefon LIMIT 1"), ["+49 170 123 456|123 456|100-"]);
+
     let (f, out) = propose("untidy-sum", "Artikel;Menge;Betrag\nA;1;1,50\nB;2;2,50\nSumme;3;4,00\n");
     assert!(out.contains("Zeile 4 ist wohl die Summe der anderen"), "{out}");
     f.ok(&["ausfuehren", "@p"]);

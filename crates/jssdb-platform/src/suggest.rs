@@ -354,12 +354,18 @@ fn all(values: &[&str], ty: Type, format: &Format) -> bool {
     values.iter().all(|v| value(v, ty, format).is_some())
 }
 
+/// Whole numbers written like 123 456, 100- or +49170 may be amounts, but also articles, codes and telephones.
+fn may_be_codes(values: &[&str], format: &Format) -> bool {
+    let odd = |v: &&str| v.trim().starts_with('+') || v.trim().ends_with('-') || v.trim().contains([' ', '\u{a0}', '\u{202f}', '\'', '\u{2019}']);
+    values.iter().any(odd) && values.iter().all(|v| plain_number(v.trim(), format.decimal).is_some_and(|n| !n.contains('.')))
+}
+
 fn number_type(values: &[&str], format: &Format) -> Option<Type> {
     let leading_zero = |v: &&str| {
         let v = v.trim().trim_start_matches('-');
         v.len() > 1 && v.starts_with('0') && v.as_bytes()[1].is_ascii_digit()
     };
-    if values.iter().any(leading_zero) {
+    if values.iter().any(leading_zero) || may_be_codes(values, format) {
         return None;
     }
     if all(values, Type::INTEGER, format) {
@@ -1874,6 +1880,10 @@ fn nearly_numbers(heading: &str, values: &[&str], format: &Format) -> Option<Str
         let v = units.iter().find_map(|u| v.strip_suffix(u)).unwrap_or(v);
         units.iter().find_map(|u| v.strip_prefix(u)).unwrap_or(v).trim().to_string()
     };
+    if may_be_codes(values, format) {
+        return Some(format!("\"{heading}\" enthält ganze Zahlen mit Leerzeichen, Apostroph, Plus oder einem Minus am Ende, zum Beispiel \"{}\". Das können Beträge sein, aber auch Nummern. Ich nehme sie als Text. \
+                             Sind es Beträge? Dann setz den Typ auf ganzzahl", values.iter().find(|v| !v.trim().bytes().all(|b| b.is_ascii_digit())).unwrap_or(&"").trim()));
+    }
     // Codes such as 00012 are numbers too, and remain texts.
     let odd = values.iter().find(|v| plain_number(v.trim(), format.decimal).is_none())?;
     if values.iter().filter(|v| is(&strip(v))).count() * 2 <= values.len() {
