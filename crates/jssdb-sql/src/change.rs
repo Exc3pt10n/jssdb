@@ -5,7 +5,7 @@ use crate::compile::{compile, compile_rows};
 use crate::parser::{Ast, Edit, Input, Item, Join, Kind, Select, Source, clip};
 use crate::rules::default_value;
 use crate::types::Type;
-use crate::{ONE_ROW, Res, one_row, schema_of, semantic};
+use crate::{Content, ONE_ROW, Res, one_row, schema_of, semantic};
 use jssdb_jqir::{Catalog, Node, Plan, ValidatedPlan, validate};
 use jssdb_storage::{Column, ColumnData, Database, Part, Room, Spool, Table};
 use jssdb_types::{DataType, Error, Field, Schema, Value, View};
@@ -273,25 +273,25 @@ impl Change {
     }
 
     /// Find the rows to change and their new values. `run` executes a plan on a database, one
-    /// piece of the table at a time, and returns the rows of the result in any order.
+    /// piece of the table at a time, and returns the result with its rows in any order.
     /// Fails if the new values break a rule of the table, such as NOT NULL, or if several rows of other tables give
     /// a row different ones.
     ///
     /// Columns that are not loaded stay so, and are read in pieces. Loading the columns of `needs` before is faster.
-    pub fn prepare<E: From<Error>>(
+    pub fn prepare<E: From<Error>, R: Into<Content>>(
         &self,
         db: &Database,
-        run: impl FnMut(&ValidatedPlan, &Database) -> Result<Vec<Vec<Value>>, E>,
+        run: impl FnMut(&ValidatedPlan, &Database) -> Result<R, E>,
     ) -> Result<Replacement, E> {
         self.prepare_in(db, Room::default(), run)
     }
 
     /// Like `prepare`, but new rows that do not fit into `room` go to a temporary file.
-    pub fn prepare_in<E: From<Error>>(
+    pub fn prepare_in<E: From<Error>, R: Into<Content>>(
         &self,
         db: &Database,
         room: Room,
-        mut run: impl FnMut(&ValidatedPlan, &Database) -> Result<Vec<Vec<Value>>, E>,
+        mut run: impl FnMut(&ValidatedPlan, &Database) -> Result<R, E>,
     ) -> Result<Replacement, E> {
         let table = db.table(&self.table).filter(|t| *t.schema() == self.schema);
         let table = table.ok_or_else(|| Error::Validation(format!("table '{}' is gone or was changed", self.table)))?;
@@ -322,17 +322,28 @@ impl Change {
             columns.push(numbers.slice(0..piece.len())?);
             let mut db = others.clone();
             db.insert(&self.piece, Table::new(Schema::new(fields), columns)?);
-            let mut rows = Vec::new();
+            let mut results = Vec::new();
             for plan in &self.finds {
-                rows.append(&mut run(&validate(plan.clone(), &db)?, &db)?);
+                let plan = validate(plan.clone(), &db)?;
+                let found = run(&plan, &db)?.into().into_table(plan.output_schema())?;
+                found.load()?;
+                results.push(found);
             }
             drop(db);
 
-            let number = |r: &Vec<Value>| if let Some(Value::Int64(n)) = r.first() { from + *n as usize } else { usize::MAX };
-            rows.sort_unstable_by_key(number);
+            // For each row its number in the piece and where its values are.
+            let mut rows: Vec<(u32, u8, usize)> = Vec::with_capacity(results.iter().map(Table::rows).sum());
+            for (of, t) in results.iter().enumerate() {
+                let number = |i| if let Value::Int64(n) = t.columns()[0].get(i) { n as u32 } else { u32::MAX };
+                rows.extend((0..t.rows()).map(|i| (number(i), of as u8, i)));
+            }
+            let value = |(_, of, i): &(u32, u8, usize), c: usize| results[usize::from(*of)].columns()[c].get(*i);
+            let number = |r: &(u32, u8, usize)| from + r.0 as usize;
+            rows.sort_unstable();
             if joined {
-                rows.dedup_by(|b, a| a.iter().zip(b.iter()).all(|(a, b)| alike(a, b)));
-                if rows.windows(2).any(|w| number(&w[0]) == number(&w[1])) {
+                let width = results[0].columns().len();
+                rows.dedup_by(|b, a| a.0 == b.0 && (1..width).all(|c| alike(&value(a, c), &value(b, c))));
+                if rows.windows(2).any(|w| w[0].0 == w[1].0) {
                     let m = format!("several rows with different values belong to one row of '{}'; choose one of them before, \
                                      for example in a subquery with MAX(...) and GROUP BY, or with QUALIFY", clip(&self.table));
                     return Err(Error::Refused(m).into());
@@ -341,13 +352,13 @@ impl Change {
             let mut found = ranges(rows.iter().map(number));
             let merge = self.kind == ChangeKind::Merge;
             if merge {
-                rows.retain(|r| r[1] == Value::Bool(true));
+                rows.retain(|r| value(r, 1) == Value::Bool(true));
             }
             if self.kind != ChangeKind::Delete {
                 let kept = if merge { &ranges(rows.iter().map(number)) } else { &found };
                 let mut columns = table.read_rows(&(0..table.columns().len()).collect::<Vec<_>>(), kept)?;
                 for (i, c) in self.columns.iter().enumerate() {
-                    let values = rows.iter_mut().map(|r| std::mem::replace(&mut r[i + 1 + usize::from(merge)], Value::Null));
+                    let values = rows.iter().map(|r| value(r, i + 1 + usize::from(merge)));
                     columns[*c] = Column::from_values(table.schema().fields[*c].ty, values)?;
                 }
                 added.append(&Table::new(table.schema().clone(), columns)?)?;
@@ -373,9 +384,18 @@ impl Change {
         table.check_remove(&removed)?;
         let mut inserted = 0;
         if let Some((plan, columns)) = &self.adds {
-            let rows = run(&validate(plan.clone(), &others)?, &others)?;
-            inserted = rows.len();
-            added.append(&rows_with(db, &self.table, &self.schema, columns, rows)?)?;
+            let plan = validate(plan.clone(), &others)?;
+            let new = whole_rows(db, &self.table, &self.schema, columns, run(&plan, &others)?.into())?;
+            inserted = new.rows();
+            let bytes = |t: &Table| t.columns().iter().map(Column::heap_bytes).sum::<usize>();
+            if added.rows() == 0 {
+                added = new;
+            } else if new.columns().iter().all(Column::is_loaded) && bytes(&added).saturating_add(bytes(&new)) <= room.bytes / 4 {
+                added.append(&new)?;
+            } else {
+                spool.put_table(&added, &mut parts)?;
+                added = new;
+            }
         }
         if parts.iter().any(|p| !p.is_empty()) {
             spool.put_table(&added, &mut parts)?;
@@ -385,14 +405,25 @@ impl Change {
     }
 }
 
-/// Whole rows from the values of some columns. The others get their default.
-pub(crate) fn rows_with(db: &Database, table: &str, schema: &Schema, columns: &[usize], rows: Vec<Vec<Value>>) -> Result<Table, Error> {
+/// Whole rows of a table from the values of some columns. The others get their default. There can be more columns behind them.
+pub(crate) fn whole_rows(db: &Database, table: &str, schema: &Schema, columns: &[usize], content: Content) -> Result<Table, Error> {
     let defaults: Vec<_> = schema.fields.iter().map(|f| default_value(db, table, &f.name)).collect();
-    let whole = |row: Vec<Value>| {
-        let mut out = defaults.clone();
-        columns.iter().zip(row).for_each(|(c, v)| out[*c] = v);
-        out
-    };
-    let rows: Vec<_> = rows.into_iter().map(whole).collect();
-    Table::from_rows(schema.fields.clone(), &rows)
+    match content {
+        Content::Rows(rows) => {
+            let whole = |row: Vec<Value>| {
+                let mut out = defaults.clone();
+                columns.iter().zip(row).for_each(|(c, v)| out[*c] = v);
+                out
+            };
+            let rows: Vec<_> = rows.into_iter().map(whole).collect();
+            Table::from_rows(schema.fields.clone(), &rows)
+        }
+        Content::Columns(t) => {
+            let one = |(i, f): (usize, &Field)| match columns.iter().position(|c| *c == i) {
+                Some(from) => Ok(t.columns()[from].clone()),
+                None => Column::same(f.ty, &defaults[i], t.rows()),
+            };
+            Table::new(schema.clone(), schema.fields.iter().enumerate().map(one).collect::<Result<_, _>>()?)
+        }
+    }
 }

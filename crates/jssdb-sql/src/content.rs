@@ -1,7 +1,7 @@
 //! What a query yields for a table.
 
 use jssdb_storage::{Column, Table};
-use jssdb_types::Value;
+use jssdb_types::{Result, Schema, Value};
 
 /// The rows of a result in their order.
 #[derive(Clone, Debug)]
@@ -18,7 +18,14 @@ impl From<Vec<Vec<Value>>> for Content {
 }
 
 impl Content {
-    pub fn into_rows(self) -> jssdb_types::Result<Vec<Vec<Value>>> {
+    /// `schema` is that of the result.
+    pub fn into_table(self, schema: &Schema) -> Result<Table> {
+        match self {
+            Content::Rows(rows) => Table::from_rows(schema.fields.clone(), &rows),
+            Content::Columns(t) => Ok(t),
+        }
+    }
+    pub fn into_rows(self) -> Result<Vec<Vec<Value>>> {
         match self {
             Content::Rows(rows) => Ok(rows),
             Content::Columns(t) => {

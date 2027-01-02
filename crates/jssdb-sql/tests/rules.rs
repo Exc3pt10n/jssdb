@@ -323,3 +323,23 @@ fn words_that_can_be_names() {
     assert_eq!(e.kind, ErrorKind::Syntax);
     let _ = changed;
 }
+
+#[test]
+fn defaults_of_columns_left_out() {
+    let mut d = with(&["CREATE TABLE x (a BIGINT, n BIGINT NOT NULL DEFAULT 5, d DECIMAL(9,2) DEFAULT 1.25, s TEXT DEFAULT 'new', z DOUBLE)"]);
+    let row = |a, n, s: &str| vec![Value::Int64(a), Value::Int64(n), Value::Int64(125), Value::Utf8(s.into()), Value::Null];
+    for (statement, want) in [
+        ("INSERT INTO x (s, a) SELECT 'b', id FROM t WHERE id < 3", vec![row(1, 5, "b"), row(2, 5, "b")]),
+        (
+            "MERGE INTO x USING t ON x.a = t.id WHEN MATCHED AND t.id = 1 THEN UPDATE SET s = 'old' WHEN NOT MATCHED AND t.id < 5 THEN INSERT (a) VALUES (t.id)",
+            vec![row(1, 5, "old"), row(2, 5, "b"), row(3, 5, "new"), row(4, 5, "new")],
+        ),
+        ("MERGE INTO x USING t ON x.a = t.id WHEN NOT MATCHED THEN INSERT (n, a) VALUES (7, t.id)", vec![row(1, 5, "old"), row(2, 5, "b"), row(3, 5, "new"), row(4, 5, "new"), row(5, 7, "new")]),
+    ] {
+        // Computed with results as rows, as columns and as columns in a file, which must agree.
+        let mut got = table_rows(&changed(&d, statement).unwrap());
+        got.sort_by(|a, b| a[0].semantic_cmp(&b[0]));
+        assert_eq!(got, want, "{statement}");
+        sql(&mut d, statement).unwrap();
+    }
+}

@@ -520,7 +520,7 @@ fn prepare(
     statement: &Statement,
     db: &Database,
     cancel: &Cancel,
-    mut run: impl FnMut(&ValidatedPlan, &Database) -> jssdb_types::Result<Content>,
+    run: impl FnMut(&ValidatedPlan, &Database) -> jssdb_types::Result<Content>,
 ) -> jssdb_types::Result<Effect> {
     match statement {
         Statement::Insert(i) => {
@@ -530,7 +530,6 @@ fn prepare(
         }
         Statement::Change(c) => {
             db.load_some(&c.table, &c.needs(), cancel)?;
-            let run = |p: &ValidatedPlan, db: &Database| run(p, db)?.into_rows();
             let new = c.prepare_in(db, db.loading_room(), run)?;
             let rows = new.rows();
             Ok(Effect { change: Change { table: c.table.clone(), removed: new.removed, added: new.added }, rows, done: c.done() })

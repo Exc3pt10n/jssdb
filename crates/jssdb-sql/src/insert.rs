@@ -1,14 +1,14 @@
 //! `INSERT`. The new rows are computed completely before any of them is stored, so the query may
 //! read the table itself.
 
-use crate::change::{One, rows_with};
+use crate::change::{One, whole_rows};
 use crate::compile::{compile_rows, compile_values};
 use crate::parser::{self, Ast, InsertFrom, Kind, clip};
 use crate::rules::default_value;
 use crate::types::Type;
 use crate::{Content, Res, schema_of, semantic};
 use jssdb_jqir::{Catalog, Expr, Node, Plan, ValidatedPlan, build, validate};
-use jssdb_storage::{Column, Database, Table};
+use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Error, Field, Schema, Value};
 
 /// Values computed by one plan: at most this many, and nodes of about this number.
@@ -158,20 +158,10 @@ impl Insert {
     ) -> Result<Table, E> {
         let schema = db.table_schema(&self.table).filter(|s| **s == self.schema);
         let schema = schema.ok_or_else(|| Error::Validation(format!("table '{}' is gone or was changed", self.table)))?;
-        let rows = match &self.from {
-            From::Query(plan) => match run(&validate(plan.clone(), db)?, db)?.into() {
-                Content::Rows(rows) => rows,
-                Content::Columns(t) => {
-                    let one = |(i, f): (usize, &Field)| match self.columns.iter().position(|c| *c == i) {
-                        Some(from) => Ok(t.columns()[from].clone()),
-                        None => Column::same(f.ty, &default_value(db, &self.table, &f.name), t.rows()),
-                    };
-                    let columns = schema.fields.iter().enumerate().map(one).collect::<Result<_, _>>()?;
-                    return Ok(Table::new(schema.clone(), columns)?);
-                }
-            },
-            From::Values(c) => c.compute(run)?,
+        let content = match &self.from {
+            From::Query(plan) => run(&validate(plan.clone(), db)?, db)?.into(),
+            From::Values(c) => Content::Rows(c.compute(run)?),
         };
-        Ok(rows_with(db, &self.table, schema, &self.columns, rows)?)
+        Ok(whole_rows(db, &self.table, schema, &self.columns, content)?)
     }
 }
