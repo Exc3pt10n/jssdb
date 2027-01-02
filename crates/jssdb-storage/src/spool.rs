@@ -512,7 +512,7 @@ impl Column {
         if self.data_type() != DataType::Utf8 {
             return Ok(None);
         }
-        if self.is_loaded() {
+        if !self.is_elsewhere() {
             return Ok(match self.dictionary() {
                 Some(d) => Some(d.clone()),
                 None => self.dictionary_encode(MAX_ENTRIES).and_then(|c| c.dictionary().cloned()),
@@ -534,9 +534,9 @@ impl Table {
         Table::new(Schema::new(fields), columns)
     }
 
-    /// Whether not all columns are in memory.
+    /// Whether some columns would have to be read from a file.
     pub(crate) fn is_elsewhere(&self) -> bool {
-        self.columns().iter().any(|c| !c.is_loaded())
+        self.columns().iter().any(Column::is_elsewhere)
     }
 
     /// The rows of this table and then those of `more`, without reading either. The caller has checked that they fit.
@@ -545,7 +545,7 @@ impl Table {
         for ((f, a), b) in self.schema().fields.iter().zip(self.columns()).zip(more.columns()) {
             let mut c = Pieces::new(f.ty, vec![Place::Column(a.clone()), Place::Column(b.clone())], f.nullable);
             // Not one that nobody has chosen to have.
-            let coded = b.stored_dictionary()?.is_some() || a.stored_dictionary()?.is_some() || a.is_loaded() && a.dictionary().is_some();
+            let coded = b.stored_dictionary()?.is_some() || a.stored_dictionary()?.is_some() || !a.is_elsewhere() && a.dictionary().is_some();
             if coded && let (Some(a), Some(b)) = (a.whole_dictionary()?, b.whole_dictionary()?) {
                 c.coder = union(&a, &b).map(Coder::new);
             }

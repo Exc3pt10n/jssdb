@@ -47,7 +47,7 @@ fn only_what_a_query_reads_is_loaded() {
     // Small changes load nothing.
     s.append("t", &numbers(100, 1)).unwrap();
     s.replace_rows("t", &[0..2, 100..101], &numbers(7, 1)).unwrap();
-    assert_eq!(loaded(s.database(), "t"), [false, true, false]);
+    assert_eq!(loaded(s.database(), "t"), [false; 3], "they are only noted, also for a loaded column");
     assert_eq!(s.database().table("t").unwrap().rows(), 99);
     assert_eq!(sum(s.database(), "t", 2).unwrap(), Value::Int64(3 * (4950 - 1 + 7)));
     assert_eq!(sum(s.database(), "t", 1).unwrap(), Value::Int64(2 * (4950 - 1 + 7)));

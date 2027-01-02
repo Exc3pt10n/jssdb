@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 
 mod append;
+mod changed;
 mod chunks;
 mod coded;
 mod csv;
 mod dictionary;
+mod gather;
 mod narrow;
 #[doc(hidden)]
 pub mod parallel;
@@ -22,6 +24,7 @@ pub use jssdb_buffer::{Buffer, Text};
 #[doc(hidden)]
 pub use csv::{read_csv_as_with, read_csv_with};
 pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as, read_csv_in};
+pub use gather::each_column;
 pub use dictionary::{Dictionary, EncodingReport};
 pub use narrow::{Codes, Decimals, Narrow, NarrowReport};
 #[doc(hidden)]

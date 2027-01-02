@@ -531,7 +531,7 @@ fn prepare(
             Ok(Effect { change: Change { table: i.table.clone(), removed: vec![], added }, rows, done: "inserted" })
         }
         Statement::Change(c) => {
-            db.load_some(&c.table, &c.needs(), cancel)?;
+            db.load_some(&c.table, &c.needs(db), cancel)?;
             let new = c.prepare_in(db, db.loading_room(), run)?;
             let rows = new.rows();
             Ok(Effect { change: Change { table: c.table.clone(), removed: new.removed, added: new.added }, rows, done: c.done() })
