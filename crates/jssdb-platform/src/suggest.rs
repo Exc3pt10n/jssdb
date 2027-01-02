@@ -596,7 +596,7 @@ pub fn suggest(p: &Project, (name, own): (&str, bool), file: &str, sheet: Option
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
-        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star, own_field, only: only.map(|o| o.sql) })
+        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star, own_field, only: only.map(|o| o.sql), since: None })
     })
 }
 
@@ -621,7 +621,7 @@ fn widen(p: &Project, name: &str, file: &str, look: &Look) -> Result<Option<Sugg
     }
     let Some((raw, t, records, format, new)) = found.filter(|f| !f.4.is_empty()) else { return Ok(None) };
     let only = records.iter().map(|r| Record { line: r.line, values: new.iter().map(|i| r.values[*i].clone()).collect() }).collect();
-    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, stream: None, turned: None, star: None, own_field: String::new(), only: None };
+    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, stream: None, turned: None, star: None, own_field: String::new(), only: None, since: None };
     let mut s = Suggestion::default();
     s.questions.extend(only_some(look, found.records.len()));
     let filled = extend::filled_by(p, raw);
@@ -727,8 +727,12 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
         if s.rows.is_empty() && s.table.key.is_empty() {
             return Err("die Tabelle ist leer und hat keinen Primärschlüssel, daraus lässt sich nichts ableiten".into());
         }
-        questions.push("Jeder Lauf liest die Tabelle ganz und übernimmt ihren Stand, auch gelöschte Zeilen. Ist sie groß und \
-                        hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit? Dann lädt 'neu_ab' nur neue Zeilen".into());
+        questions.push(match &s.table.since {
+            Some((_, late)) => format!("Jeder Lauf lädt nur, was seit dem letzten dazukam, und schaut {late} Minuten zurück. Kommen Werte noch später an, etwa nach einem Ausfall \
+                                        der Verbindung? Dann erhöhe 'ueberlappung'. Was die Quelle nach einer Frist löscht, bleibt hier erhalten"),
+            None => "Jeder Lauf liest die Tabelle ganz und übernimmt ihren Stand, auch gelöschte Zeilen. Ist sie groß und \
+                        hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit? Dann lädt 'neu_ab' nur neue Zeilen".into(),
+        });
         let head = s.table.columns.iter().map(|c| c.0.clone()).collect();
         let rows = s.rows.into_iter().map(|r| r.into_iter().map(Option::unwrap_or_default).collect());
         let records = std::iter::once(head).chain(rows).enumerate().map(|(i, values)| Record { line: i + 1, values }).collect();
@@ -745,6 +749,7 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
             star: None,
             own_field: String::new(),
             only: None,
+            since: s.table.since,
         })
     })
 }
@@ -779,6 +784,7 @@ pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), me
             star: None,
             own_field: String::new(),
             only: None,
+            since: None,
         })
     })
 }
@@ -805,6 +811,8 @@ struct Found {
     own_field: String,
     /// Which rows the table gets.
     only: Option<String>,
+    /// See [`Described::since`].
+    since: Option<(String, u32)>,
 }
 
 /// Months that stood side by side. The records have them one below the other already.
@@ -1180,6 +1188,9 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
                                       gelöschte Zeilen stehen"));
         }
     }
+    if let Some((heading, late)) = &found.since && let Some(c) = columns.iter().find(|c| c.heading == *heading) {
+        let _ = writeln!(raw, "neu_ab: {}\nueberlappung: {late}", c.raw);
+    }
     raw.push_str("felder:\n");
     if let Some((field, ty)) = &restarts {
         let _ = writeln!(raw, "  {field}: {{typ: {}, aus_dateiname: ja}}", ty.name());
@@ -1268,7 +1279,10 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
     // Counted on a day, not on the days since the last one.
     let counted = columns.iter().any(|c| c.raw == Course::DAY && c.ty == Type::DATE);
     for m in &measures {
-        let total = total_of(&m.name, over).or(over.filter(|_| counted).map(|o| format!("{{letzter: {o}}}"))).filter(|_| m.ty.is_number());
+        // What is measured again and again is rather a state, such as a pressure, than an amount.
+        let mean = || (found.since.is_some() && m.ty == Type::FLOAT).then(|| "durchschnitt".to_string());
+        let guessed = total_of(&m.name, over).is_none().then(mean).flatten();
+        let total = total_of(&m.name, over).or(guessed).or(over.filter(|_| counted).map(|o| format!("{{letzter: {o}}}"))).filter(|_| m.ty.is_number());
         folded.extend(total.iter().map(|t| (m.name.as_str(), t.clone())));
         let total = total.map_or(String::new(), |t| format!(", zusammenfassen: {t}"));
         let update = if kind == Kind::State { ", aktualisieren: ueberschreiben" } else { "" };
@@ -1306,6 +1320,11 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
         if let Some(t) = &c.through {
             select.push(format!("  {} AS {}", t.value(&c.raw), ident(&c.name)));
             select.extend(t.beside.as_ref().map(|b| format!("  {} AS {}", ident(&c.raw), ident(b))));
+            continue;
+        }
+        // A tag that a point does not have is the same as an empty one there.
+        if found.since.is_some() && kind == Kind::State && c.ty == Type::TEXT && key.iter().any(|k| k.name == c.name) {
+            select.push(format!("  COALESCE({}, '') AS {}", ident(&c.raw), ident(&c.name)));
             continue;
         }
         let alias = if c.raw == c.name { String::new() } else { format!(" AS {}", ident(&c.name)) };

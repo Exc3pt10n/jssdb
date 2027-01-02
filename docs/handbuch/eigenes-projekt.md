@@ -111,7 +111,7 @@ Der zweite Befehl zeigt die Tabellen, die dieser Nutzer lesen darf. Ab dem dritt
 - **Jeder Lauf liest die ganze Tabelle,** wenn du nichts anderes sagst. Hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit, lädt `neu_ab: SPALTE` nur neue Zeilen. Gelöschte bemerkt JSSDB dann nicht.
 - **Adresse und Passwort** bleiben auf diesem Rechner, in `zugang/quellen.yaml`. Auf einem Server und nach dem Wiederherstellen einer Sicherung richtest du die Quelle noch einmal ein. Was fehlt, zeigt `jssdb app einrichten wohnen`.
 
-Andere Datenbanken gehen über ODBC, siehe [Datenbanken als Quellen](../platform.md#databases-as-sources).
+Andere Datenbanken gehen über ODBC, siehe [Datenbanken als Quellen](../platform.md#databases-as-sources). Messwerte aus InfluxDB lädt JSSDB direkt und danach nur noch neue, siehe [InfluxDB](../platform.md#influxdb).
 
 ## Einen Datenstrom dazunehmen
 

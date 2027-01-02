@@ -3,6 +3,7 @@
 //! changes a model can have a password sent somewhere else.
 
 use crate::csv::{Bad, Format, value};
+use crate::influx::{self, Influx};
 use crate::model::{Field, hint};
 use crate::odbc::{self, Odbc};
 use crate::postgres::Postgres;
@@ -136,6 +137,8 @@ pub struct Described {
     pub columns: Vec<(String, Option<crate::model::Type>)>,
     /// Headings of the primary key.
     pub key: Vec<String>,
+    /// If rows are only ever added: the heading of their time, and how many minutes late they may come.
+    pub since: Option<(String, u32)>,
 }
 
 /// A row as text, in the way that `Format::default()` describes. `None` is NULL.
@@ -147,7 +150,8 @@ pub trait Connection {
     /// Tables and views with their estimated numbers of rows, if those are known.
     fn tables(&mut self) -> Result<Vec<(String, Option<u64>)>, String>;
     fn describe(&mut self, table: &str) -> Result<Described, String>;
-    /// The headings of a query. An error comes with the line in the query, if it is known.
+    /// The headings of a query. An error comes with the line in the query, if it is known. Empty if only
+    /// reading tells; then `read` refuses columns that are missing.
     fn headings(&mut self, sql: &str) -> Result<Vec<String>, (Option<usize>, String)>;
     /// Refuses a column that the database does not compare as numbers or times, such as a text with
     /// numbers in it, where '10' comes before '9'.
@@ -161,6 +165,7 @@ pub fn connect(a: &Access) -> Result<Box<dyn Connection>, String> {
     match &a.address {
         p if is_postgres(p) => Ok(Box::new(Postgres::connect(a)?)),
         o if o.starts_with(odbc::PREFIX) => Ok(Box::new(Odbc::connect(a)?)),
+        i if i.starts_with(influx::PREFIX) => Ok(Box::new(Influx::connect(a)?)),
         _ => Err(UNKNOWN.into()),
     }
 }
@@ -170,13 +175,14 @@ pub fn check_address(address: &str) -> Result<(), String> {
     match address {
         p if is_postgres(p) => crate::postgres::check_address(p),
         o if o.starts_with(odbc::PREFIX) => odbc::check_address(o),
+        i if i.starts_with(influx::PREFIX) => influx::check_address(i),
         s if stream::is_stream(s) => stream::check_address(s),
         _ => Err(UNKNOWN.into()),
     }
 }
 
 const UNKNOWN: &str = "die Adresse muss so aussehen: postgresql://NUTZER@SERVER:5432/DATENBANK. \
-    Für andere Datenbanken, über deren ODBC-Treiber: \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\". Für Ströme: kafka://NUTZER@SERVER:9092 oder mqtt://NUTZER@SERVER:8883";
+    Für andere Datenbanken, über deren ODBC-Treiber: \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\". Für InfluxDB: influxdb:https://SERVER:8086/DATENBANK. Für Ströme: kafka://NUTZER@SERVER:9092 oder mqtt://NUTZER@SERVER:8883";
 
 fn is_postgres(address: &str) -> bool {
     ["postgresql://", "postgres://"].iter().any(|p| address.starts_with(p))
@@ -200,7 +206,7 @@ impl Links {
         all.get(name).cloned().ok_or_else(|| {
             let hint = hint(name, all.keys().map(String::as_str));
             format!("die Quelle '{name}' ist auf diesem Rechner nicht eingerichtet{hint} \
-                     Einrichten: jssdb app quelle PROJEKT {name} ADRESSE, etwa postgresql://NUTZER@SERVER:5432/DATENBANK, {} oder {}", crate::kafka::EXAMPLE, crate::mqtt::EXAMPLE)
+                     Einrichten: jssdb app quelle PROJEKT {name} ADRESSE, etwa postgresql://NUTZER@SERVER:5432/DATENBANK, {}, {} oder {}", influx::EXAMPLE, crate::kafka::EXAMPLE, crate::mqtt::EXAMPLE)
         })
     }
 
@@ -252,7 +258,7 @@ pub fn rows(
         Some(line) => format!("{file}:{line}: {e}"),
         None => format!("{file}: {e}"),
     })?;
-    for f in fields {
+    for f in fields.iter().filter(|_| !found.is_empty()) {
         match found.iter().filter(|h| **h == f.heading).count() {
             1 => {}
             0 => {

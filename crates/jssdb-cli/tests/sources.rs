@@ -302,7 +302,9 @@ fn new_rows_come_every_few_seconds() {
     p.write("umrechnungen/gesamt.sql", "SELECT konto, betrag FROM saldo");
     p.write("sichten/konten.yaml", "sicht: konten\nvereint: [gesamt]\n");
     p.write("berichte/konten.yaml", "bericht: konten\nsicht: konten\nzeilen: [konto]\nkennzahlen: [betrag]\n");
-    p.write("zeitplan.yaml", "taeglich: [\"03:00\"]\nalle_sekunden: 5\n");
+    // The daily run loads files too, so it must not come during the test.
+    let hour = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 3600 + 12) % 24;
+    p.write("zeitplan.yaml", &format!("taeglich: [\"{hour:02}:00\"]\nalle_sekunden: 5\n"));
     p.load();
     let runs = || p.query("SELECT anlass, ergebnis, COUNT(*) FROM plattform_laeufe GROUP BY anlass, ergebnis ORDER BY anlass, ergebnis");
     {

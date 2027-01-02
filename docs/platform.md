@@ -788,7 +788,7 @@ Values that no node contains stand under `(nicht zugeordnet)`, so that nothing i
 
 ## Databases as sources
 
-`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc). Messages from Kafka or MQTT are described in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md).
+`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc), and from [InfluxDB](#influxdb). Messages from Kafka or MQTT are described in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md).
 
 ```
 jssdb app quelle    verkauf erp postgresql://leser@db.firma.de:5432/erp   set up, asks for the password
@@ -908,6 +908,64 @@ Everything said above about copies, `neu_ab`, passwords and backups holds here t
 
 - **Dates** are often texts such as `20270131` in SAP systems. Convert them with `TO_DATE("BUDAT", 'YYYYMMDD') AS "BUDAT"`. Without that, `neu_ab` refuses the column.
 - **Clients:** tables of ABAP systems hold all clients, so add `WHERE "MANDT" = '100'`.
+
+### InfluxDB
+
+```
+jssdb app quelle    halle messung influxdb:https://influx.firma.de:8086/werk            versions 2 and 3: asks for a token
+jssdb app quelle    halle messung "influxdb:https://leser@influx.firma.de:8086/werk"    version 1: asks for the password
+jssdb app vorschlag halle luft --quelle messung                                         propose a model for a measurement
+```
+
+Behind the server stands the database, which version 2 calls a bucket; write a blank in its name as `%20`. `?rp=NAME` at the end chooses a retention policy. A token that may only read this database is enough. Certificates, `--ca`, `--unverschluesselt` and the place of the secret are as for PostgreSQL. Without `https`, `--unverschluesselt` is needed unless InfluxDB runs on the same computer. A server in `HTTPS_PROXY` or `HTTP_PROXY` is used unless `NO_PROXY` names InfluxDB.
+
+**The query** is in the language that the version speaks: InfluxQL for versions 1 and 2, SQL for version 3. Flux does not work.
+
+```yaml
+tabelle: luft_roh
+art: rohdaten
+quelle: messung
+abfrage: abfragen/luft_roh.sql
+neu_ab: time
+ueberlappung: 60        # minutes
+felder:
+  time: zeitpunkt
+  halle: text
+  temp: gleitkomma
+```
+
+```sql
+SELECT mean("temp") AS "temp" FROM "luft" WHERE time <= now() GROUP BY time(1h), "halle" fill(none)
+```
+
+In InfluxQL the tags behind `GROUP BY` are columns of the result too. Times arrive in UTC, as everywhere in the platform, and with millionths of a second; what is finer is cut off.
+
+**Only new values.** A proposal has `neu_ab: time`, so each run asks for what is not older than the newest value here, and goes back 60 minutes for values that came late. Choose `ueberlappung` longer than a device can be without a connection, or its values from that time are missing here. A value that was written again within that time replaces the old one, because time and tags are the key of the proposed table. A point without one of the tags has an empty text there.
+
+- **What InfluxDB deletes after its retention time stays here.** So the history can be longer than in the source. `--neu` is refused if it would lose rows.
+- **Groups of time,** such as `GROUP BY time(1h)`: the last one is not complete yet. Go back at least as long as a group, so that the next run replaces it. Groups of which only a part would be read are left out.
+- **Only some functions,** because a run reads only the last part of the time. With `neu_ab`, InfluxQL may use `COUNT`, `SUM`, `MEAN`, `MEDIAN`, `MODE`, `SPREAD`, `STDDEV`, `MIN`, `MAX`, `FIRST`, `LAST`, `PERCENTILE` and `DISTINCT` with `GROUP BY time(...)`, and functions of a single value such as `ROUND`. Others, such as `DIFFERENCE`, `INTEGRAL`, `TOP` and `fill(previous)`, and `LIMIT` are refused. Compute them in the `umrechnung`, or leave out `neu_ab`.
+- **Clocks that are ahead.** One point from the year 2036 would hide everything that comes after it. So proposed queries end with `WHERE time <= now()`. Keep that in your own.
+
+**Only reading.** InfluxQL could write with `INTO`. So that word and a `;` before the end are refused anywhere in a query, also in names, texts and comments.
+
+**Names that do not exist.** InfluxQL says nothing about them. A wrong database or measurement stops the run if nothing comes, but a field with a wrong name is only empty.
+
+**InfluxDB 3 Core** reads only about the last 72 hours in one query. For the first run, limit the query, for example with `WHERE time >= now() - INTERVAL '2 days'`, or raise `--query-file-limit` on the server until all is loaded. Later runs only ask for new rows.
+
+**Averages.** Numbers with decimals are proposed as averages over time, because most are measured states such as a temperature. For a counter or an amount change `zusammenfassen`.
+
+InfluxDB knows no transactions: tables of one run can differ by what was written meanwhile. A run stops and the old data stay if the answer ends too early.
+
+| Version | Tried by hand |
+|---|---|
+| 1.8.10 | yes, without sign-in |
+| 1.12.4 | yes, with user and password |
+| 2.7.12, 2.10.3 | yes, with a token |
+| 3.12.4 Core | yes, with a token |
+| 3 Enterprise, InfluxDB Cloud, company proxies | **no** |
+
+1 million points with two tags and two fields take 5 to 7 seconds until all tables are stored, and 1 second if nothing is new (versions 1.8, 2.7 and 3.12, one run each, 4-core cloud machine, 2027-01-02). The first run needed 0.9 GB of memory. The automatic tests use a stand-in that answers as these versions did.
 
 ## What a run does
 

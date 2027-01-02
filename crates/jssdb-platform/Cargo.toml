@@ -18,7 +18,8 @@ jssdb-persist.workspace = true
 jssdb-hardware.workspace = true
 jssdb-odbc.workspace = true
 saphyr-parser = "0.5"
-serde_json = "1"
+# Without `float_roundtrip` some numbers come out with another last digit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 calamine = "0.41"
 rust_xlsxwriter = "0.107"
 jiff = "1.1"
