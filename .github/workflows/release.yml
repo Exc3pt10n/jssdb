@@ -1,134 +1,131 @@
-# The button for a new version: "Run workflow" on main takes the newest commit there whose checks have passed, builds and
-# tries both packages and puts them, with checksums and the list of libraries, into the draft of a release. The draft is
-# visible only to people who may write to this repository. Publishing it stays a click of a person. See docs/releasing.md.
-name: New version
+# Publishing a release on GitHub is all that a person does for a new version: this builds and tries both packages from the
+# commit of its tag, and adds them to the release with checksums and the lists of libraries, if everything has passed.
+# A release that has its files already stays as it is. See docs/releasing.md.
+#
+# "Run workflow" does the same for a branch without a release, as a trial. Its files are only kept with the run.
+name: Release
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
-    inputs:
-      version:
-        description: Number of the version, as in Cargo.toml and CHANGELOG.md
-        required: true
-      commit:
-        description: Only for a version that main has left behind, its commit in full
-        default: ""
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
 
 env:
   RUSTUP_TOOLCHAIN: "1.101.0"
   CARGO_TERM_COLOR: always
-  VERSION: ${{ inputs.version }}
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  draft:
+  prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read # whether the checks have passed
-      contents: write
+      contents: read
     outputs:
-      id: ${{ steps.begin.outputs.id }}
-      commit: ${{ steps.tested.outputs.commit }}
+      version: ${{ steps.prepare.outputs.version }}
+      build: ${{ steps.prepare.outputs.build }}
+      checked: ${{ steps.prepare.outputs.checked }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - id: tested
+      - id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ inputs.commit }}
-        run: |
-          # An older commit brings an older script, which would not know what this one allows.
-          cp packaging/release.sh "$RUNNER_TEMP/release.sh"
-          commit=$(packaging/release.sh tested "$COMMIT")
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          echo "Version $VERSION from commit $commit" | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ steps.tested.outputs.commit }}
-          fetch-depth: 0
-      - id: begin
-        env:
-          GH_TOKEN: ${{ github.token }}
-          JSSDB_ROOT: ${{ github.workspace }}
-        run: |
-          id=$(bash "$RUNNER_TEMP/release.sh" begin "$VERSION")
-          echo "id=$id" >> "$GITHUB_OUTPUT"
+          RELEASE: ${{ github.event.release.id }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: packaging/release.sh prepare "$RELEASE" "$TAG" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+  # Not again, if they have passed for this commit on main.
+  checks:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'yes' && needs.prepare.outputs.checked != 'yes'
+    uses: ./.github/workflows/checks.yml
 
   linux:
-    needs: draft
+    needs: prepare
+    if: needs.prepare.outputs.build == 'yes'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    permissions:
-      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     outputs:
-      list: ${{ steps.add.outputs.list }}
-      package: ${{ steps.add.outputs.package }}
+      sums: ${{ steps.files.outputs.sums }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ needs.draft.outputs.commit }}
           fetch-depth: 0
       - uses: ./.github/actions/server-package
-      - name: Put it into the draft
-        id: add
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT: ${{ needs.draft.outputs.id }}
+      - name: Name the files and take their checksums
+        id: files
         run: |
-          list=$(packaging/release.sh add "$DRAFT" "$RUNNER_TEMP"/new/*.cdx.json "jssdb-server-$VERSION-linux-x86_64.cdx.json")
-          package=$(packaging/release.sh add "$DRAFT" "$RUNNER_TEMP"/new/*.tar.gz "jssdb-server-$VERSION-linux-x86_64.tar.gz")
-          printf 'list=%s\npackage=%s\n' "$list" "$package" >> "$GITHUB_OUTPUT"
+          mkdir "$RUNNER_TEMP/files" && cd "$RUNNER_TEMP/files"
+          cp "$RUNNER_TEMP"/new/*.cdx.json "jssdb-server-$VERSION-linux-x86_64.cdx.json"
+          cp "$RUNNER_TEMP"/new/*.tar.gz "jssdb-server-$VERSION-linux-x86_64.tar.gz"
+          { echo 'sums<<END'; sha256sum -- *; echo END; } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-linux
+          path: ${{ runner.temp }}/files
+          if-no-files-found: error
+          retention-days: 7
 
   windows:
-    needs: draft
+    needs: prepare
+    if: needs.prepare.outputs.build == 'yes'
     runs-on: windows-latest
     timeout-minutes: 60
-    permissions:
-      contents: write
     env:
+      VERSION: ${{ needs.prepare.outputs.version }}
       # The place for signing: a command of Windows that signs $f. Its secrets belong into an environment of this
-      # repository that only main may use. See docs/releasing.md.
+      # repository that asks a person. See docs/releasing.md.
       JSSDB_SIGN: ""
       WSLENV: RUSTUP_TOOLCHAIN:JSSDB_SIGN
     outputs:
-      list: ${{ steps.add.outputs.list }}
-      setup: ${{ steps.add.outputs.setup }}
+      sums: ${{ steps.files.outputs.sums }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ needs.draft.outputs.commit }}
       - uses: ./.github/actions/windows-setup
       # Browsers often refuse to download an unsigned .exe.
       - name: Pack the setup
         shell: pwsh
         run: |
+          New-Item -ItemType Directory C:\files | Out-Null
           Copy-Item C:\setup\JSSDB-Setup-*.exe "C:\setup\JSSDB-Setup-$env:VERSION.exe"
-          Compress-Archive "C:\setup\JSSDB-Setup-$env:VERSION.exe" C:\setup\setup.zip
-      - name: Put it into the draft
-        id: add
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT: ${{ needs.draft.outputs.id }}
+          Compress-Archive "C:\setup\JSSDB-Setup-$env:VERSION.exe" "C:\files\JSSDB-Setup-$env:VERSION.zip"
+          Copy-Item C:\setup\JSSDB-Setup-*.cdx.json "C:\files\JSSDB-Setup-$env:VERSION.cdx.json"
+      - name: Take the checksums
+        id: files
         run: |
-          list=$(packaging/release.sh add "$DRAFT" /c/setup/*.cdx.json "JSSDB-Setup-$VERSION.cdx.json")
-          setup=$(packaging/release.sh add "$DRAFT" /c/setup/setup.zip "JSSDB-Setup-$VERSION.zip")
-          printf 'list=%s\nsetup=%s\n' "$list" "$setup" >> "$GITHUB_OUTPUT"
+          cd /c/files
+          { echo 'sums<<END'; sha256sum -- * | sed 's/ \*/  /'; echo END; } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-windows
+          path: C:\files
+          if-no-files-found: error
+          retention-days: 7
 
+  # Only here something can be written, and only if all others have passed.
   finish:
-    needs: [draft, linux, windows]
+    needs: [prepare, checks, linux, windows]
+    if: >-
+      ${{ !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      (needs.checks.result == 'success' || needs.prepare.outputs.checked == 'yes') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -137,13 +134,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ needs.draft.outputs.commit }}
-      - name: Compare the files and add the checksums
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: files-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/files
+      - name: Compare the files with their checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SUMS: |
+            ${{ needs.windows.outputs.sums }}
+            ${{ needs.linux.outputs.sums }}
+        run: packaging/release.sh compare "$RUNNER_TEMP/files" "$VERSION" <<< "$SUMS" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Add the files to the release
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-          DRAFT: ${{ needs.draft.outputs.id }}
-          SUMS: >-
-            ${{ needs.windows.outputs.list }} ${{ needs.windows.outputs.setup }}
-            ${{ needs.linux.outputs.list }} ${{ needs.linux.outputs.package }}
-        run: |
-          packaging/release.sh finish "$DRAFT" "$VERSION" $SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE: ${{ github.event.release.id }}
+        run: packaging/release.sh attach "$RUNNER_TEMP/files" "$VERSION" "$RELEASE" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -34,5 +34,5 @@ The check "Windows setup" (`.github/workflows/windows-setup.yml`) runs for every
 - signs the stand-in with a certificate made for the test, to try [the place for signing](releasing.md#signing),
 - uninstalls it and checks that `Path` is as before and the example with its database is still there (`packaging/windows/test-setup.ps1`).
 
-Then it installs the previous version from its release, loads the example, and updates it to the new one. As long as nothing is published, a setup of the commit behind the draft of 0.2.0 (0860ae45fe) stands for it. The windows of the setup, SmartScreen and Smart App Control are not covered. The job uploads nothing. The file to hand out comes from the workflow [New version](releasing.md#the-button), which does the same steps.
+Then it installs the previous version from its release, loads the example, and updates it to the new one. As long as nothing is published, a setup of the commit behind the draft of 0.2.0 (0860ae45fe) stands for it. The windows of the setup, SmartScreen and Smart App Control are not covered. The job uploads nothing. The file to hand out comes from the workflow [Release](releasing.md#a-release), which does the same steps.
 A silent setup ends with code 100 if the program does not start.

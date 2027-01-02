@@ -5,12 +5,13 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call: # for a release, see release.yml
 
 permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.ref }}
+  group: checks-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
