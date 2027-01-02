@@ -252,7 +252,38 @@ Stand der Tabellen:
 ```
 
 - **Falsche Zeilen** halten den Lauf an. Mit `falsche_zeilen: aussortieren` in der Tabelle läuft er weiter, und die Zeilen stehen mit ihrem Grund auf der Seite.
-- **Der Zeitplan** in `zeitplan.yaml` wirkt nur, solange die Seite läuft. Ein verpasster Lauf wird nach dem Start einmal nachgeholt.
+- **Der Zeitplan** in `zeitplan.yaml` wirkt nur, solange die Seite läuft. Ein verpasster Lauf wird nach dem Start einmal nachgeholt. Läufe können auch bei einer neuen Datei beginnen, für jeden Bereich zu eigenen Zeiten, nacheinander und nach einem Fehler noch einmal: [Wann Daten laden](#wann-daten-laden).
+
+### Wann Daten laden
+
+`zeitplan.yaml` sagt, was einen Lauf startet: Uhrzeiten, eine neue Datei oder beides.
+
+```yaml
+# zeitplan.yaml
+taeglich: ["05:00", "13:00"]
+wochentage: [mo, di, mi, do, fr]
+bei_datei: ja
+wiederholen: {hoechstens: 3, nach_minuten: 5}
+```
+
+```console
+$ jssdb app laeufe JSSDB-Beispiel
+Ladesteuerung, solange 'jssdb app starten' läuft:
+  Ganzes Projekt: Mo, Di, Mi, Do, Fr um 05:00, 13:00 und bei neuer Datei; nach einem Fehler noch 3 Mal, jeweils nach 5 Minuten. Als Nächstes: …
+```
+
+- **Neue Dateien** lädt JSSDB, sobald sie sich zehn Sekunden lang nicht mehr ändern. Kommen mehrere zusammen, dann lass den Absender zum Schluss eine weitere schreiben und nenne sie: `bei_datei: daten/fertig.txt`.
+- **Monatsweise:** `monatstage: [1, letzter]` statt `wochentage`.
+- **Nach einem Fehler** kommt erst dann eine Nachricht, wenn auch die Wiederholungen scheitern, spätestens nach einer Stunde.
+
+Hat ein Projekt mehrere Bereiche, dann stehen dieselben Angaben in `bereiche/NAME.yaml` und laden nur diesen. Dort lassen sich Läufe auch hintereinander hängen, wie in einer Prozesskette:
+
+```yaml
+nach: [vertrieb]                # erst wenn Vertrieb neu geladen ist
+taeglich: ["05:00"]             # freiwillig: und nicht vor dieser Uhrzeit
+```
+
+Scheitert der Vertrieb, wartet dieser Bereich, bis es dort wieder geklappt hat. Was alle gemeinsam nutzen, bekommt eigene Zeiten in `zeitplan.yaml` unter `gemeinsam:`. Die Seite **Ladeläufe** zeigt unter **Ladesteuerung**, was als Nächstes startet und worauf ein Bereich wartet. Dort lädt ein Knopf jeden Bereich auch von Hand.
 
 ### Nachrichten bei Fehlern
 

@@ -16,7 +16,8 @@ use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, failed_store, forget_old, made};
 use crate::points::Target;
 use crate::build::{Change, Load, MAX_LOG, checksum, compute, is_log_long, load_own, preview};
-use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_of, last_quick, last_whole, next_due, now, past, reason, show_time, user, whole};
+use crate::start::{Arrivals, Moment};
+use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_quick, last_whole, next_due, now, past, reason, show_time, user, whole};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
 use crate::metrics;
@@ -241,6 +242,8 @@ struct Web {
     summing: Mutex<()>,
     /// Held during a run, so that there is one at a time.
     running: Mutex<()>,
+    /// The files that start runs.
+    arrivals: Arrivals,
     /// Held while test data are put together.
     fetching: Mutex<()>,
     /// Files that people have sent and not yet agreed to.
@@ -325,7 +328,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     watch::expect_rooms(&watch, &folders);
     watch.expect(DELETION, ANY_TIME);
     tell_deletion(&watch, deleted);
-    let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), updates, cache });
+    let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), arrivals: Arrivals::default(), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), updates, cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -335,6 +338,8 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     std::thread::Builder::new().spawn(move || teller.keep_telling(before))?;
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
+    let watcher = web.clone();
+    std::thread::Builder::new().spawn(move || watcher.keep_looking_for_files())?;
     let folder = web.clone();
     std::thread::Builder::new().spawn(move || folder.keep_folding())?;
     let keeper = web.clone();
@@ -872,6 +877,7 @@ impl Web {
 
     /// Everything that is wrong with the data, as the log tells. `None` if it cannot be read.
     fn data_troubles(&self, missed: Option<i64>) -> Option<Vec<crate::notify::Trouble>> {
+        let busy = self.current().as_ref().map(|c| c.begin);
         let current = self.current().as_ref().filter(|c| is_whole(&c.reason)).map(|c| c.begin);
         let (p, db, unwritten) = {
             let app = self.app();
@@ -881,7 +887,7 @@ impl Web {
             }
             (app.project.clone(), app.store.database().clone(), app.unwritten.clone())
         };
-        Some(troubles(&p, &db, &Situation { now: now(), start: self.start, running: current, missed, unwritten }, &TimeZone::system()))
+        Some(troubles(&p, &db, &Situation { now: now(), start: self.start, running: current, busy, missed, unwritten }, &TimeZone::system()))
     }
 
     /// Tell people when something is wrong.
@@ -917,40 +923,47 @@ impl Web {
         self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// On a thread of its own, because a network drive that hangs must not keep other runs from starting.
+    fn keep_looking_for_files(&self) {
+        loop {
+            let p = self.app().project.clone();
+            if p.schedules().any(|(_, s)| s.file.is_some()) {
+                self.arrivals.look(&p, now());
+            }
+            std::thread::sleep(TICK);
+        }
+    }
+
     /// Runs that were due while the platform was not running start right away.
     fn keep_schedule(&self) {
-        // The last time at which nothing was missed.
-        let start = now();
         // If a run could not even be written down, the log does not know that it was tried.
-        let mut tried = 0;
-        let mut tried_area: HashMap<String, i64> = HashMap::new();
+        let mut tried: HashMap<Option<String>, i64> = HashMap::new();
+        // Read again only after runs.
+        let mut log: (Vec<u64>, Vec<Past>) = Default::default();
         // When the last look for new rows ended.
         let mut looked = 0;
         let mut listeners = Listeners::default();
         loop {
-            let (due, every, areas, streams, root) = {
+            let (p, db) = {
                 let app = self.app();
-                // Without the log nobody knows what was missed.
-                let db = app.store.database();
-                let known = load_own(db).is_ok();
-                let own = app.project.areas.iter().filter_map(|(name, a)| {
-                    let last = last_of(db, name).filter(|_| known).map_or(start, |l| l.begin).max(tried_area.get(name).copied().unwrap_or(0));
-                    next_due(a.schedule.as_ref()?, last, &TimeZone::system()).filter(|d| *d <= now()).map(|_| name.clone())
-                });
-                let areas: Vec<String> = own.collect();
-                let last = last_whole(db).filter(|_| known);
-                let last = last.map_or(start, |l| l.begin).max(tried);
-                let s = app.project.schedule.as_ref();
-                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick), areas, app.project.streams(), app.project.root.clone())
+                (app.project.clone(), app.store.database().clone())
             };
-            listeners.follow(&root, &streams);
+            // Without the log nobody knows what was missed.
+            let state = db.table(RUNS).filter(|_| load_own(&db).is_ok()).map_or(Vec::new(), |t| t.columns().iter().map(|c| **c.identity()).collect());
+            if state.is_empty() || state != log.0 {
+                log = (state.clone(), if state.is_empty() { Vec::new() } else { past(&db).collect() });
+            }
+            drop(db);
+            let every = p.schedule.as_ref().and_then(|s| s.quick);
+            listeners.follow(&p.root, &p.streams());
+            let due = Moment { p: &p, log: &log.1, now: now(), start: self.start, tried: &tried, files: &self.arrivals, zone: &TimeZone::system() }.due();
             // Errors are in the log and on the page.
-            if due.is_some_and(|d| d <= now()) {
-                tried = now();
-                let _ = self.run("Zeitplan", &self.user, Load::All);
-            } else if let Some(area) = areas.first() {
-                tried_area.insert(area.clone(), now());
-                let _ = self.run("Zeitplan", &self.user, Load::Area(area));
+            if let Some(due) = due {
+                tried.insert(due.of.clone(), now());
+                let _ = self.run(&due.reason, &self.user, due.load());
+                if let Some(l) = self.app().unwritten.as_ref().filter(|l| l.reason != QUICK) {
+                    tried.insert(due.of.clone(), l.begin);
+                }
             } else if every.is_some_and(|(s, _)| looked + i64::from(s) * 1_000_000 <= now()) {
                 let _ = self.look_for_rows();
                 looked = now();
@@ -1009,6 +1022,7 @@ impl Web {
     fn run_model(&self, run: &Run, load: Load, model: impl FnOnce() -> Result<(Project, ship::Files), String>) -> Result<Vec<String>, String> {
         let done = (|| {
             let (project, files) = model()?;
+            self.arrivals.look(&project, run.begin);
             loop {
                 let db = self.app().store.database().clone();
                 let changes = compute(&project, &db, load, run.progress)?;
@@ -1776,6 +1790,7 @@ impl Web {
             format!("{{\"lauf\":\"{}\",\"beginn\":{},\"dauer\":{},\"anlass\":{},\"nutzer\":{},\"ergebnis\":{},\"meldung\":{},\"schritte\":{}}}",
                 l.begin, text(&show_time(l.begin)), text(&took), text(&l.reason), text(&l.user), text(&l.result), text(&l.message), list(own.iter().map(step_json)))
         };
+        let control = self.control(&p, &db);
         let fresh = fresh(&p, &db).map_err(wrong)?;
         let table = |f: &Fresh| {
             let time = |s: &Option<Loaded>| s.as_ref().map_or("null".into(), |s| text(&show_time(s.end())));
@@ -1791,9 +1806,21 @@ impl Web {
                 now_at.table.map_or("null".into(), |(t, w)| list([text(&t), text(&w.from), took(w.begin)])))
         });
         let (aside, all) = only.map_or((Vec::new(), 0), |t| set_aside(t, ASIDE_SHOWN, &db));
-        Ok(format!("{{\"zustand\":\"{state}\",\"laufend\":{current},\"laeufe\":{},\"mehr\":{more},\"nachrichten\":{},\"tabellen\":{},\"aussortiert\":{},\"aussortiert_alle\":{all}}}",
-            list(found.iter().map(line)), list(self.told().iter().map(|(name, way, failed)| list([text(name), text(way), text(failed)]))), list(fresh.iter().filter(|f| only.is_none_or(|t| t == f.table)).map(table)),
+        Ok(format!("{{\"zustand\":\"{state}\",\"laufend\":{current},\"laeufe\":{},\"mehr\":{more},\"steuerung\":{},\"nachrichten\":{},\"tabellen\":{},\"aussortiert\":{},\"aussortiert_alle\":{all}}}",
+            list(found.iter().map(line)), list(control.iter().map(|l| {
+                let last = l.last.as_ref().map_or("null".into(), |(at, result)| list([text(at), text(result)]));
+                list([l.of.as_ref().map_or("null".into(), |n| text(n)), text(&l.title), text(&l.rule), last, text(&l.next)])
+            })), list(self.told().iter().map(|(name, way, failed)| list([text(name), text(way), text(failed)]))), list(fresh.iter().filter(|f| only.is_none_or(|t| t == f.table)).map(table)),
             list(aside.iter().map(|r| list(r.iter().map(|v| text(v)))))))
+    }
+
+    /// What starts runs, and how it is with each of them.
+    fn control(&self, p: &Project, db: &Database) -> Vec<crate::start::Line> {
+        if p.schedules().next().is_none() {
+            return Vec::new();
+        }
+        let (log, tried): (Vec<Past>, _) = (past(db).collect(), HashMap::new());
+        Moment { p, log: &log, now: now(), start: self.start, tried: &tried, files: &self.arrivals, zone: &TimeZone::system() }.lines()
     }
 
     /// Differs whenever `runs` has something new to say.
@@ -1803,7 +1830,9 @@ impl Web {
             // While a table takes long, its time goes on.
             (c.begin, at.done.len(), at.table.map(|(t, w)| (t, (now() - w.begin) / 1_000_000)))
         });
-        checksum(format!("{} {current:?} {:?} {:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t)), self.told(), app.unwritten).as_bytes())
+        // What is due changes with the clock and with files.
+        let control: Vec<String> = self.control(&app.project, app.store.database()).into_iter().map(|l| l.next).collect();
+        checksum(format!("{} {current:?} {control:?} {:?} {:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t)), self.told(), app.unwritten).as_bytes())
     }
 
     fn export(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>), Failure> {
@@ -2121,7 +2150,12 @@ impl Web {
                 if !self.may(person, |r| r.load()) {
                     return Err(forbidden("du hast keine Rechte, Daten zu laden"));
                 }
-                let load = r.value("tabelle").map_or(Load::All, Load::Table);
+                let load = match (r.value("tabelle"), r.value("bereich")) {
+                    (Some(t), _) => Load::Table(t),
+                    (_, Some(a)) if a == crate::area::SHARED || self.app().project.areas.contains_key(a) => Load::Area(a),
+                    (_, Some(a)) => return Err(wrong(format!("den Bereich '{a}' gibt es nicht"))),
+                    _ => Load::All,
+                };
                 let warnings = self.run("Seite", &person.name, load).map_err(wrong)?;
                 (JSON, format!("{{\"hinweise\":{}}}", list(warnings.iter().map(|w| text(w)))))
             }

@@ -7,6 +7,8 @@ use crate::connect::Trust;
 use crate::model::{Kind, Project};
 use crate::post::{Letter, Mail, Way, computer};
 use crate::protocol::note;
+use crate::area::SHARED;
+use crate::start::{Arrivals, Moment};
 use crate::runs::{FAILED, Past, last_of, last_quick, last_whole, next_due, now, past, show_time, whole};
 use crate::steps::{origin, steps};
 use crate::users::{guarded, write_private};
@@ -15,7 +17,7 @@ use crate::yaml::{self, quote};
 use jiff::tz::TimeZone;
 use jssdb_storage::Database;
 use serde_json::{Value as Json, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -155,6 +157,8 @@ pub struct Situation {
     pub start: i64,
     /// The beginning of the run that is under way.
     pub running: Option<i64>,
+    /// The same for a run of any kind, such as one of an area.
+    pub busy: Option<i64>,
     /// When a run was due before the platform was started.
     pub missed: Option<i64>,
     /// The last run, if it failed and that could not be written down.
@@ -172,22 +176,26 @@ pub fn troubles(p: &Project, db: &Database, s: &Situation, zone: &TimeZone) -> V
     let mut out = Vec::new();
     let mut add = |key: String, past: bool, text: String| out.push(Trouble { key, title: LOADING, text, past });
     let done = steps(db);
+    let log: Vec<Past> = past(db).collect();
+    let (tried, files) = (HashMap::new(), Arrivals::default());
+    let moment = Moment { p, log: &log, now: s.now, start: s.start, tried: &tried, files: &files, zone };
     // Messages of runs can quote rows, so only the table is named.
     let place = |l: &Past| done.iter().rev().find(|t| t.run == l.begin && t.result == FAILED).map_or(String::new(), |t| {
         let from = if t.work.from.is_empty() { String::new() } else { format!(" aus {}", t.work.from) };
         format!(", an der Tabelle {}{from}", t.table)
     });
-    if let Some(last) = last_whole(db).filter(|l| l.result == FAILED) {
+    if let Some(last) = last_whole(db).filter(|l| l.result == FAILED && !moment.is_quiet(None)) {
         let first = past(db).filter(whole).take_while(|l| l.result == FAILED).last().map_or(last.begin, |l| l.begin);
         let since = if first == last.begin { String::new() } else { format!(" Der erste Fehler war am {}.", show_time(first)) };
         add("lauf".into(), false, format!(
             "Der Lauf vom {} ({}) ist fehlgeschlagen{}. Alle Tabellen sind wie vor dem Lauf.{since}", show_time(last.begin), last.reason, place(&last)));
     }
-    for (name, a) in &p.areas {
+    let shared = p.shared_schedule.as_ref().map(|_| SHARED);
+    for name in p.areas.keys().map(String::as_str).chain(shared) {
         // Failures of whole runs are told above.
-        let Some(last) = last_of(db, name).filter(|l| l.result == FAILED && !whole(l)) else { continue };
+        let Some(last) = last_of(db, name).filter(|l| l.result == FAILED && !whole(l) && !moment.is_quiet(Some(name))) else { continue };
         add(format!("lauf {name}"), false, format!(
-            "Der Lauf vom {} für den Bereich {} ist fehlgeschlagen{}. Alle Tabellen sind wie vor dem Lauf.", show_time(last.begin), a.label, place(&last)));
+            "Der Lauf vom {} für den Bereich {} ist fehlgeschlagen{}. Alle Tabellen sind wie vor dem Lauf.", show_time(last.begin), p.label(name), place(&last)));
     }
     if let Some(quick) = last_quick(db).filter(|l| l.result == FAILED && l.begin + AWAY <= s.now) {
         add("neue_zeilen".into(), false, format!("Seit {} lassen sich keine neuen Zeilen laden{}.", show_time(quick.begin), place(&quick)));
@@ -206,6 +214,11 @@ pub fn troubles(p: &Project, db: &Database, s: &Situation, zone: &TimeZone) -> V
     if let Some(due) = p.schedule.as_ref().and_then(|c| next_due(c, last, zone)).filter(|due| due + late < s.now) {
         let why = s.running.map_or(String::new(), |r| format!(", weil der vom {} noch läuft", show_time(r)));
         add("ausgefallen".into(), false, format!("Der Lauf vom {} hat nicht begonnen{why}.", show_time(due)));
+    }
+    for (name, due, waits) in moment.late(if s.busy.is_some() { LATE_BEHIND } else { LATE }, LATE_BEHIND) {
+        let names: Vec<&str> = waits.iter().map(|n| p.label(n)).collect();
+        let why = if names.is_empty() { String::new() } else { format!(", weil er auf einen gelungenen Lauf von {} wartet", names.join(" und ")) };
+        add(format!("ausgefallen {name}"), false, format!("Der Lauf vom {} für den Bereich {} hat nicht begonnen{why}.", show_time(due), p.label(name)));
     }
     for (name, t) in p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw) {
         let Some(limit) = &t.max_age else { continue };
@@ -423,7 +436,7 @@ mod tests {
         let begin = last_whole(&db).unwrap().begin;
         let zone = TimeZone::UTC;
         let found = |minutes: i64, running: Option<i64>, missed: Option<i64>| {
-            let s = Situation { now: begin + minutes * MINUTE, start: begin, running: running.map(|m| begin + m * MINUTE), missed, unwritten: None };
+            let s = Situation { now: begin + minutes * MINUTE, start: begin, running: running.map(|m| begin + m * MINUTE), busy: None, missed, unwritten: None };
             troubles(&p, &db, &s, &zone).into_iter().map(|t| t.key).collect::<Vec<_>>()
         };
         assert!(found(74, None, None).is_empty());
@@ -441,10 +454,10 @@ mod tests {
         // Loading one table does not make up for it.
         crate::command::run(&["ausfuehren", &dir.display().to_string(), "--tabelle", "roh"].map(String::from), &mut Vec::new()).unwrap_err();
         let (p, db) = state();
-        let all = troubles(&p, &db, &Situation { now: crate::runs::now(), start: begin, running: None, missed: None, unwritten: None }, &zone);
+        let all = troubles(&p, &db, &Situation { now: crate::runs::now(), start: begin, running: None, busy: None, missed: None, unwritten: None }, &zone);
         // A run that could not be written down is not taken for one that did not begin.
         let lost = Past { begin: begin + 60 * MINUTE, end: 0, reason: "Zeitplan".into(), user: String::new(), result: FAILED.into(), message: "geheim".into() };
-        let full = Situation { now: begin + 100 * MINUTE, start: begin, running: None, missed: None, unwritten: Some(lost) };
+        let full = Situation { now: begin + 100 * MINUTE, start: begin, running: None, busy: None, missed: None, unwritten: Some(lost) };
         let full = troubles(&p, &db, &full, &zone);
         assert!(full.iter().any(|t| t.key == "aufschreiben" && !t.text.contains("geheim")) && full.iter().all(|t| t.key != "ausgefallen"));
         assert!(all.len() == 1 && all[0].text.contains("(Befehl) ist fehlgeschlagen, an der Tabelle roh aus daten/a.csv.") && !all[0].text.contains("geheim"), "{all:?}");
@@ -458,7 +471,7 @@ mod tests {
         let area = || crate::command::run(&["ausfuehren", &dir.display().to_string(), "--bereich", "lager"].map(String::from), &mut Vec::new());
         let texts = || {
             let (p, db) = state();
-            troubles(&p, &db, &Situation { now: crate::runs::now(), start: begin, running: None, missed: None, unwritten: None }, &zone).into_iter().map(|t| t.text).collect::<Vec<_>>()
+            troubles(&p, &db, &Situation { now: crate::runs::now(), start: begin, running: None, busy: None, missed: None, unwritten: None }, &zone).into_iter().map(|t| t.text).collect::<Vec<_>>()
         };
         write("daten/b.csv", "y\ngeheim\n");
         area().unwrap_err();

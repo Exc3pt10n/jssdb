@@ -1007,6 +1007,17 @@ pub fn show(changes: &[Change], out: &mut dyn Write) -> Done {
 const SHOWN: usize = 20;
 
 /// The last runs with what they did to each table, or to one, and how fresh the tables are.
+/// What starts runs by itself. Nobody else has the database now, so the platform is not running.
+fn show_control(p: &Project, db: &Database, out: &mut dyn Write) -> Done {
+    let (log, tried, files) = (past(db).collect::<Vec<_>>(), std::collections::HashMap::new(), crate::start::Arrivals::default());
+    let now = crate::runs::now();
+    let lines = crate::start::Moment { p, log: &log, now, start: now, tried: &tried, files: &files, zone: &jiff::tz::TimeZone::system() }.lines();
+    if !lines.is_empty() {
+        say(out, "Ladesteuerung, solange 'jssdb app starten' läuft:")?;
+    }
+    lines.iter().try_for_each(|l| say(out, &format!("  {}: {}. Als Nächstes: {}", l.title, l.rule, l.next)))
+}
+
 fn show_runs(p: &Project, db: &Database, only: Option<&str>, out: &mut dyn Write) -> Done {
     crate::build::load_own(db)?;
     if let Some(n) = only.filter(|n| !p.tables.contains_key(*n)) {
@@ -1055,7 +1066,7 @@ fn show_runs(p: &Project, db: &Database, only: Option<&str>, out: &mut dyn Write
         }
         say(out, &line)?;
     }
-    let Some(name) = only else { return Ok(()) };
+    let Some(name) = only else { return show_control(p, db, out) };
     let (rows, all) = set_aside(name, SHOWN, db);
     if all > 0 {
         say(out, &format!("Aussortiert, {} von {all}:", rows.len()))?;

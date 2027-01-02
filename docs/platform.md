@@ -106,7 +106,7 @@ bereich: logistik
 bezeichnung: Logistik
 beschreibung: Transporte und Lager   # optional
 freigabe: [bestaende]                # what other areas may use, nothing without it
-alle_minuten: 15                     # optional, or taeglich: ["05:00"]: loads only this area
+alle_minuten: 15                     # optional: loads only this area, see "Schedule"
 ```
 
 Every other file of the model can say `bereich: logistik`. Without it a part is shared: everybody may use it. A project without areas stays as it is.
@@ -1064,8 +1064,8 @@ jssdb app nachricht verkauf it --loeschen                  no more messages
 
 A message goes out while `starten` runs, when
 
-- **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, one of an area is told with the name of the area, and a source that is asked every few seconds only after five minutes.
-- **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. This looks at `zeitplan.yaml`, not at the times of areas. If the platform was not running then, the message comes with its next start, which makes up for the run.
+- **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, one of an area is told with the name of the area, and a source that is asked every few seconds only after five minutes. With `wiederholen` nobody is told as long as another try follows, for an hour at most.
+- **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. For an area with times of its own the same holds, and the message names the areas that it waits for, two hours after its time. If the platform was not running then, the message comes with its next start, which makes up for the run.
 - **the platform itself is in trouble:** a backup failed or there is none for 27 hours, a table is damaged, a disk is almost full, the certificate ends soon, or a renewed one does not work. See [watching the platform](#watching-the-platform).
 - **data are too old.** `hoechstens_alt` in a table of `rohdaten` says how long it may stay without a change: `30 Minuten`, `26 Stunden` or `7 Tage`, at least 5 minutes and at most 365 days. The page and `jssdb app laeufe` show it, too.
 
@@ -1093,7 +1093,42 @@ alle_minuten: 15               # counted from the beginning of the last run
 alle_sekunden: 10              # only new rows from databases and streams, 5 to 3600
 ```
 
-One of them is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
+One of them, or `bei_datei` below, is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
+
+**Areas have schedules of their own.** The same lines in `bereiche/NAME.yaml` start runs that load only this area, and there are more of them:
+
+```yaml
+bereich: logistik
+taeglich: ["05:00", "13:00"]
+wochentage: [mo, di, mi, do, fr]   # or monatstage: [1, letzter]
+bei_datei: ja                      # also as soon as a new file is there
+nach: [vertrieb, gemeinsam]        # but only after these were loaded anew
+wiederholen: {hoechstens: 3, nach_minuten: 5}
+```
+
+| | |
+| --- | --- |
+| `taeglich`, `alle_minuten` | the clock, as above |
+| `wochentage`, `monatstage` | on which days `taeglich` holds: `mo` to `so`, or 1 to 28 and `letzter`, the last day of the month |
+| `bei_datei: ja` | a file of a table with `datei` is new or has changed |
+| `bei_datei: daten/fertig.txt` | this file is new or has changed, whatever happens to others. For deliveries of several files: whoever sends them writes this one last |
+| `nach` | areas that must have been loaded, without a failure since, after the last run of this one. Not for the whole project |
+| `wiederholen` | a run that started by itself and failed is tried again, at most 10 times and after at most 60 minutes each. Whatever else starts a run begins a new count |
+
+`zeitplan.yaml` takes all of them but `nach`, for the whole project. What belongs to no area gets its own times there, below `gemeinsam:`, for example master data before everything else:
+
+```yaml
+gemeinsam:
+  taeglich: ["04:00"]
+```
+
+- **Triggers and a condition.** The clock and files are triggers, each of them is enough. `nach` is a condition that always holds: at 5:00 logistics waits until sales is done, also if that takes until 7:00. An area with `nach` alone starts as soon as all that it names are done, whoever started those. If one of them fails, it waits until that has worked. `pruefen` refuses circles, and areas to wait for that never start by themselves.
+- **Order is only for sources.** Tables computed from others follow in the same run, across areas, without `nach`.
+- **A run of the whole project counts for every area** if it worked. Runs of one table, files that somebody uploads and `alle_sekunden` count for none; an upload into an area with `bei_datei` is followed by a run of it, so that others can wait for that.
+- **New files** are looked for every 5 seconds and have to stay as they are for 10 seconds, and on Windows nobody may be writing them. A sender that pauses for longer in the middle of a file should write it under another name and rename it, or use a file that says it is done. What came while the platform was not running is noticed at its start. A file that was there when a run began starts no other one, also if that run failed: then `wiederholen` or a corrected file does. Files that are taken away start nothing. Sources in the cloud are not watched, use `alle_minuten`.
+- **One run at a time.** If several are due, that of the whole project goes first, then the one whose time came first.
+
+The page **Ladeläufe** lists under *Ladesteuerung* what starts each run, how the last one ended and what comes next, such as `wartet seit 05:00 auf Vertrieb`, with a button that loads one area now. `jssdb app laeufe` shows the same at its end. In the log the `anlass` is `Zeitplan`, `Neue Datei`, `Nach vertrieb` or `Wiederholung 1 von 3`.
 
 **New rows within seconds.** `alle_sekunden` asks only [streams](streams.md), tables that follow [the log of a database](database-log.md) and the databases of tables with [`neu_ab`](#databases-as-sources), and only for new rows, then computes what follows from them. So it needs at least one such table. Everything else waits for the next whole run: files, [REST services](rest.md), copies of tables without `neu_ab`, and changes of the model. Give the project a whole run too, for example `taeglich`. The seconds count from the end of one look to the beginning of the next, so a slow source is not asked without a pause. The database needs an index on the column in `neu_ab`; otherwise it reads the whole table each time.
 

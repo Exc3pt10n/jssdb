@@ -49,3 +49,28 @@ test("the log names who changed a plan", async ({ platform }) => {
   await expect(adam.getByRole("row").nth(1)).toContainText("anna");
   await expect(adam.getByRole("row").nth(1)).toContainText("umsatzplan, Version plan: geänderte Werte: 1");
 });
+
+test.describe("with areas that start by themselves", () => {
+  // With two entries alone, Playwright would take the second one for options.
+  test.use({ changed: [[
+    ["zeitplan.yaml", "", "gemeinsam:\n  bei_datei: ja\n  wiederholen: {hoechstens: 3, nach_minuten: 5}\n"],
+    ["bereiche/nachlauf.yaml", "", "bereich: nachlauf\nbezeichnung: Nachlauf\nnach: [gemeinsam]\n"],
+  ], { option: true }] });
+
+  test("a new file starts a run, and its end the next one", async ({ platform }) => {
+    test.setTimeout(90_000);
+    const adam = await platform.signIn("adam", "#laeufe/alle");
+    const shared = adam.getByRole("row", { name: /^Gemeinsames/ });
+    const next = adam.getByRole("row", { name: /^Nachlauf/ });
+    await expect(shared).toContainText("bei neuer Datei; nach einem Fehler noch 3 Mal, jeweils nach 5 Minuten");
+    await expect(shared).toContainText("wartet auf eine neue Datei");
+    await expect(next).toContainText("wartet auf gemeinsam");
+    await adam.getByRole("button", { name: "Nachlauf jetzt laden" }).click();
+    await expect(adam.locator("#meldung")).toContainText("Nachlauf ist geladen.");
+    await expect(adam.locator("details.lauf summary", { hasText: "Seite, nur Bereich nachlauf" })).toBeVisible();
+
+    deliver(platform, "umsatz_2028.csv", "West,A,202801,50.00,5.00");
+    await expect(adam.locator("details.lauf summary", { hasText: "Nach gemeinsam, nur Bereich nachlauf" })).toBeVisible({ timeout: 45_000 });
+    await expect(adam.locator("details.lauf summary", { hasText: "Neue Datei, nur Bereich gemeinsam" })).toContainText("1 neu");
+  });
+});
