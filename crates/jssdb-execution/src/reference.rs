@@ -4,7 +4,7 @@ use crate::memory::{Held, Memory, heap, row_bytes};
 use crate::sort_rows;
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Edge, Expr, Frame, FrameFunc, FrameUnit, JoinKind, Node, SortKey, WindowFunc, Windowed, node_width};
 use jssdb_storage::Database;
-use jssdb_types::{Cancel, Error, ExactSum, Result, Value, canonical_f64, to_text};
+use jssdb_types::{Cancel, Error, ExactSum, Result, Value, WideMoments, canonical_f64, to_text};
 use std::collections::BTreeMap;
 
 type Row = Vec<Value>;
@@ -382,6 +382,28 @@ fn finish(func: AggFunc, vals: Vec<Value>) -> Result<Value> {
     Ok(match func {
         AggFunc::Min => canonical(vals.into_iter().min_by(Value::semantic_cmp).unwrap()),
         AggFunc::Max => canonical(vals.into_iter().max_by(Value::semantic_cmp).unwrap()),
+        AggFunc::Squares => {
+            let mut all = WideMoments::default();
+            for v in vals {
+                match v {
+                    Value::Float64(x) => all.add(x),
+                    Value::Int64(x) => all.add_int(x),
+                    _ => unreachable!("validated aggregate"),
+                }
+            }
+            Value::Float64(all.finish().expect("not empty"))
+        }
+        AggFunc::Quantile(share) => {
+            let mut vals = vals;
+            vals.sort_by(Value::semantic_cmp);
+            let (at, rest) = share.place(vals.len());
+            match (&vals[at], vals.get(at + 1)) {
+                (Value::Float64(low), Some(Value::Float64(high))) if rest > 0 => {
+                    Value::Float64(canonical_f64(share.between(canonical_f64(*low), canonical_f64(*high), rest)))
+                }
+                (v, _) => canonical(v.clone()),
+            }
+        }
         _ if matches!(vals[0], Value::Float64(_)) => {
             let mut s = ExactSum::new();
             for v in vals {

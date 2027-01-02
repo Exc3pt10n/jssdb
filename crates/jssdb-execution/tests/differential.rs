@@ -211,8 +211,16 @@ fn plan(r: &mut Rng, db: &Database) -> Node {
                 let k = r.below(3);
                 let keys = named(r, &s, k, &format!("k{step}_"));
                 let aggs = (0..1 + r.below(3)).map(|i| {
-                    let func = r.pick(AggFunc::ALL);
-                    let t = if func == AggFunc::Sum { r.pick(&TYPES[1..3]) } else { r.pick(&TYPES) };
+                    let func = match r.below(8) {
+                        0 => AggFunc::Squares,
+                        1 => AggFunc::Quantile(Share { part: r.below(8) as i64, whole: 7, between: r.chance(50) }),
+                        _ => r.pick(AggFunc::ALL),
+                    };
+                    let t = match func {
+                        AggFunc::Quantile(s) if s.between => DataType::Float64,
+                        AggFunc::Sum | AggFunc::Squares | AggFunc::Quantile(_) => r.pick(&TYPES[1..3]),
+                        _ => r.pick(&TYPES),
+                    };
                     let star = func == AggFunc::Count && r.chance(50);
                     let arg = (!star).then(|| expr(r, &s, t, 2));
                     agg(&format!("a{step}_{i}"), func, arg)

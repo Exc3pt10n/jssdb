@@ -1,6 +1,6 @@
 use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
-use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, FrameFunc, FrameUnit, MAX_DEPTH, MAX_PAD, MAX_REGEXES, TextFn, WindowFunc};
+use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, FrameFunc, FrameUnit, MAX_DEPTH, MAX_PAD, MAX_REGEXES, Share, TextFn, WindowFunc};
 use crate::types::{Step, Type, Unit};
 use jssdb_types::zone::Zone;
 use jssdb_types::{Meaning, Value, View, decimal, long};
@@ -175,8 +175,6 @@ pub enum Func {
     Quantile(Share),
     /// The variance: of a sample, so divided by one less than the number of values, and its square root.
     Spread { sample: bool, root: bool },
-    /// The squared distances from the mean, added up. Only made by the compiler.
-    Squares,
     /// The texts of the first argument, one after the other, sorted by the others if there are some.
     Collect { distinct: bool, order: Directions },
 }
@@ -186,14 +184,6 @@ pub enum Func {
 pub struct Directions {
     pub descending: u16,
     pub nulls_first: u16,
-}
-
-/// `part / whole`, and whether to interpolate between two values rather than to take one.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Share {
-    pub part: i64,
-    pub whole: i64,
-    pub between: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -144,6 +144,12 @@ impl Checker<'_> {
                                 (AggFunc::Sum, DataType::Bool | DataType::Utf8) => {
                                     return bad(format!("cannot sum {ty}"));
                                 }
+                                (AggFunc::Squares | AggFunc::Quantile(_), DataType::Bool | DataType::Utf8) => {
+                                    return bad(format!("{} needs numbers, found {ty}", f.name()));
+                                }
+                                (AggFunc::Quantile(s), _) if !s.is_valid() => return bad("a share is not from 0 to 1"),
+                                (AggFunc::Quantile(s), DataType::Int64) if s.between => return bad("only f64 have values between them"),
+                                (AggFunc::Squares, _) => (DataType::Float64, nullable),
                                 _ => (ty, nullable),
                             }
                         }
@@ -232,6 +238,11 @@ impl Checker<'_> {
                         if unit == FrameUnit::Range && far && !by() {
                             return bad("a distance in a range needs an order by one i64");
                         }
+                    }
+                    if let Aggregate(f) | Running(f) | Framed(FrameFunc::Aggregate(f), _) = w.func
+                        && !AggFunc::ALL.contains(&f)
+                    {
+                        return bad(format!("{} is no window function", f.name()));
                     }
                     let (ty, nullable) = match (w.func, arg) {
                         (Framed(FrameFunc::Aggregate(AggFunc::Count), _), _) => (DataType::Int64, false),
