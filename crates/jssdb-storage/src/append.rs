@@ -1,6 +1,7 @@
 //! Adding rows to the end of a table.
 
 use crate::dictionary::max_distinct;
+use crate::gather::each_column;
 use crate::stored::Values;
 use crate::{Bits, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, bounds, float_bounds, get_bit, int_bounds, parallel, zones};
 use jssdb_types::{Error, Result, Value, cmp_f64};
@@ -243,6 +244,22 @@ impl Table {
         Ok(())
     }
 
+    /// Like `append` for several tables, whose columns are in memory. Each thread takes a column with all its new rows.
+    pub fn append_all(&mut self, more: &[Table]) -> Result<()> {
+        more.iter().try_for_each(|m| self.check_append(m))?;
+        let rows = more.iter().map(|m| m.rows).sum::<usize>();
+        if rows == 0 {
+            return Ok(());
+        }
+        let columns = self.columns.iter_mut().enumerate().collect();
+        each_column(columns, rows, |(i, c)| {
+            more.iter().for_each(|m| c.append(&m.columns[i]));
+            Ok(())
+        })?;
+        self.rows += rows;
+        Ok(())
+    }
+
     pub fn append_rows(&mut self, rows: &[Vec<Value>]) -> Result<()> {
         self.append(&Table::from_rows(self.schema.fields.clone(), rows)?)
     }
@@ -326,6 +343,27 @@ mod tests {
             }
         }
         assert!(kept > 50 && fell_back > 3, "{kept} {fell_back}");
+    }
+
+    #[test]
+    fn appending_several_tables_at_once() {
+        for seed in 0..100u64 {
+            let s = &mut (seed * 9_176_263 + 1);
+            let mut rows: Vec<_> = (0..next(s) % 90).map(|_| row(s, 3)).collect();
+            let mut t = Table::from_rows(fields(), &rows).unwrap();
+            let more: Vec<_> = (0..next(s) % 5).map(|_| {
+                let batch: Vec<_> = (0..next(s) % 9000).map(|_| row(s, 3)).collect();
+                let more = Table::from_rows(fields(), &batch).unwrap();
+                rows.extend(batch);
+                if next(s) % 2 == 0 { encoded(&more) } else { more }
+            }).collect();
+            t.append_all(&more).unwrap();
+            check(&t, &rows);
+        }
+        let mut t = Table::from_rows(fields(), &[row(&mut 3, 2)]).unwrap();
+        let other = Table::from_rows(vec![Field::new("x", DataType::Int64, true)], &[]).unwrap();
+        assert!(t.append_all(&[t.clone(), other]).is_err());
+        assert_eq!(t.rows, 1, "all or nothing");
     }
 
     #[test]

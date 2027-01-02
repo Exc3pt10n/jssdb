@@ -3,7 +3,7 @@
 //! with the bytes really present before memory is reserved for them.
 
 use crate::{Error, Result};
-use jssdb_storage::{Column, ColumnData, Dictionary, Table};
+use jssdb_storage::{Column, ColumnData, Dictionary, Table, parallel};
 use jssdb_types::{DataType, Schema, Value};
 use std::io::{self, Read, Write};
 
@@ -13,8 +13,14 @@ pub(crate) const BLOCK: usize = 1 << 20;
 /// CRC-32C. Detects accidental damage; it does not authenticate anything.
 #[doc(hidden)]
 pub fn crc32c(bytes: &[u8]) -> u32 {
+    const PART: usize = 1 << 20;
     // With the instructions that CPUs have for it.
-    crc32c::crc32c(bytes)
+    if bytes.len() < 4 * PART {
+        return crc32c::crc32c(bytes);
+    }
+    // Large entries of the log. The checksum is the same as in one go.
+    let parts = parallel::map(bytes.chunks(PART), parallel::available(), |b| (crc32c::crc32c(b), b.len()));
+    parts.into_iter().reduce(|(a, n), (b, len)| (crc32c::crc32c_combine(a, b, len), n + len)).map_or(0, |(crc, _)| crc)
 }
 
 pub(crate) fn corrupt<T>(message: impl Into<String>) -> Result<T> {
@@ -120,6 +126,15 @@ impl Layout {
         Layout { validity: c.validity().is_some(), text, entries, packed: None }
     }
 
+    /// Of a column whose text is written without its dictionary, see `write_plain`.
+    pub fn plain(c: &Column) -> Layout {
+        let mut l = Layout::of(c);
+        if l.entries.take().is_some() {
+            l.text = (0..c.len()).map(|r| c.text(r).map_or(0, |s| s.len() as u64)).sum();
+        }
+        l
+    }
+
     pub fn is_encoded(&self) -> bool {
         self.entries.is_some()
     }
@@ -195,6 +210,30 @@ fn each_piece(rows: usize, f: impl FnMut(std::ops::Range<usize>) -> io::Result<(
 pub(crate) fn write_column(c: &Column, out: &mut dyn Write) -> io::Result<()> {
     write_array(out, c.validity().unwrap_or(&[]), u64::to_le_bytes)?;
     write_values(c, out)
+}
+
+/// Like `write_column`, but text never has a dictionary. This is what `Layout::plain` describes.
+pub(crate) fn write_plain(c: &Column, out: &mut dyn Write) -> io::Result<()> {
+    if !matches!(c.data(), ColumnData::Dictionary { .. }) {
+        return write_column(c, out);
+    }
+    write_array(out, c.validity().unwrap_or(&[]), u64::to_le_bytes)?;
+    let text = |r| c.text(r).unwrap_or("").as_bytes();
+    out.write_all(&0u64.to_le_bytes())?;
+    let (mut end, mut buf) = (0u64, Vec::new());
+    each_piece(c.len(), |rows| {
+        buf.clear();
+        for r in rows {
+            end += text(r).len() as u64;
+            buf.extend(end.to_le_bytes());
+        }
+        out.write_all(&buf)
+    })?;
+    each_piece(c.len(), |rows| {
+        buf.clear();
+        rows.for_each(|r| buf.extend_from_slice(text(r)));
+        out.write_all(&buf)
+    })
 }
 
 fn write_values(c: &Column, out: &mut dyn Write) -> io::Result<()> {
@@ -287,4 +326,43 @@ pub(crate) fn read_columns(schema: &Schema, layouts: &[Layout], rows: u64, r: &m
 /// Content that breaks a rule of the storage layer.
 pub(crate) fn damaged(e: jssdb_types::Error) -> Error {
     Error::Corrupt(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jssdb_types::Value;
+
+    #[test]
+    fn a_checksum_on_several_threads_is_the_same() {
+        let bytes: Vec<u8> = (0..(5u32 << 20) + 77).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for n in [4 << 20, (4 << 20) + 1, (5 << 20) - 1, bytes.len()] {
+            assert_eq!(crc32c(&bytes[..n]), crc32c::crc32c(&bytes[..n]), "{n} bytes");
+        }
+    }
+
+    /// The bytes in the log must not depend on whether a column has a dictionary.
+    #[test]
+    fn plain_text_from_a_dictionary() {
+        for rows in [0, 1, 63, 20_000] {
+            for every in [2, 7, usize::MAX] {
+                let text = |r: usize| if r % every == 1 { Value::Null } else { Value::Utf8(["", "ä", "abc", "日本"][r * 7 % 4].into()) };
+                let c = Column::from_values(DataType::Utf8, (0..rows).map(text)).unwrap();
+                let coded = c.dictionary_encode(9).unwrap();
+                let [want, got] = [&c, &coded].map(|c| {
+                    let (mut out, l) = (vec![], Layout::plain(c));
+                    l.put(&mut out);
+                    let head = out.len();
+                    write_plain(c, &mut out).unwrap();
+                    assert_eq!((out.len() - head) as u64, l.size(DataType::Utf8, rows as u64).unwrap());
+                    out
+                });
+                assert_eq!(got, want);
+                let mut before = vec![];
+                Layout::of(&c).put(&mut before);
+                write_column(&c, &mut before).unwrap();
+                assert_eq!(got, before);
+            }
+        }
+    }
 }
