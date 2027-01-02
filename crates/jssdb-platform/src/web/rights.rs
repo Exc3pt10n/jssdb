@@ -4,7 +4,7 @@
 //! something else than what holds. Here it is only found out which roles are behind it, and what stands in the way.
 
 use super::admin::{maybe, texts};
-use super::{App, Failure, Web, damaged, needed, wrong};
+use super::{App, Failure, Person, Web, damaged, needed, wrong};
 use crate::access::{EVERYTHING, Limits, Reach, Rights, assigned};
 use crate::build::load_own;
 use crate::export::{measure_label, trait_label};
@@ -147,7 +147,8 @@ impl<'a> Explained<'a> {
             }
             let why = match self.who(|r| r.reports.has(name)) {
                 none if none.is_empty() => self.nobody_allows("berichte", name),
-                some => format!("Alle Kennzahlen darin sind verborgen, durch {}", role_named(&some)),
+                // Each with its own reason, because not every role that allows the report hides something.
+                _ => format!("Alle Kennzahlen darin sind verborgen. {}", self.hidden(name, report).join(". ")),
             };
             refused.push(texts(["Bericht", &report.title, name, &why]));
         }
@@ -259,8 +260,15 @@ impl Web {
         let all = matches!(x.rights, Rights::Everything);
         let shared = format!("\"name\":{},\"firma\":{},\"rollen\":{},\"alles\":{all},\"gibt_frei\":{releases}", text(name), groups.is_some(), list(roles.iter().map(role)));
         if all {
+            // The same question as before each change, asked for this person.
+            let person = Person { name: name.into(), roles: roles.clone(), token: String::new(), company: groups.is_some() };
+            let but = self.may_not_manage(&person).map(|_| match person.company {
+                true => "Mit dem Firmenkonto ist die Verwaltung nur zum Ansehen da. Nutzer, Quellen, Nachrichten und Updates ändern, Modelle ausliefern und Daten einer Person löschen kann nur, wer ein eigenes Passwort von JSSDB hat",
+                false if releases => "Nutzer verwalten geht hier aber nicht, weil die Person auf diesem Server Stände freigeben darf",
+                false => "Nutzer verwalten geht hier gerade nicht, weil sich nicht lesen lässt, wer Stände freigeben darf",
+            }.to_string());
             let off = p.plannings.values().filter(|plan| plan.off).map(|plan| &plan.title);
-            return Ok(format!("{{{shared},\"abgeschaltet\":{}}}", texts(off)));
+            return Ok(format!("{{{shared},\"aber\":{},\"abgeschaltet\":{}}}", maybe(but), texts(off)));
         }
         let ((reports, no_reports), (plannings, no_plannings)) = (x.reports(), x.plannings());
         Ok(format!("{{{shared},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"sonst\":{},\"nicht\":{}}}", list(x.overviews()), list(reports), list(plannings),

@@ -198,6 +198,8 @@ fn nobody_becomes_two_people_to_release_their_own_work() {
     refused(p.change(tina, "passwort", "anna", &[]), "403");
     refused(p.change(tina, "rollen", "anna", &[("rolle", "alles"), ("vorher", "leser")]), "403");
     assert!(p.list(tina.0, "nutzer").contains(r#""gesperrt":"Du darfst"#));
+    assert!(p.list(chef.0, "rechte?name=tina").contains(r#""aber":"Nutzer verwalten geht hier aber nicht"#));
+    assert!(p.list(chef.0, "rechte?name=chef").contains(r#""aber":null"#));
     assert!(p.list(chef.0, "nutzer").contains(r#""name":"tina","rollen":["alles"],"ich":false,"gibt_frei":true"#));
     // Deleting takes something away and gives nothing. The name stays reserved.
     p.change(chef, "loeschen", "tina", &[]).unwrap();
@@ -213,13 +215,14 @@ fn groups_of_the_company_are_shown_and_their_people_change_nobody() {
     let (p, pw) = Platform::start("company", &[("chef", "alles")], |project| {
         let access = PathBuf::from(project).join("zugang");
         fs::write(access.join("anmeldung.yaml"), "art: active-directory\nserver: dc1.firma.test\nbasis: DC=firma,DC=test\nkonto: jssdb@firma.test\ngruppen:\n  Vertrieb: [leser]\n").unwrap();
-        fs::write(access.join("personen.yaml"), "{\n  \"bert\": {kennung: \"1\", rollen: [leser]},\n}\n").unwrap();
+        fs::write(access.join("personen.yaml"), "{\n  \"bert\": {kennung: \"1\", rollen: [leser]},\n  \"cora\": {kennung: \"2\", rollen: [alles]},\n}\n").unwrap();
     });
     let chef = p.enter("chef", &pw[0]).unwrap();
     let users = p.list(&chef, "nutzer");
-    assert!(users.contains(r#""firma":{"art":"Active Directory","gruppen":[["Vertrieb",["leser"]]],"personen":[["bert",["leser"]]]}"#), "{users}");
+    assert!(users.contains(r#""firma":{"art":"Active Directory","gruppen":[["Vertrieb",["leser"]]],"personen":[["bert",["leser"]],["cora",["alles"]]]}"#), "{users}");
     let bert = p.list(&chef, "rechte?name=bert");
     assert!(bert.contains(r#""firma":true,"rollen":[{"name":"leser","fehlt":false,"gruppen":["Vertrieb"],"zeilen":["ort: Bonn"],"verborgen":null}]"#), "{bert}");
+    assert!(p.list(&chef, "rechte?name=cora").contains(r#""aber":"Mit dem Firmenkonto"#));
     // The name is taken by somebody of the company.
     refused(p.change((&chef, &pw[0]), "anlegen", "bert", &[("rolle", "leser")]), "Firmenkonto");
 }
@@ -436,6 +439,7 @@ fn with_many_roles(project: &str) {
         ("planungen/pk.yaml", "planung: pk\nbasis: s\nmerkmale: [ort]\nkennzahl: kosten\nversionen: [plan]\n"),
         ("planungen/alt.yaml", "planung: alt\nbasis: s\nmerkmale: [ort]\nkennzahl: betrag\nversionen: [plan]\naktiv: nein\n"),
         ("rollen/bonn.yaml", "rolle: bonn\nberichte: alle\nplanungen: alle\nverborgen: [kosten]\nwerte: {ort: [Bonn]}\nfreigeben: ja\n"),
+        ("rollen/kiel.yaml", "rolle: kiel\nberichte: [nur_kosten]\nwerte: {ort: [Kiel]}\n"),
         ("rollen/sicht.yaml", "rolle: sicht\nberichte: [gewinn]\nansehen: [p]\nsperren: ja\n"),
         ("rollen/meer.yaml", "rolle: meer\nberichte: [gewinn]\nwerte: {gebiet: [Meer]}\n"),
         ("rollen/je_ort.yaml", "rolle: je_ort\nberichte: [b]\nhochladen: [a_roh]\nwerte: {ort: {aus: zustaendig}}\n"),
@@ -454,7 +458,7 @@ fn json(answer: &str) -> serde_json::Value {
 
 #[test]
 fn what_somebody_may_is_explained_as_it_holds() {
-    let people = [("chef", "alles"), ("anna", "bonn"), ("eva", "bonn,sicht"), ("mia", "bonn,meer"), ("udo", "je_ort"), ("uwe", "je_ort,lader")];
+    let people = [("chef", "alles"), ("anna", "bonn"), ("eva", "bonn,sicht"), ("mia", "bonn,meer"), ("udo", "je_ort"), ("uwe", "je_ort,lader"), ("ida", "bonn,kiel")];
     let (p, pw) = Platform::start("rights", &people.map(|(n, _)| (n, "alles")), |project| {
         with_many_roles(project);
         for (name, roles) in &people[1..] {
@@ -496,12 +500,12 @@ fn what_somebody_may_is_explained_as_it_holds() {
             assert!(said.contains(text), "{name}: {text} is missing in\n{said}");
         }
     };
-    has("chef", &[r#""alles":true"#, r#""abgeschaltet":["alt"]"#]);
+    has("chef", &[r#""alles":true"#, r#""aber":null"#, r#""abgeschaltet":["alt"]"#]);
     has("anna", &[
         "ort: Bonn",
         "kosten: verborgen durch die Rolle bonn",
         "Rest: wird aus Verborgenem berechnet. Das verbirgt die Rolle bonn",
-        r#"["Bericht","nur_kosten","nur_kosten","Alle Kennzahlen darin sind verborgen, durch die Rolle bonn"]"#,
+        r#"["Bericht","nur_kosten","nur_kosten","Alle Kennzahlen darin sind verborgen. kosten: verborgen durch die Rolle bonn"]"#,
         r#"["Bericht","lager_bericht","lager_bericht","Die Rolle bonn ist auf Werte von ort begrenzt. Die gibt es hier nicht, deshalb lässt sie das aus"]"#,
         r#"["Planung","pk","pk","Ihre Kennzahl kosten ist verborgen, durch die Rolle bonn"]"#,
         r#"["Planung","alt","alt","Sie ist im Modell abgeschaltet, für alle"]"#,
@@ -513,6 +517,9 @@ fn what_somebody_may_is_explained_as_it_holds() {
     has("mia", &["gebiet: Meer (1 Wert)", "kosten: verborgen durch die Rolle bonn. Woanders ist sie erlaubt (meer), aber nicht für alle diese Zeilen"]);
     has("udo", &["ort: Kiel, aus 'zustaendig'", "Für a_roh (durch die Rolle je_ort)"]);
     has("uwe", &["ort: nichts, weil in 'zustaendig' heute nichts für 'uwe' steht", r#""durch":["je_ort","lader"],"zeilen":"alle""#, "auch Werte stehen"]);
+
+    // The other role hides nothing, and the page must not blame it.
+    has("ida", &[r#""Alle Kennzahlen darin sind verborgen. kosten: verborgen durch die Rolle bonn. Woanders ist sie erlaubt (kiel), aber nicht für alle diese Zeilen""#]);
 
     // Nobody else learns it, and there is nothing about strangers.
     let anna = p.enter("anna", &pw[1]).unwrap();

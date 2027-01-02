@@ -222,7 +222,7 @@ impl Web {
     }
 
     /// Why somebody cannot change users here, although they may see them.
-    fn may_not_manage(&self, me: &Person) -> Option<String> {
+    pub(super) fn may_not_manage(&self, me: &Person) -> Option<String> {
         if me.company {
             return Some("Ändern kann Nutzer hier nur, wer mit einem eigenen Passwort von JSSDB angemeldet ist, nicht mit dem Firmenkonto".into());
         }

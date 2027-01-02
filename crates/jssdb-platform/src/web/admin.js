@@ -258,9 +258,10 @@ function adminRights(r) {
   const reach = ({ zeilen, durch }) => el("td", { className: "links text" }, ...(zeilen === "keine" ? ["nein"] : [
     el("b", { textContent: { alle: "alle Zeilen", teil: "nur ein Teil der Zeilen", leer: "keine Zeile" }[zeilen] }),
     ...durch.map((role) => quiet(`${rows.get(role).join(" und ") || "alle Zeilen"} (Rolle ${role})`))]));
+  const extra = (role) => r.alles && role.name !== "alles" && !role.fehlt;
   const roles = r.rollen.map((role) => el("tr", {}, el("th", { scope: "row", textContent: role.name }),
     ...(r.firma ? [plainCell(role.gruppen.join(" oder ") || "keiner mehr", "links text")] : []),
-    el("td", { className: "links text" }, role.fehlt ? el("span", { className: "fehler", textContent: "Steht nicht im Modell und erlaubt deshalb nichts" }) : role.name === "alles" ? "alles" : role.zeilen.join("\n") || "alle Zeilen"),
+    el("td", { className: "links text" }, role.fehlt ? el("span", { className: "fehler", textContent: "Steht nicht im Modell und erlaubt deshalb nichts" }) : role.name === "alles" ? "alles" : extra(role) ? "ändert nichts, weil die Rolle alles schon alles erlaubt" : role.zeilen.join("\n") || "alle Zeilen"),
     plainCell(role.verborgen ?? "–", "links text")));
   const out = [
     el("p", {}, el("a", { href: address("verwaltung", "nutzer"), textContent: "Zurück zu allen Nutzern" })),
@@ -269,7 +270,8 @@ function adminRights(r) {
     r.rollen.length ? gridOf(["Rolle", ...(r.firma ? ["Aus der Gruppe"] : []), "Zeigt diese Zeilen", "Verbirgt"], roles) : quiet("Hat keine Rolle und darf deshalb nichts."),
   ];
   if (r.alles) {
-    return [...out, el("p", { textContent: "Die Rolle alles erlaubt alles: jeden Bericht und jede Planung mit allen Zeilen und Kennzahlen, Daten laden, Nutzer verwalten und Modelle ausliefern." }),
+    return [...out, el("p", { textContent: "Die Rolle alles erlaubt alles: jeden Bericht und jede Planung mit allen Zeilen und Kennzahlen, Daten laden und die Verwaltung sehen." }),
+      el("p", { textContent: r.aber ? `${r.aber}.` : "Auch Nutzer verwalten und Modelle ausliefern." }),
       ...(r.abgeschaltet.length ? [el("p", { textContent: `Im Modell abgeschaltet und für niemanden zu sehen: ${r.abgeschaltet.join(", ")}.` })] : []),
       ...(r.gibt_frei ? [el("p", { textContent: "Darf außerdem Stände freigeben." })] : [])];
   }
