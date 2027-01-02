@@ -49,7 +49,7 @@ fn sources(p: &Project) -> Vec<Problem> {
     let same = |a: &Table, b: &Table| match (&a.origin, &b.origin) {
         (Some(x), Some(y)) => {
             let words = |s: &str| pieces(s).into_iter().map(|(at, _)| s[at].to_lowercase()).collect::<Vec<_>>();
-            x.source == y.source && x.topic == y.topic && words(&x.sql.1) == words(&y.sql.1)
+            x.source == y.source && x.topic == y.topic && x.log == y.log && words(&x.sql.1) == words(&y.sql.1)
         }
         (None, None) => a.part == b.part && (a.file.eq_ignore_ascii_case(&b.file) || fits(&a.file, &b.file).is_some() || fits(&b.file, &a.file).is_some()),
         _ => false,

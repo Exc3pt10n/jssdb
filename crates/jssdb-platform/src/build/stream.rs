@@ -1,16 +1,13 @@
 //! `Rohdaten` that are a stream: each run adds the messages that came since the last one.
 
 use super::*;
-use crate::stream::{Positions, rows};
+use crate::stream::{NUMBER, Positions, rows};
 
 /// How far each table has read its stream.
 pub const POSITIONS: &str = "plattform_positionen";
 
 /// So many messages are taken at once, because they are in memory until they are stored.
 const MOST: usize = 500_000;
-
-/// The part of the positions with the number of the last row.
-const NUMBER: &str = "nummer";
 
 const FROM_STREAM: &str = "strom:";
 

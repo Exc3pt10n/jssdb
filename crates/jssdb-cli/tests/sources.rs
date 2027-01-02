@@ -9,6 +9,9 @@ use std::process::{Command, Stdio};
 /// With everything that could end a text somewhere.
 const PASSWORD: &str = "ge\"he\\im 'ä: #{";
 
+#[path = "sources/log.rs"]
+mod log;
+
 struct Server {
     bin: PathBuf,
     dir: PathBuf,

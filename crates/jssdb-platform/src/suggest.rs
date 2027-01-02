@@ -511,6 +511,8 @@ pub struct Sample {
     pub rows: Vec<Texts>,
     /// Whether these are all rows.
     pub complete: bool,
+    /// The name of the table there, if its log says what changes.
+    pub log: Option<String>,
 }
 
 /// Propose a model for a file that will be at `file` in the project, with tables called after `name`. With `own`
@@ -596,7 +598,7 @@ pub fn suggest(p: &Project, (name, own): (&str, bool), file: &str, sheet: Option
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
-        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star, own_field, only: only.map(|o| o.sql) })
+        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star, own_field, only: only.map(|o| o.sql), log: None })
     })
 }
 
@@ -621,7 +623,7 @@ fn widen(p: &Project, name: &str, file: &str, look: &Look) -> Result<Option<Sugg
     }
     let Some((raw, t, records, format, new)) = found.filter(|f| !f.4.is_empty()) else { return Ok(None) };
     let only = records.iter().map(|r| Record { line: r.line, values: new.iter().map(|i| r.values[*i].clone()).collect() }).collect();
-    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, stream: None, turned: None, star: None, own_field: String::new(), only: None };
+    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, stream: None, turned: None, star: None, own_field: String::new(), only: None, log: None };
     let mut s = Suggestion::default();
     s.questions.extend(only_some(look, found.records.len()));
     let filled = extend::filled_by(p, raw);
@@ -727,24 +729,39 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
         if s.rows.is_empty() && s.table.key.is_empty() {
             return Err("die Tabelle ist leer und hat keinen Primärschlüssel, daraus lässt sich nichts ableiten".into());
         }
-        questions.push("Jeder Lauf liest die Tabelle ganz und übernimmt ihren Stand, auch gelöschte Zeilen. Ist sie groß und \
-                        hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit? Dann lädt 'neu_ab' nur neue Zeilen".into());
+        let log = s.log.is_some().then(|| {
+            let names: Vec<String> = s.table.columns.iter().map(|c| name_of(&c.0)).collect();
+            let free = |name: &'static str, other: &'static str| if names.iter().any(|n| n == name) { other } else { name };
+            Marks { number: free("nummer", "aenderung_nummer"), gone: free("geloescht", "aenderung_geloescht"), away: free("weg", "aenderung_weg") }
+        });
+        if s.log.is_some() && s.table.key.is_empty() {
+            return Err("die Tabelle hat keinen Primärschlüssel. Ohne ihn lässt sich nicht vorschlagen, welche Zeile eine Änderung ersetzt".into());
+        }
+        questions.push(if s.log.is_some() {
+            "Der erste Lauf liest die Tabelle ganz, jeder weitere nur, was in ihr neu, geändert oder gelöscht wurde. Wie oft soll das geschehen? Mit 'alle_sekunden' in zeitplan.yaml geht es alle \
+             paar Sekunden. Lädt niemand, hebt die Datenbank ihr Log auf, bis dort die Platte voll ist".into()
+        } else { "Jeder Lauf liest die Tabelle ganz und übernimmt ihren Stand, auch gelöschte Zeilen. Ist sie groß und \
+                        hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit? Dann lädt 'neu_ab' nur neue Zeilen".into() });
         let head = s.table.columns.iter().map(|c| c.0.clone()).collect();
         let rows = s.rows.into_iter().map(|r| r.into_iter().map(Option::unwrap_or_default).collect());
         let records = std::iter::once(head).chain(rows).enumerate().map(|(i, values)| Record { line: i + 1, values }).collect();
         Ok(Found {
-            raw: format!("quelle: {}\nabfrage: {file}\n", s.source),
+            raw: match &s.log {
+                Some(table) => format!("quelle: {}\naenderungen_von: {}\n", s.source, quote(table)),
+                None => format!("quelle: {}\nabfrage: {file}\n", s.source),
+            },
             format: Format::default(),
             records,
             types: s.table.columns.iter().map(|c| c.1).collect(),
             key: s.table.key,
             complete: s.complete,
-            query: Some((file, s.table.sql)),
+            query: s.log.is_none().then_some((file, s.table.sql)),
             turned: None,
-            stream: None,
+            stream: log.as_ref().map(|_| HashMap::new()),
             star: None,
-            own_field: String::new(),
+            own_field: log.as_ref().map_or(String::new(), |l| format!("  {}: {{typ: ja_nein, aus_nachricht: geloescht}}\n", l.gone)),
             only: None,
+            log,
         })
     })
 }
@@ -779,6 +796,7 @@ pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), me
             star: None,
             own_field: String::new(),
             only: None,
+            log: None,
         })
     })
 }
@@ -805,6 +823,15 @@ struct Found {
     own_field: String,
     /// Which rows the table gets.
     only: Option<String>,
+    /// For a table that is followed through its log.
+    log: Option<Marks>,
+}
+
+/// The names of what the platform adds to a table that is followed. None of its columns has them.
+struct Marks {
+    number: &'static str,
+    gone: &'static str,
+    away: &'static str,
 }
 
 /// Months that stood side by side. The records have them one below the other already.
@@ -950,7 +977,11 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
         None => guess(&filled(&found.records, i), &found.format) == Type::INTEGER,
     };
     // Changes need a key, or nobody can say what they change.
-    let changes = if found.key.is_empty() || found.turned.is_some() { None } else { changes::find(&found.records, whole_number) };
+    let number = found.log.as_ref().map_or("nummer", |l| l.number);
+    let away = found.log.as_ref().map_or("weg", |l| l.away);
+    let changes = if let Some(l) = &found.log {
+        Some(changes::Changes { columns: Vec::new(), gone: format!("\"{}\"", l.gone), only: None, since: None, questions: Vec::new() })
+    } else if found.key.is_empty() || found.turned.is_some() { None } else { changes::find(&found.records, whole_number) };
     let mut told = String::new();
     if let Some(c) = &changes {
         for (heading, field, ty) in &c.columns {
@@ -1217,8 +1248,8 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
         // A flow map ends a plain scalar at a comma.
         let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&if c.month { Type::DATE } else { c.ty }.name()), quote(c.heading.trim()));
     }
-    if found.stream.is_some() && !columns.iter().any(|c| c.raw == "nummer") {
-        raw.push_str("  nummer: {typ: ganzzahl, aus_nachricht: nummer}\n");
+    if found.stream.is_some() && !columns.iter().any(|c| c.raw == number) {
+        let _ = writeln!(raw, "  {number}: {{typ: ganzzahl, aus_nachricht: nummer}}");
     }
     raw.push_str(&told);
     raw.push_str(&found.own_field);
@@ -1247,10 +1278,10 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
             let _ = writeln!(table, "felder: {}", list_of(&more));
         }
         if found.stream.is_some() {
-            table.push_str("reihenfolge: nummer\n");
+            let _ = writeln!(table, "reihenfolge: {number}");
         }
         if changes.is_some() {
-            table.push_str("geloescht: weg\n");
+            let _ = writeln!(table, "geloescht: {away}");
         }
     } else {
         let _ = write!(table, "art: bewegungen\nmerkmale: {}\n", list_of(&[key_names.clone(), more].concat()));
@@ -1318,10 +1349,10 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
         select.push(format!("  {} AS \"monat\"", month_number(&d.raw)));
     }
     if kind == Kind::State && found.stream.is_some() {
-        select.push("  \"nummer\"".into());
+        select.push(format!("  \"{number}\""));
     }
     if let Some(c) = &changes {
-        select.push(format!("  {} AS \"weg\"", c.gone));
+        select.push(format!("  {} AS \"{away}\"", c.gone));
     }
     let more = (part == Some(sap::Part::Relations) && gilt.is_some()).then(|| sap::relations(p, name, &mut rows));
     let only = more.as_ref().filter(|m| !m.only.is_empty()).map(|m| m.only.join(" AND "));

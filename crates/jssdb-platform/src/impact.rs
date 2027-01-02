@@ -42,7 +42,7 @@ fn table(a: &Table, b: &Table) -> Diff {
         ..Diff::default()
     };
     let valid = |t: &Table| t.valid.as_ref().map(|v| (v.from.0.clone(), v.to.0.clone()));
-    let source = |t: &Table| t.origin.as_ref().map(|o| (o.source.clone(), o.sql.1.clone(), o.topic.clone()));
+    let source = |t: &Table| t.origin.as_ref().map(|o| (o.source.clone(), o.sql.1.clone(), o.topic.clone(), o.log.clone()));
     let guides = |t: &Table| [&t.order, &t.deleted].map(|c| c.as_ref().map(|c| c.0.clone()));
     let turn = |t: &Table| t.turn.as_ref().map(|t| format!("{t:?}"));
     d.whole = a.kind != b.kind || a.whole != b.whole || valid(a) != valid(b) || a.file != b.file || a.part != b.part || a.format != b.format

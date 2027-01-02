@@ -18,6 +18,22 @@ felder:
 ```
 
 Ohne `neu_ab` ist die Tabelle ein Abbild der Quelle, auch bei gelöschten Zeilen. Mit `neu_ab` fallen gelöschte Zeilen nicht auf, und mit `addieren` zählen geänderte doppelt. Frag den Nutzer, bevor du es verwendest.
+
+**Nur Änderungen aus dem Log** (PostgreSQL ab 14): `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp --aus-log`. Der erste Lauf liest alles, jeder weitere nur neue, geänderte und gelöschte Zeilen, auch mit `alle_sekunden`. Gut für große Tabellen, in denen sich wenig ändert, und wenn Gelöschtes auffallen muss.
+
+```yaml
+tabelle: auftrag_roh
+art: rohdaten
+quelle: erp
+aenderungen_von: vertrieb.auftrag                 # statt abfrage
+felder:
+  id: ganzzahl
+  nummer: {typ: ganzzahl, aus_nachricht: nummer}        # für 'reihenfolge' im bestand
+  geloescht: {typ: ja_nein, aus_nachricht: geloescht}   # für 'geloescht' im bestand; auch: zeit
+```
+
+Jede Änderung ist eine Zeile der `rohdaten`. Den Stand ergibt erst ein `bestand` mit `reihenfolge` und `geloescht`, den der Vorschlag anlegt; werte nie die `rohdaten` selbst aus. Fehlt in der Datenbank etwas, nennt die Meldung die Befehle dafür. Gib sie dem Nutzer für den Verwalter der Datenbank, führe sie nicht selbst aus. Sag ihm auch: Lädt JSSDB lange nicht, hebt die Datenbank ihr Log auf, bis dort die Platte voll ist. Vor dem Aufgeben eines Projekts deshalb `jssdb app quelle . erp --loeschen`.
+
 Eine Quelle richtet nur der Nutzer selbst ein, mit `jssdb app quelle . erp postgresql://NUTZER@SERVER:5432/DATENBANK`. Adresse und Passwort gehören weder in das Modell noch in den Chat.
 Welche Quellen, Nachrichten und Geheimnisse auf diesem Rechner noch fehlen, zeigt `jssdb app einrichten .`, etwa nach dem Wiederherstellen oder einem `git clone`. Die Befehle darin gibt der Nutzer selbst ein.
 

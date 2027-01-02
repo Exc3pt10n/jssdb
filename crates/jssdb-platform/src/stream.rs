@@ -29,6 +29,9 @@ pub struct Message {
 /// together with the rows, so that a crash neither loses a message nor counts it twice.
 pub type Positions = BTreeMap<String, String>;
 
+/// The part of the positions with the number of the last row.
+pub const NUMBER: &str = "nummer";
+
 /// What came of asking for news.
 #[derive(Debug, Default)]
 pub struct Read {
@@ -136,10 +139,17 @@ pub enum About {
     Key,
     /// All of it as text.
     Content,
+    /// Whether the row is gone; only from the log of a database.
+    Gone,
 }
 
 impl About {
-    pub const NAMES: &str = "nummer, zeit, thema, thema/1 (seine erste Ebene), schluessel oder inhalt";
+    pub const NAMES: &str = "nummer, zeit, thema, thema/1 (seine erste Ebene), schluessel oder inhalt, bei 'aenderungen_von' nummer, zeit oder geloescht";
+
+    /// Whether a change in the log of a database has it.
+    pub fn is_logged(&self) -> bool {
+        matches!(self, About::Number | About::Time | About::Gone)
+    }
 
     pub fn parse(s: &str) -> Option<About> {
         Some(match s {
@@ -148,6 +158,7 @@ impl About {
             "thema" => About::Topic(None),
             "schluessel" => About::Key,
             "inhalt" => About::Content,
+            "geloescht" => About::Gone,
             s => About::Topic(Some(s.strip_prefix("thema/")?.parse().ok().filter(|n| *n > 0)?)),
         })
     }
@@ -157,6 +168,7 @@ impl About {
             About::Number => ty == Type::INTEGER,
             About::Time => ty.meaning == Meaning::Timestamp,
             About::Topic(None) => ty == Type::TEXT,
+            About::Gone => ty == Type::BOOL,
             About::Topic(_) | About::Key | About::Content => true,
         }
     }
@@ -285,6 +297,8 @@ pub fn rows(m: &Message, topic: &Topic, fields: &[Field], number: &mut i64) -> (
                 Some(About::Topic(None)) => Some(m.topic.clone()),
                 Some(About::Topic(Some(n))) => m.topic.split('/').nth(n - 1).map(str::to_string),
                 Some(About::Key) => m.key.as_deref().map(|k| String::from_utf8_lossy(k).into_owned()),
+                // The model is refused before.
+                Some(About::Gone) => None,
                 Some(About::Content) => whole.as_deref().map(str::to_string),
                 None => inside(&f.heading).and_then(text),
             };

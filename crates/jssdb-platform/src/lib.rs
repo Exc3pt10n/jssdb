@@ -39,6 +39,7 @@ mod mailbox;
 mod mqtt;
 mod odata;
 mod locks;
+mod log;
 mod meaning;
 mod metrics;
 mod model;

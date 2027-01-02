@@ -49,6 +49,7 @@ pub struct Step {
 pub fn origin(t: &Table) -> String {
     match &t.origin {
         Some(o) if let Some(t) = &o.topic => format!("Quelle '{}', {}", o.source, t.title()),
+        Some(o) if let Some(t) = &o.log => format!("Quelle '{}', Änderungen von {t}", o.source),
         Some(o) => format!("Quelle '{}'", o.source),
         None => t.file.clone(),
     }
