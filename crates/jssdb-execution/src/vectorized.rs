@@ -665,7 +665,7 @@ impl<'a> Eval<'_, 'a> {
                 if left.is_none() {
                     return Err(Error::ResourceLimit(format!("the query makes texts of more than {MAX_TEXT} bytes at once")));
                 }
-                Data::Str(out.into())
+                Data::Str(out)
             }
         };
         match failed {

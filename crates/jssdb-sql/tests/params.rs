@@ -5,7 +5,6 @@ use common::db;
 use jssdb_execution::{Backend, Limits, execute};
 use jssdb_jqir::validate;
 use jssdb_sql::{Environment, ParamType, Statement, compile_with, describe};
-use jssdb_storage::Database;
 use jssdb_types::{DataType::*, Meaning, Value};
 
 const INT: ParamType = (Int64, Meaning::Plain);
