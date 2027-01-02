@@ -222,7 +222,7 @@ fn groups_of_the_company_are_shown_and_their_people_change_nobody() {
     assert!(users.contains(r#""firma":{"art":"Active Directory","gruppen":[["Vertrieb",["leser"]]],"personen":[["bert",["leser"]],["cora",["alles"]]]}"#), "{users}");
     let bert = p.list(&chef, "rechte?name=bert");
     assert!(bert.contains(r#""firma":true,"rollen":[{"name":"leser","fehlt":false,"gruppen":["Vertrieb"],"zeilen":["ort: Bonn"],"verborgen":null}]"#), "{bert}");
-    assert!(p.list(&chef, "rechte?name=cora").contains(r#""aber":"Mit dem Firmenkonto"#));
+    assert!(p.list(&chef, "rechte?name=cora").contains(r#""aber":"Auch Modelle ausliefern erlaubt die Rolle. Mit dem Firmenkonto ändert"#));
     // The name is taken by somebody of the company.
     refused(p.change((&chef, &pw[0]), "anlegen", "bert", &[("rolle", "leser")]), "Firmenkonto");
 }

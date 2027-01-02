@@ -263,7 +263,7 @@ impl Web {
             // The same question as before each change, asked for this person.
             let person = Person { name: name.into(), roles: roles.clone(), token: String::new(), company: groups.is_some() };
             let but = self.may_not_manage(&person).map(|_| match person.company {
-                true => "Mit dem Firmenkonto ist die Verwaltung nur zum Ansehen da. Nutzer, Quellen, Nachrichten und Updates ändern, Modelle ausliefern und Daten einer Person löschen kann nur, wer ein eigenes Passwort von JSSDB hat",
+                true => "Auch Modelle ausliefern erlaubt die Rolle. Mit dem Firmenkonto ändert die Person aber keine Nutzer, Quellen, Nachrichten und Updates und löscht keine Daten einer Person. Das kann nur, wer ein eigenes Passwort von JSSDB hat",
                 false if releases => "Nutzer verwalten geht hier aber nicht, weil die Person auf diesem Server Stände freigeben darf",
                 false => "Nutzer verwalten geht hier gerade nicht, weil sich nicht lesen lässt, wer Stände freigeben darf",
             }.to_string());

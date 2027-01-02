@@ -252,6 +252,12 @@ fn people_of_the_directory_sign_in_with_the_roles_of_their_groups() {
     assert_eq!(f.app(&["anmeldung", "@p", "anna"]).unwrap(), "Name hier: anna\nGruppen aus zugang/anmeldung.yaml: vertrieb\nRollen: nord\n");
 
     let addr = served(&f).unwrap();
+    // With the account of the company an administrator ships models, but manages nobody. The page that explains rights says so.
+    let clara = enter(addr, "clara", "Claras+Passwort").unwrap();
+    let status = |path, body| request(addr, "POST", path, &clara, body).0.lines().next().unwrap().to_string();
+    assert!(status("/api/ausliefern", "datei=merkmale/neu.yaml&inhalt=merkmal%3A+neu%0Atyp%3A+text%0A").contains("400"));
+    assert!(status("/api/verwaltung/nutzer", "aktion=loeschen&name=x&passwort=x").contains("403"));
+    assert!(request(addr, "GET", "/api/verwaltung/rechte?name=clara", &clara, "").1.contains("Auch Modelle ausliefern erlaubt die Rolle. Mit dem Firmenkonto"));
     let wrong = "Name oder Passwort stimmt nicht";
     // Also with the right password, and with that of somebody who has the name of a local user.
     for (name, password) in [("anna", "falsch"), ("anna", ""), ("bernd", "Bernds+Passwort"), ("niemand", "x"), ("*", "Annas+Passwort"), ("notfall", "Passwort+im+Verzeichnis"), ("FIRMA%5Cnotfall", "Passwort+im+Verzeichnis")] {
