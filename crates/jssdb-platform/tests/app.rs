@@ -5461,3 +5461,25 @@ fn what_stands_beside_months_counts_only_once() {
     let report = f.ok(&["bericht", "@p", "kosten_bericht"]);
     assert!(report.contains("Gesamt: budget 28,00, wert 16,00") && !report.contains("gesamt"), "{report}");
 }
+
+#[test]
+fn a_lost_table_does_not_come_back_smaller_in_silence() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    f.write("p/daten/absatz.csv", "Region;Produkt-Nr;Produktname;Buchungsdatum;Menge;Umsatz (€)\nOst;0010;Schraube;05.01.2027;7;2,00\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let lose = || {
+        let mut s = Store::open(f.0.join("p/datenbank")).unwrap();
+        s.drop_table("absatz_roh").unwrap();
+    };
+    lose();
+    let e = f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(e.contains("absatz_roh: die Tabelle fehlt in der Datenbank. Sie hatte 7 Zeilen, aus dem, was noch da ist, kommen nur 1"), "{e}");
+    assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["7"]);
+    f.ok(&["ausfuehren", "@p", "--tabelle", "absatz_roh"]);
+    assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["1"]);
+    // All of it is there, so nobody has to be asked.
+    lose();
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["1"]);
+}

@@ -1412,6 +1412,25 @@ fn is_present(p: &Project, name: &str, t: &Table, db: &Database, bases: &Bases) 
     known.is_some_and(|((old, b), fields)| old.schema().fields == fields && b.rows == old.rows() as i64 && b.definition == definition(t, &fields))
 }
 
+/// Refuse to go on with less than a table had that is gone now, with this many rows and deliveries. Earlier files may not be
+/// there any more, and everything computed from it would shrink in silence.
+fn check_whole(name: &str, t: &Table, (rows, deliveries): (i64, i64), c: &Change) -> Result<(), String> {
+    // A copy is as large as its source is now.
+    let adds = !t.whole && t.origin.as_ref().is_none_or(|o| !t.file.is_empty() || o.since.is_some() || o.topic.is_some());
+    let files = t.origin.is_none() || !t.file.is_empty();
+    let loaded = match &c.what {
+        What::All(all) if files => last_delivery(all)?,
+        _ => deliveries,
+    };
+    if !adds || c.after as i64 >= rows && loaded >= deliveries {
+        return Ok(());
+    }
+    Err(format!(
+        "{name}: die Tabelle fehlt in der Datenbank. Sie hatte {rows} Zeilen, aus dem, was noch da ist, kommen nur {}, und alle Berichte daraus würden kleiner. \
+         Nichts wurde gespeichert. Hol den letzten Stand aus der Sicherung, oder leg die fehlenden Lieferungen wieder ab. Dürfen die alten Zeilen \
+         fehlen, dann lade mit --tabelle {name}", c.after))
+}
+
 /// Compute what a run would change. The project must have passed `check`.
 /// `progress` learns how far it is.
 pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> Result<Vec<Change>, String> {
@@ -1475,7 +1494,12 @@ fn compute_with(p: &Project, db: &Database, load: Load, progress: &Progress, mut
             db.load_some(name, &[0, 1], &Cancel::new()).map_err(storage)?;
         }
         let room = budget.left(&db);
+        // A table that is damaged or was dropped. Whoever asks for it anew knows that.
+        let lost = bases.get(name).filter(|b| db.table(name).is_none() && !b.definition.is_empty()).map(|b| (b.rows, b.delivery));
         let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions, &tests, room)?;
+        if let Some(lost) = lost {
+            check_whole(name, t, lost, &c)?;
+        }
         let mut is_sifted = false;
         if !(c.is_nothing() && c.warnings.is_empty()) && gone.is_none() {
             gone = Some(crate::person::Gone::of(p)?);
