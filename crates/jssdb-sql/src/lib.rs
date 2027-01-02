@@ -152,7 +152,7 @@ pub fn one_row() -> Table {
 pub struct Environment<'a> {
     /// Allow SELECT without FROM, and name columns without an alias as PostgreSQL does.
     pub postgres: bool,
-    /// Values of functions without arguments and of words such as `current_user`, in lower case.
+    /// Values of functions without arguments, in lower case. `current_user` and its like are also written without brackets.
     pub constants: &'a [(&'a str, Value)],
 }
 

@@ -2299,7 +2299,7 @@ impl Parser<'_> {
         self.node(pos, kind)
     }
 
-    /// `name`, `name()` or `pg_catalog.name()`, if the caller has given it a value.
+    /// `current_user`, `name()` or `pg_catalog.name()`, if the caller has given it a value.
     fn constant(&mut self) -> Option<Value> {
         let tok = |i: usize| self.tokens.get(self.at + i).map(|t| &t.tok);
         let qualified = matches!(tok(0), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("pg_catalog")) && tok(1) == Some(&Tok::Sym("."));
@@ -2307,6 +2307,10 @@ impl Parser<'_> {
         let Some(Tok::Word(w)) = tok(at) else { return None };
         let value = self.env.constant(w)?.clone();
         let call = tok(at + 1) == Some(&Tok::Sym("("));
+        // `version` and the like are functions, so without brackets they are columns.
+        if !call && !["current_user", "session_user", "user", "current_role", "current_catalog", "current_schema"].iter().any(|n| w.eq_ignore_ascii_case(n)) {
+            return None;
+        }
         if call && tok(at + 2) != Some(&Tok::Sym(")")) || !call && matches!(tok(at + 1), Some(Tok::Sym("."))) {
             return None;
         }
