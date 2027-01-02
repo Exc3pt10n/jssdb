@@ -124,8 +124,8 @@ turns a plain column into an encoded one.
 
 ## Removing rows
 
-`Table::remove` takes rows out, given as ranges of positions, and moves the others together. Every column is
-written anew, whether one row goes or a million. In return nothing else in the engine has to know about deleted
+`Table::remove` takes rows out, given as ranges of positions, and moves the others together. A column in memory is
+written anew, whether one row goes or a million, but [only when somebody reads it](#noted-changes). In return nothing else in the engine has to know about deleted
 rows, and queries are as fast as on a table that never had them. A dictionary keeps only the strings that are still used.
 
 Beyond copying, little is done again: zones before the first removed row stay, and a dictionary is only renumbered if one of its strings is gone.
@@ -134,6 +134,21 @@ so searching 10M rows for a number takes about 3 ms.
 
 There is no changing in place. An update removes the old rows and [appends the new versions](#deleting-and-changing-rows),
 so changed rows move to the end. If a table is clustered by some column, zone maps skip less after many updates.
+
+### Noted changes
+
+Writing all columns anew is mostly wasted: the next query reads a few of them, and the next change may come before any is read. So a column
+in memory with at least 65,536 rows only notes a change (`changed.rs`). It keeps its old values, the places of the removed rows, which all columns of
+the table share, and the added rows. Further changes are merged into this note.
+
+- **The first reader puts the column together**, before the query starts and on several threads, like a column that is loaded from a file. All clones of the column
+  then have the result, and the old values are freed, unless another version of the table uses them. Others wait meanwhile.
+- **The cost moves, it does not vanish.** A query on two or three columns right after a change of 5M rows takes 10 to 19 ms instead of 3.
+  Columns that nobody reads cost nothing, and a checkpoint puts together what is still noted.
+- **Some changes are done at once:** if less than half of the rows would be left, if there is more than one range of removed rows for 16 rows,
+  or if the added rows are more than half of the old ones. Otherwise the note would take more memory or time than it saves.
+- **An `UPDATE` reads only the rows it changes** of the columns that it neither searches nor computes with (`Column::piece`, `Table::read_rows`), without putting them together.
+- Nothing on disk depends on this. The log entry is written and synced before the change is noted, as before.
 
 `Column::from_parts` builds a column from unchecked parts. It verifies lengths, offsets,
 codes, dictionary order, padding bits and that NULL slots hold zero, and derives statistics

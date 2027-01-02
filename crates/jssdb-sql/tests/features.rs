@@ -293,6 +293,33 @@ fn joins_by_where() {
     assert_eq!(rows("SELECT t.id FROM t, u WHERE t.id <> 1 AND 2 / (t.id - 1) = u.id AND w < 2"), ["3"]);
 }
 
+/// Equalities in WHERE that can fail become keys if no row is computed that an earlier part has removed.
+#[test]
+fn joins_by_where_with_computed_sides() {
+    let keys = |sql: &str| jssdb_jqir::print(&jssdb_sql::compile(sql, &db()).unwrap().plan).matches(" (i64 1)))").count() < 2;
+    let check = |sql: &str, want: &[&str], key| {
+        assert_eq!(rows(sql), want, "{sql}");
+        assert_eq!(keys(sql), key, "{sql}");
+    };
+    check("SELECT t.id, w FROM t, u WHERE t.id * 3 = u.id", &["1 2.0", "1 3.0", "3 4.0"], true);
+    check("SELECT t.id, w FROM u, t WHERE u.id = t.id * 3 AND w > 2", &["1 3.0", "3 4.0"], true);
+    // Earlier parts of one side guard it, whichever side that is.
+    check("SELECT t.id FROM t, u WHERE t.id <> 1 AND w < 2 AND 2 / (t.id - 1) = u.id", &["3"], true);
+    check("SELECT t.id FROM u, t WHERE t.id <> 1 AND 2 / (t.id - 1) = u.id AND w < 2", &["3"], true);
+    check("SELECT t.id, w FROM t, u WHERE u.id <> 3 AND 9 / (u.id - 3) = t.id - 3", &["4 4.0"], true);
+    // One of both sides, or with a subquery, does so only after the join.
+    check("SELECT t.id, w FROM t, u WHERE t.id < u.id AND 10 / (u.id - t.id) = t.id + 1", &[], false);
+    check("SELECT t.id FROM t, u WHERE t.id <> (SELECT min(id) FROM u) AND 2 / (t.id - 1) = u.id AND w < 2", &["3"], false);
+    // With a key that cannot fail, the others are conditions, which see only the rows that match.
+    check("SELECT t.id, w FROM t, u WHERE t.id = u.id AND 6 / t.id = u.id * 6", &["1 1.0"], true);
+    // A third table, and one that need not match.
+    check("SELECT a.id, b.id, c.id FROM t a, t b, t c WHERE a.id + 1 = b.id AND b.id + 2 = c.id", &["1 2 4", "2 3 5"], true);
+    check("SELECT a.id, b.id, w FROM t a LEFT JOIN u ON a.id = u.id, t b WHERE w IS NULL AND a.id + 1 = b.id", &["2 3 NULL", "4 5 NULL"], true);
+    check("SELECT a.id, b.id FROM t a RIGHT JOIN t b ON a.id = b.id, m WHERE a.id + 1 = m.id AND b.id > 1", &["2 2"], true);
+    let e = |sql: &str| run(&db(), sql).unwrap_err();
+    assert_eq!(e("SELECT t.id FROM t, u WHERE 2 / (t.id - 1) = u.id AND t.id <> 1"), Error::DivisionByZero);
+}
+
 #[test]
 fn left_joins() {
     assert_eq!(rows("SELECT t.id, u.g, w FROM t LEFT JOIN u ON t.id = u.id"), ["1 a 1.0", "2 NULL NULL", "3 c 2.0", "3 d 3.0", "4 NULL NULL", "5 NULL NULL"]);

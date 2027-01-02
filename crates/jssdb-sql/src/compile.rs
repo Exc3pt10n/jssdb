@@ -528,6 +528,8 @@ struct Condition<'a> {
     sources: BTreeSet<usize>,
     /// The sources that both sides of an equality refer to, if it may become a join key.
     sides: Option<(BTreeSet<usize>, BTreeSet<usize>)>,
+    /// Computing a side of it can fail, so it may only become a key as in `late_key`.
+    late: bool,
     /// It is a join key.
     used: bool,
     /// It follows from another part and need not be checked if it is no join key.
@@ -538,6 +540,9 @@ impl<'a> Condition<'a> {
     /// Whether one side refers to `source` alone and the other to `placed` ones. An outer join
     /// has only its own condition, which no other join may use.
     fn connects(&self, source: usize, outer: bool, placed: &BTreeSet<usize>) -> bool {
+        !self.late && self.could_connect(source, outer, placed)
+    }
+    fn could_connect(&self, source: usize, outer: bool, placed: &BTreeSet<usize>) -> bool {
         let alone = |s: &BTreeSet<usize>| s.len() == 1 && s.contains(&source);
         let before = |s: &BTreeSet<usize>| !s.is_empty() && s.is_subset(placed);
         let here = self.outer == outer.then_some(source);
@@ -549,6 +554,28 @@ impl<'a> Condition<'a> {
             _ => unreachable!("only equalities have sides"),
         }
     }
+}
+
+/// An equality in WHERE that connects `source` with those in `placed`, if computing it can fail and no other connects them.
+/// Then every row of one side meets every row of the other, so its sides are computed for all of them anyway, except for those that an
+/// earlier part has removed. Returns the equality and the earlier parts, each of which must concern one side alone.
+fn late_key(conditions: &[Condition], source: usize, placed: &BTreeSet<usize>) -> Option<(usize, Vec<usize>)> {
+    let key = conditions.iter().position(|c| c.late && c.could_connect(source, false, placed))?;
+    let here = |s: &usize| *s == source || placed.contains(s);
+    let mut before = vec![];
+    for (i, c) in conditions[..key].iter().enumerate().filter(|(_, c)| c.outer.is_none() && !c.used && !c.implied) {
+        if c.ast.has_subquery {
+            return None;
+        }
+        // What also concerns tables that come later is checked then.
+        if c.sources.iter().all(here) {
+            if c.sources.contains(&source) && c.sources.len() > 1 {
+                return None;
+            }
+            before.push(i);
+        }
+    }
+    Some((key, before))
 }
 
 /// The sources that an expression refers to. Unknown names are reported when it is bound.
@@ -1322,7 +1349,13 @@ impl Compiler<'_> {
                 Join::Inner => conditions.iter().any(|c| ready(c) && c.connects(i, false, &placed)),
                 _ => conditions.iter().filter(|c| c.outer == Some(i)).all(|c| c.sources.iter().all(|x| *x == i || placed.contains(x))),
             };
-            let next = waiting.iter().rposition(|(i, _)| connected(*i)).unwrap_or(waiting.len() - 1);
+            let late = |i: usize| match s.from[i].join {
+                Join::Inner if barrier.is_none() && correlated.is_empty() => late_key(&conditions, i, &placed),
+                _ => None,
+            };
+            let next = waiting.iter().rposition(|(i, _)| connected(*i));
+            let next = next.or_else(|| waiting.iter().rposition(|(i, _)| late(*i).is_some())).unwrap_or(waiting.len() - 1);
+            let late = if connected(waiting[next].0) { None } else { late(waiting[next].0) };
             let (source, rel) = waiting.remove(next);
             let (mut right, mut right_names) = self.place(source, rel, scope);
             // Until the join is built, `at` is relative to the side a column is on.
@@ -1337,6 +1370,16 @@ impl Compiler<'_> {
             };
             let join = s.from[source].join;
             let outer = join != Join::Inner;
+            if let Some((key, before)) = late {
+                for i in before {
+                    let c = &mut conditions[i];
+                    let p = self.bool(c.ast, &mut Context::Rows { scope, tables: c.tables, clause: c.clause })?;
+                    let side = if c.sources.contains(&source) { &mut right } else { &mut left };
+                    *side = apply_filters(vec![p], std::mem::replace(side, build::scan("", &[])));
+                    c.used = true;
+                }
+                conditions[key].late = false;
+            }
             for c in conditions.iter_mut().filter(|c| c.connects(source, outer, &placed)) {
                 if !outer && !barrier.is_none_or(|b| c.clause == "ON" && c.tables <= b) {
                     continue;
@@ -1470,7 +1513,7 @@ impl Compiler<'_> {
                 let outer = (clause == "ON" && s.from[tables - 1].join != Join::Inner).then_some(tables - 1);
                 let new = |ast, implied| {
                     let sources = sources(ast, scope, tables);
-                    Condition { ast, tables, clause, outer, sources, sides: None, used: false, implied }
+                    Condition { ast, tables, clause, outer, sources, sides: None, late: false, used: false, implied }
                 };
                 out.push(new(p, false));
                 out.extend(shared.into_iter().map(|p| new(p, true)));
@@ -1486,9 +1529,7 @@ impl Compiler<'_> {
             let Ok(bound) = self.bind(c.ast, &mut ctx) else { continue };
             // A key is computed for all rows of its side, but WHERE promises that a part
             // sees only rows that passed those before it.
-            if bound.fallible && c.clause == "WHERE" {
-                continue;
-            }
+            c.late = bound.fallible && c.clause == "WHERE";
             c.sides = Some((sources(a, scope, c.tables), sources(b, scope, c.tables)));
         }
         Ok((out, correlated))

@@ -586,7 +586,7 @@ fn check_rules(o: &Options, db: &Database, table: &str, removed: &[std::ops::Ran
 fn change_rows(o: &Options, c: &Change, store: &mut Store) -> AnyResult<()> {
     let run = change_runner(o)?;
     let start = Instant::now();
-    store.database().load_some(&c.table, &c.needs(), &o.cancel())?;
+    store.database().load_some(&c.table, &c.needs(store.database()), &o.cancel())?;
     let new = c.prepare_in(store.database(), store.database().loading_room(), run)?;
     check_rules(o, store.database(), &c.table, &new.removed, &new.added)?;
     let found = start.elapsed();

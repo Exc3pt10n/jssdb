@@ -42,6 +42,8 @@ Noch in Arbeit.
 - Abfragen, die mehrere Tabellen verbinden, sind schneller, im Test mit TPC-H bis zu doppelt so schnell.
 - `vorschlag` legt Planungen nur noch mit `--mit-planung` an, rechnet Menge mal Preis aus und gibt Berichten lesbare Titel.
 - `CREATE TABLE ... AS SELECT` und `INSERT ... SELECT` mit vielen Zeilen sind in SQL fünf- bis zehnmal so schnell und brauchen viel weniger Speicher.
+- `UPDATE`, `DELETE` und `MERGE` in großen Tabellen sind drei- bis vierzehnmal so schnell. Die erste Abfrage danach dauert dafür einige Millisekunden länger.
+- Bedingungen wie `WHERE z.id = t.id + 1` zwischen zwei Tabellen vergleichen nicht mehr jedes Paar von Zeilen, auch in `UPDATE ... FROM` und `DELETE ... USING`. Aus Sekunden werden Millisekunden.
 - Übersichten nutzen die ganze Breite des Bildschirms, ohne Lücken neben langen Kacheln. Sehr lange Balkendiagramme lassen sich in ihrer Kachel rollen.
 - Wochentage und Kalendermonate stehen mit Namen in Berichten, etwa „1 Montag“ statt „1“.
 - Lange Filterlisten stehen gekürzt über Berichten und Kacheln, ganz im Hinweis darüber.
