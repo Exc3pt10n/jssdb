@@ -26,7 +26,7 @@ use crate::workers::spread;
 use crate::memory::{Held, Memory, heap, reserve, row_bytes};
 use crate::{compare_by, kernels as k, sort_rows};
 use jssdb_jqir::{
-    AggFunc, Aggregate, ArithOp, CmpOp, DatePart, Expr, JoinKind, LongFn, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
+    AggFunc, Aggregate, ArithOp, CallFn, CallResult, CmpOp, DatePart, Expr, JoinKind, LongFn, MAX_TEXT, Node, Operand, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
     node_width,
 };
 use jssdb_storage::{Chunk as StoredChunk, Part, Plain, Room, Spool};
@@ -494,6 +494,10 @@ impl<'a> Eval<'_, 'a> {
                 let args = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>>>()?;
                 self.long(*f, &args)?
             }
+            Expr::Call(f, args) => {
+                let args = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>>>()?;
+                self.call(*f, &args)?
+            }
             Expr::If(c, a, b) => {
                 let c = self.eval(c)?;
                 let yes = active(self.bools(&c), &c.valid);
@@ -601,6 +605,73 @@ impl<'a> Eval<'_, 'a> {
     fn long(&self, f: LongFn, args: &[Vector<'a>]) -> Result<Vector<'a>> {
         let valid = args.iter().fold(None, |all, a| both_valid(all, a.valid.clone()));
         Ok(Vector { data: longs::apply(f, args, &active(self.sel, &valid), self.batch.len)?, valid })
+    }
+
+    /// Only rows in use are computed: another one may hold anything.
+    fn call(&self, f: CallFn, args: &[Vector<'a>]) -> Result<Vector<'a>> {
+        let valid = args.iter().fold(None, |all, a| both_valid(all, a.valid.clone()));
+        let some = active(self.sel, &valid);
+        let n = self.batch.len;
+        let mut failed = None;
+        let mut each = |put: &mut dyn FnMut(usize, CallResult)| {
+            let mut operands = [Operand::Int(0); 3];
+            k::for_each_set(&some, |i| {
+                if failed.is_some() {
+                    return;
+                }
+                for (o, a) in operands.iter_mut().zip(args) {
+                    *o = match &a.data {
+                        Data::I64(d) => Operand::Int(d[i]),
+                        Data::ConstI64(c) => Operand::Int(*c),
+                        Data::F64(d) => Operand::Float(d[i]),
+                        Data::ConstF64(c) => Operand::Float(*c),
+                        d => Operand::Text(d.text(i)),
+                    };
+                }
+                match f.compute(&operands[..args.len()]) {
+                    Ok(r) => put(i, r),
+                    Err(e) => failed = Some(e),
+                }
+            });
+        };
+        let data = match f.output() {
+            DataType::Int64 => {
+                let mut out = vec![0i64; n];
+                each(&mut |i, r| if let CallResult::Int(v) = r { out[i] = v });
+                Data::I64(out.into())
+            }
+            DataType::Float64 => {
+                let mut out = vec![0f64; n];
+                each(&mut |i, r| if let CallResult::Float(v) = r { out[i] = v });
+                Data::F64(out.into())
+            }
+            _ => {
+                let mut out = vec![Cow::Borrowed(""); n];
+                // Together they may not be longer than one of them alone.
+                let mut left = Some(MAX_TEXT);
+                each(&mut |i, r| match r {
+                    CallResult::Text(s) => {
+                        left = left.and_then(|l| l.checked_sub(s.len()));
+                        if left.is_some() {
+                            out[i] = s.into();
+                        }
+                    }
+                    CallResult::Piece(r) => out[i] = match args[0].data.shared(i) {
+                        Cow::Borrowed(s) => s[r].into(),
+                        Cow::Owned(s) => s[r].to_string().into(),
+                    },
+                    _ => unreachable!("a text"),
+                });
+                if left.is_none() {
+                    return Err(Error::ResourceLimit(format!("the query makes texts of more than {MAX_TEXT} bytes at once")));
+                }
+                Data::Str(out.into())
+            }
+        };
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(Vector { data, valid }),
+        }
     }
 
     /// The values of `get` for the rows in `some`, which gives NULL for the others.
@@ -1181,6 +1252,7 @@ fn infallible(e: &Expr) -> bool {
     match e {
         Expr::Column(_) | Expr::Literal(..) => true,
         Expr::Arith(..) | Expr::Long(..) => false,
+        Expr::Call(f, args) => !f.can_fail() && args.iter().all(infallible),
         Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => infallible(a) && infallible(b),
         Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) => infallible(a),
         Expr::FromText(r, a) => !r.strict && infallible(a),
@@ -1471,7 +1543,7 @@ fn mark(e: &Expr, used: &mut [bool]) {
         }
         Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => mark(a, used),
         Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| mark(e, used)),
-        Expr::Long(_, args) => args.iter().for_each(|e| mark(e, used)),
+        Expr::Long(_, args) | Expr::Call(_, args) => args.iter().for_each(|e| mark(e, used)),
     }
 }
 

@@ -81,6 +81,16 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
             let f = r.pick(&[LongFn::ToI64, LongFn::Part(0), LongFn::Part(1), LongFn::Part(3)]);
             long(f, vec![long_expr(r, s, d)])
         }
+        t if t != DataType::Bool && r.chance(10) => {
+            let all: Vec<CallFn> = CallFn::ALL.into_iter().filter(|f| f.output() == t && (!f.can_fail() || r.chance(20))).collect();
+            let f = r.pick(&all);
+            let args = f.inputs().iter().enumerate().map(|(i, t)| match t {
+                DataType::Int64 if r.chance(70) => int(r.pick(&[-2i64, -1, 0, 1, 2, 3])),
+                DataType::Utf8 if i > 0 && r.chance(70) => text(r.pick(&["a", "b", "", "é", "ab", " "])),
+                t => expr(r, s, *t, d),
+            });
+            call(f, args.collect())
+        }
         DataType::Float64 if r.chance(8) => long(LongFn::ToF64(r.pick(&[0, 2, 30])), vec![long_expr(r, s, d)]),
         DataType::Utf8 if r.chance(8) => long_expr(r, s, d),
         DataType::Utf8 if r.chance(5) => to_text(Meaning::Long(r.pick(&[0, 3])), long_expr(r, s, d)),

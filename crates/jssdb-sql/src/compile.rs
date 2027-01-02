@@ -228,7 +228,7 @@ fn node_weight(n: &Node) -> usize {
             Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => expr(a),
             Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => expr(a) + expr(b),
             Expr::If(c, a, b) => expr(c) + expr(a) + expr(b),
-            Expr::Long(_, args) => args.iter().map(expr).sum(),
+            Expr::Long(_, args) | Expr::Call(_, args) => args.iter().map(expr).sum(),
         }
     }
     let named = |es: &[(String, Expr)]| es.iter().map(|(n, e)| 1 + n.len() / 64 + expr(e)).sum::<usize>();
@@ -341,6 +341,7 @@ fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
         Expr::DatePart(p, a) => Expr::DatePart(p, g(a)),
         Expr::Zone(z, a) => Expr::Zone(z, g(a)),
         Expr::Long(w, args) => Expr::Long(w, args.into_iter().map(|a| replace_columns(a, f)).collect()),
+        Expr::Call(c, args) => Expr::Call(c, args.into_iter().map(|a| replace_columns(a, f)).collect()),
         Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
         Expr::ToText(m, a) => Expr::ToText(m, g(a)),
         Expr::FromText(r, a) => Expr::FromText(r, g(a)),

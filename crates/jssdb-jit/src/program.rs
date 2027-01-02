@@ -321,6 +321,7 @@ impl<'a> Lower<'a> {
             }
             Expr::If(..) => return Err("if".into()),
             Expr::DatePart(..) => return Err("part of a date".into()),
+            Expr::Call(f, _) => return Err(f.name().into()),
             Expr::Long(..) => return Err("decimals with more than 18 digits".into()),
             Expr::Zone(..) => return Err("time zones".into()),
             Expr::Concat(..) | Expr::ToText(..) => return Err("making texts".into()),

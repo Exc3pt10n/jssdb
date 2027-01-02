@@ -132,7 +132,7 @@ impl<'p> Uses<'p> {
                 self.expr_of(b, slow);
             }
             Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| self.expr_of(e, slow)),
-            Expr::Long(_, args) => args.iter().for_each(|e| self.expr_of(e, slow)),
+            Expr::Long(_, args) | Expr::Call(_, args) => args.iter().for_each(|e| self.expr_of(e, slow)),
             Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a)
             | Expr::FromText(_, a) | Expr::Round(_, a) => self.expr_of(a, slow),
         }
