@@ -27,6 +27,11 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
   yields at least three times as many rows, judged from up to 16 batches of each side. Probing then marks the build
   rows that found a match. The rows that this decides about, all of a semi or anti join and those without a match of a left
   join, come from the marks in a later stage, which starts once all probing has ended.
+- Which integer keys a build side has is kept as a set with one bit for each integer between the smallest and the largest key
+  (`vectorized/keyset.rs`), if there are not too many gaps. A semi or anti join on one key without a further condition needs nothing else, so
+  neither side gets an index. Before other joins such a set sorts out probe rows without a partner, straight from narrow numbers, if the join
+  looks up at least four times as many rows as it has keys and there are gaps. It pauses for some batches when it lets nearly all rows pass,
+  and is left out if memory is short.
 - `LIKE` on plain text searches the text of a whole batch at once for the longest part of the pattern, and checks only
   the rows where it occurs.
 - A join on text that comes in dictionary codes looks up each string of the dictionary once, not each row.
@@ -42,6 +47,10 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
   span too many magnitudes, or contain NaN or infinity, go to the exact accumulator instead.
 - With more than 64 groups, each float sum is a pair of numbers whose sum is exact, 17 bytes in all. Only sums with more digits than
   a pair holds, and those of NaN or infinity, get an exact accumulator of their own, which takes about 600 bytes.
+- Sums of squared distances from the mean keep the sums of x and x² of each group as integers in a common unit, 80 bytes in all, and need one pass over the rows. Only groups whose
+  values span too many magnitudes, or contain NaN or infinity, get larger sums of their own.
+- For quantiles each worker writes down values with their groups and sorts them by group at the end. Merging workers only links these lists, and
+  each group then looks for its value without sorting the rest.
 - Helper threads start one after another and only while work is left, so that short queries
   do not pay for threads they cannot use.
 - Columns that nothing reads are not gathered.

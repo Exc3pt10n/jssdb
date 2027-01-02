@@ -7,11 +7,13 @@
 
 mod group;
 mod join;
+mod keyset;
 mod pack;
 mod sort;
 mod spill;
 mod states;
 mod stream;
+mod values;
 mod window;
 
 use crate::workers::spread;
@@ -24,10 +26,13 @@ use jssdb_jqir::{
 use jssdb_storage::{Chunk as StoredChunk, Part, Plain, Room, Spool};
 use jssdb_storage::{Column, ColumnData, Database, Decimals, Dictionary, Narrow, Streamed, each_width, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
-    BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Reading, Result, Rounding, Schema, Value, canonical_f64, cmp_f64, to_text,
+    BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Moments, Reading, Result, Rounding, Schema, Value, WideMoments, canonical_f64,
+    cmp_f64, to_text,
 };
 use join::JoinTable;
+use keyset::KeySet;
 use sort::Top;
+use values::Values;
 use stream::{Input, Window};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,7 +52,7 @@ pub enum SimdLevel {
 impl SimdLevel {
     pub fn detect() -> Self {
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") && std::is_x86_feature_detected!("fma") {
             return SimdLevel::Avx2;
         }
         SimdLevel::Portable
@@ -111,10 +116,10 @@ enum Data<'a> {
     Flat(Arc<Flat>, usize),
     /// Text as codes into a sorted dictionary.
     Dict(Cow<'a, [u32]>, &'a Dictionary),
-    /// Rows of a narrow table column from the given one on. Only in the columns of a `Batch`:
+    /// Rows of a narrow table column, or of a piece of one, from the given one on. Only in the columns of a `Batch`:
     /// `Vector::settle` decodes them, and what reads few rows takes them from here.
-    NarrowI64(&'a Narrow, usize),
-    NarrowF64(&'a Decimals, usize),
+    NarrowI64(Cow<'a, Narrow>, usize),
+    NarrowF64(Cow<'a, Decimals>, usize),
     ConstI64(i64),
     ConstF64(f64),
     ConstStr(&'a str),
@@ -259,8 +264,8 @@ fn read_column(c: &Column, start: usize, len: usize) -> Vector<'_> {
     let data = match c.data() {
         ColumnData::Int64(d) => Data::I64(d[start..start + len].into()),
         ColumnData::Float64(d) => Data::F64(d[start..start + len].into()),
-        ColumnData::NarrowInt64(n) => Data::NarrowI64(n, start),
-        ColumnData::NarrowFloat64(d) => Data::NarrowF64(d, start),
+        ColumnData::NarrowInt64(n) => Data::NarrowI64(Cow::Borrowed(n), start),
+        ColumnData::NarrowFloat64(d) => Data::NarrowF64(Cow::Borrowed(d), start),
         ColumnData::Bool(b) => Data::Bool(b[words.clone()].into()),
         ColumnData::Utf8 { offsets, bytes } => Data::Texts(&offsets[start..=start + len], bytes),
         ColumnData::Dictionary { codes, dictionary } => {
@@ -1116,6 +1121,8 @@ enum Op<'a> {
     Project(Vec<Option<&'a Expr>>),
     /// Shared, since several inputs of a union may probe the same table.
     Probe(Arc<JoinTable<'a>>),
+    /// Keep the rows whose key in a column is in the set (`true`) or not in it: a semi or anti join.
+    Among(Arc<KeySet<'a>>, usize, bool),
 }
 
 /// Might any value within `[lo, hi]` satisfy `value op c`?
@@ -1350,7 +1357,11 @@ impl<'a> Pipeline<'a> {
                 self.apply(at + 1, b, o, cancel, sink)
             }
             // One batch can match any number of rows, so check per batch of output.
+            Op::Among(set, column, found) => if set.keep(&mut b, *column, *found) { self.apply(at + 1, b, o, cancel, sink) } else { Ok(()) },
             Op::Probe(t) => {
+                if !t.thin(&mut b) {
+                    return Ok(());
+                }
                 t.settle_keys(&mut b, o.simd);
                 t.probe(&b, o, &mut |b| {
                     cancel.check()?;
@@ -1642,6 +1653,13 @@ impl<'a> Exec<'a> {
                 on.iter().for_each(|(a, b)| (l[*a], r[*b]) = (true, true));
                 let mut all = self.pipelines(left, &l)?;
                 let build = self.pipelines(right, &r)?;
+                if let (JoinKind::Semi | JoinKind::Anti, None, [(a, b)]) = (kind, condition, &on[..])
+                    && let Some(set) = self.keys_of(right, *b, &build, self.input_rows(&all))?
+                {
+                    let set = Arc::new(set);
+                    all.iter_mut().for_each(|p| p.ops.push(Op::Among(set.clone(), *a, *kind == JoinKind::Semi)));
+                    return Ok(all);
+                }
                 if self.spill && !on.is_empty() {
                     let sides = (keep(&lt, &l), keep(&rt, &r));
                     return self.rejoin((*kind, condition.as_ref()), on, (all, build), sides, (probe_types, build_types));
@@ -1902,6 +1920,9 @@ struct Totals<'a> {
     states: Vec<Total>,
     simd: SimdLevel,
     scratch: Vec<f64>,
+    cancel: &'a Cancel,
+    /// Of `values`.
+    held: Held<'a>,
 }
 
 struct Total {
@@ -1910,21 +1931,26 @@ struct Total {
     bins: Option<BinnedSum>,
     exact: ExactSum,
     best: Value,
+    squares: (Moments, Option<Box<WideMoments>>),
+    values: Option<Values>,
 }
 
 impl<'a> Totals<'a> {
-    fn new(aggs: &'a [Aggregate], floats: &[bool], simd: SimdLevel) -> Self {
+    fn new(aggs: &'a [Aggregate], floats: &[bool], simd: SimdLevel, cancel: &'a Cancel, memory: &'a Memory) -> Self {
         let state = |(a, float): (&Aggregate, &bool)| Total {
             rows: 0,
             int: 0,
             bins: (*float && a.func == AggFunc::Sum).then(BinnedSum::default),
             exact: ExactSum::new(),
             best: Value::Null,
+            squares: Default::default(),
+            values: if let AggFunc::Quantile(share) = a.func { Some(Values::new(share, *float, false)) } else { None },
         };
-        Totals { aggs, states: aggs.iter().zip(floats).map(state).collect(), simd, scratch: vec![] }
+        let states = aggs.iter().zip(floats).map(state).collect();
+        Totals { aggs, states, simd, scratch: vec![], cancel, held: memory.nothing() }
     }
 
-    fn finish(self) -> Result<Vec<Value>> {
+    fn finish(mut self) -> Result<Vec<Value>> {
         let one = |(mut s, a): (Total, &Aggregate)| {
             Ok(match a.func {
                 AggFunc::Count => Value::Int64(s.rows as i64),
@@ -1937,6 +1963,14 @@ impl<'a> Totals<'a> {
                     }
                     None => Value::Int64(i64::try_from(s.int).map_err(|_| Error::Overflow)?),
                 },
+                AggFunc::Squares => {
+                    let all = s.squares.1.as_mut().map(|all| {
+                        all.merge_narrow(&s.squares.0);
+                        all.finish()
+                    });
+                    all.unwrap_or_else(|| s.squares.0.finish()).map_or(Value::Null, Value::Float64)
+                }
+                AggFunc::Quantile(_) => s.values.expect("made for it").finish(&mut self.held, self.cancel)?.value(0),
             })
         };
         self.states.into_iter().zip(self.aggs).map(one).collect()
@@ -1964,6 +1998,26 @@ impl<'a> Partial<'a> for Totals<'a> {
                 }
                 (AggFunc::Sum, Data::ConstF64(c)) => (0..n).for_each(|_| s.exact.add(*c)),
                 (AggFunc::Sum, _) => unreachable!("validated aggregate"),
+                (AggFunc::Squares, d) => {
+                    let (small, large) = &mut s.squares;
+                    let mut add = |x: f64| {
+                        if !small.add(x) {
+                            large.get_or_insert_default().add(x);
+                        }
+                    };
+                    match d {
+                        Data::I64(d) => k::for_each_set(&live, |i| small.add_int(d[i])),
+                        Data::ConstI64(c) => (0..n).for_each(|_| small.add_int(*c)),
+                        Data::F64(d) => k::for_each_set(&live, |i| add(d[i])),
+                        Data::ConstF64(c) => (0..n).for_each(|_| add(*c)),
+                        _ => unreachable!("validated aggregate"),
+                    }
+                }
+                (AggFunc::Quantile(_), d) => {
+                    let values = s.values.as_mut().expect("made for it");
+                    values.reserve(n as usize, &mut self.held)?;
+                    values.update(d, &live, &[]);
+                }
                 (f, Data::I64(d)) => {
                     let row = extreme_row(&live, f, |i| d[i]);
                     row.into_iter().for_each(|i| improve(&mut s.best, f, &v, i));
@@ -1989,7 +2043,17 @@ impl Totals<'_> {
             }
             s.exact.merge(&o.exact);
             merge_best(&mut s.best, a.func, o.best);
+            if !s.squares.0.merge(&o.squares.0) {
+                s.squares.1.get_or_insert_default().merge_narrow(&o.squares.0);
+            }
+            if let Some(o) = o.squares.1 {
+                s.squares.1.get_or_insert_default().merge(&o);
+            }
+            if let (Some(s), Some(o)) = (&mut s.values, o.values) {
+                s.join(o);
+            }
         }
+        self.held.join(other.held);
     }
 }
 

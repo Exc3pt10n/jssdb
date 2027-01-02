@@ -6,10 +6,12 @@ mod cancel;
 pub mod decimal;
 pub mod long;
 mod exact_sum;
+mod moments;
 pub mod time;
 pub mod zone;
 pub use cancel::Cancel;
 pub use exact_sum::{BinnedSum, ExactSum};
+pub use moments::{Moments, WideMoments};
 
 use std::borrow::Cow;
 use std::cmp::Ordering;

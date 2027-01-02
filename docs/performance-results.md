@@ -511,6 +511,21 @@ What is left of the three sums: about 22 % unpacking, 11 % copying and reading, 
 the narrow ones of loaded columns. Writing the sums more tightly was tried and changed nothing. To catch up, batches would have to refer to pieces with narrow numbers
 instead of copies with 8 bytes each. That touches how batches are built and every operator that reads them.
 
+### Pieces as narrow numbers
+
+2 January 2027, same data and limits, another machine of the same kind. Warm, best of three, in seconds. Numbers of up to 32 bits are unpacked eight at a time
+(0.13 instead of 1.5 ns each), stay narrow, and batches share the memory of the piece. Decimals become floats without a division.
+
+| | Before | Now | DuckDB |
+|---|--:|--:|--:|
+| Three sums by region | 0.25 | 0.20 | 0.10 |
+| The same for two regions and large quantities | 0.19 | 0.15 | 0.08 |
+| Sums by year, month and article group (join) | 0.35 | 0.33 | 0.20 |
+| Sums by article group for two countries since a date (two joins) | 0.17 | 0.13 | 0.14 |
+| Quantities by customer and article in one year, the 5 largest | 0.46 | 0.43 | 0.35 |
+| The 5 largest rows | 0.09 | 0.09 | 0.03 |
+| Sum since a date | 0.02 | 0.02 | 0.01 |
+
 ## Averages and float sums of many groups
 
 31 December 2026, a cloud machine with 4 threads. The first three group 10M made-up page views, median of 2 runs, in ms. The last is the query with 2M customers of
@@ -527,6 +542,29 @@ What was slow is the exact accumulator of about 600 bytes that each group had fo
 
 **Packed keys of up to 128 bits were not built.** The [experiment](experiments/joint-choice.md) had suggested them for these queries. Without the average the first query
 takes 590 to 637 ms, and the prototype of the experiment, which packs both keys into 128 bits, takes 831 to 857 ms on the same machine. For smaller results it is up to 70 ms faster.
+
+## Deviations and quantiles
+
+2 January 2027, a cloud machine with 4 threads, 3M rows of sales with a random group key, medians of 7 runs in ms, all three programs in the same hour.
+
+Before, `STDDEV` and `MEDIAN` were window functions over each group with a grouping above. Now they are aggregates like a sum.
+
+| Query | Before | Now | DuckDB 2.0.1 |
+|---|--:|--:|--:|
+| `STDDEV` of a double, no groups | 103 | 9.0 | 10 |
+| By 500 groups | 471 | 12 | 10 |
+| The same of an integer | 380 | 7.6 | 9 |
+| The same of a decimal | 443 | 7.5 | 16 |
+| By 100,000 groups | 364 | 32 | 31 |
+| By 1M groups | 1039 | 98 | 24 |
+| `MEDIAN`, no groups | 202 | 14 | 80 |
+| By 500 groups | 440 | 18 | 102 |
+| By 100,000 groups | 273 | 33 | 115 |
+| By 1M groups | 203 | 82 | 81 |
+| Three quantiles by 500 groups | 1614 | 57 | 302 |
+
+With a memory limit of 64 MiB all of them run. Before, the median without groups was refused even with 128 MiB.
+DuckDB's `STDDEV` rounds at each row, that of JSSDB is exact up to the last rounding, which is why three rows per group cost more here.
 
 ## Codes for text with many different values
 

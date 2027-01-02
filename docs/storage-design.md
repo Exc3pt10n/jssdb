@@ -329,7 +329,8 @@ well, but panics if that fails.
 - **What does not fit is read in pieces.** `Store::set_room` says how many bytes queries may load, by default half of the memory.
   If a query needs more, `Database::load_within` leaves its largest columns in the file, and the vectorized backend reads those 65,536
   rows at a time, on every thread for itself, and keeps nothing but dictionaries and the zones below. Such a query always reads the
-  file, so it is slower. The other backends are not used for it. Every block is checked when it is read, as usual.
+  file, so it is slower. The other backends are not used for it. Every block is checked when it is read, as usual. Numbers that are packed in up
+  to 4 bytes [become narrow numbers](#narrow-numbers) at once, each piece with a base and a width of its own, and batches share them instead of copying.
 - **Zones of a column in pieces** (the smallest and largest number of every 65,536 rows) are in the index of a compressed column. For a file
   of format version 1, the first query that filters, joins or groups by a number column reads it once completely to find them. They stay in memory until the file is closed.
 - **What a loader has no room for goes to a temporary file** (`Spool`). A value that repeats in all rows is kept once (`Spool::repeat`). The parts of a CSV or Parquet file stay in memory up to two thirds of

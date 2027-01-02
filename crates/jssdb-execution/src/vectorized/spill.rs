@@ -497,7 +497,7 @@ impl<'a> Exec<'a> {
         let _routes = self.memory.hold(4 * first.iter().map(Groups::len).sum::<usize>())?;
         let one = |mut g: Groups<'a>| {
             let keys = g.take_cells(&shape.key_types);
-            g.settle();
+            g.settle()?;
             let routes = g.route(&keys, Router::Hash { partitions: parts })?;
             Ok((g, keys, routes))
         };

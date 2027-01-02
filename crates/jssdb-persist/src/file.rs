@@ -3,6 +3,7 @@
 use crate::dir::{Dir, ReadAt};
 use crate::format::{BLOCK, Bytes, crc32c, damaged, read_array, read_column, read_text};
 use crate::manifest::{Entry, table_file};
+use crate::narrow;
 use crate::piece::{self, Index, Pieces, index_size, pieces};
 use crate::{Error, Result, format, open_existing, within};
 use jssdb_storage::{Column, ColumnData, Dictionary, LoadError, Rows, Source, Table, ZONE_ROWS, Zones, parallel};
@@ -247,6 +248,14 @@ impl TableFile {
         let index = self.index(column)?;
         let (first, last) = (rows.start / ZONE_ROWS, rows.end.div_ceil(ZONE_ROWS).max(rows.start / ZONE_ROWS));
         let start = first * ZONE_ROWS;
+        // Most pieces are wanted as they are. Those of numbers often need not be made wide for that.
+        if last == first + 1 && start == rows.start && rows.len() == ZONE_ROWS.min(self.entry.rows as usize - start) {
+            let (from, to) = (index.ends[first], index.ends[last]);
+            let bytes = self.bytes_at(self.places[column] + from, to - from)?;
+            if let Some((data, validity)) = narrow::piece(field.ty, &bytes, rows.len())? {
+                return Column::piece_from_parts(data, validity, rows.len(), 0..rows.len()).map_err(damaged);
+            }
+        }
         let mut all = Pieces::reusing(field.ty, l.is_encoded())?;
         for i in first..last {
             let (from, to) = (index.ends[i], index.ends[i + 1]);

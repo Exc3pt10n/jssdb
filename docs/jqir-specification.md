@@ -31,6 +31,11 @@ left rows with a match, once each, and an anti join those without; both have onl
 condition may be left out. It refers to the left and then the right columns and is evaluated for all pairs
 with equal keys, so an error in it counts even if another pair matches.
 
+The aggregates are `count`, `sum`, `min`, `max`, `squares` and quantiles. All pass over NULL, and all but `count` are NULL if nothing is left. `("q" squares EXPR)` of an i64 or f64 adds up
+the squared distances of the values from their mean and gives an f64: the exact result, rounded once, and NaN if a value is NaN or infinite. `("m" quantile EXPR PART WHOLE)` gives the first of the
+sorted values up to which at least the share `PART / WHOLE` of them lies, and `quantile-between`, only for an f64, goes that part of the way from the first to the last value and interpolates between
+the two values there. NaN is the largest value. These last three are not window functions.
+
 A window splits its input into partitions of rows that agree in the given columns, NULLs being equal, and sorts each by
 the keys, with ties broken as below. Rows with equal keys are peers. The functions are `row-number`, `rank`,
 `dense-rank`, `(lag COLUMN ROWS)`, `(lead COLUMN ROWS)`, and the aggregates over a column or, for `count`, over nothing.
