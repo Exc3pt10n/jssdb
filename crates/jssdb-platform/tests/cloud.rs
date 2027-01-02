@@ -330,7 +330,7 @@ fn copies_count_once_with_every_model() {
     let f = Folder::s3("copies", &c);
     let model = |more: &str| {
         fs::create_dir_all(f.0.join("tabellen")).unwrap();
-        fs::write(f.0.join("tabellen/u_roh.yaml"), format!("tabelle: u_roh\nart: rohdaten\nquelle: ablage\ndatei: u/jahr=*/*.csv\nfelder:\n  nr: ganzzahl\n{more}")).unwrap();
+        fs::write(f.0.join("tabellen/u_roh.yaml"), format!("tabelle: u_roh\nart: rohdaten\nquelle: ablage\ndatei: u/jahr=*/*.csv\ntrennzeichen: \";\"\nfelder:\n  nr: ganzzahl\n{more}")).unwrap();
     };
     let holds = |want: &[&str]| f.holds("SELECT ladung, COUNT(*) AS n FROM u_roh GROUP BY ladung ORDER BY ladung", want);
     let run = || f.app(&["ausfuehren"]).unwrap();

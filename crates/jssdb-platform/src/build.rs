@@ -902,6 +902,8 @@ fn load_files(
     let mut there: BTreeMap<i64, Option<Delivered>> = BTreeMap::new();
     let mut sums = HashSet::new();
     // Deliveries that say the same as another one now, for example because the year from the name is no column any more.
+    // Only those from the cloud, where copies are common, become one. Of those in the project nobody loses rows that way.
+    let from_cloud = matches!(depot, Depot::Cloud(_));
     let mut twice = HashSet::new();
     for file in files {
         let mut d = depot.deliver(t, file)?;
@@ -917,7 +919,7 @@ fn load_files(
         let same = same.or_else(|| if same_model || !t.part.told { None } else { with_fewer_sheets(&d, t, &by_sum).filter(|n| !there.contains_key(n)) });
         if let Some(number) = same {
             d.leave();
-            if !same_model && !is_new {
+            if from_cloud && !same_model && !is_new {
                 if !there.contains_key(&number) {
                     twice.insert(number);
                 }
