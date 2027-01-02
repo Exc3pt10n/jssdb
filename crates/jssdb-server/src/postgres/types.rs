@@ -2,7 +2,7 @@
 
 use super::wire::{Problem, Res, fail};
 use jssdb_sql::ParamType;
-use jssdb_types::{DataType, Field, Meaning, Value, decimal, time};
+use jssdb_types::{DataType, Field, Meaning, Value, decimal, long, time};
 
 pub const BOOL: u32 = 16;
 pub const INT8: u32 = 20;
@@ -32,8 +32,15 @@ pub fn oid((ty, meaning): ParamType) -> u32 {
         (DataType::Int64, Meaning::Instant) => TIMESTAMPTZ,
         (DataType::Int64, Meaning::Decimal(_)) => NUMERIC,
         (DataType::Float64, _) => FLOAT8,
+        (DataType::Utf8, Meaning::Long(_)) => NUMERIC,
         (DataType::Utf8, _) => TEXT,
+        (DataType::Int64, Meaning::Long(_)) => unreachable!("only texts are long decimals"),
     }
+}
+
+/// What a modifier says about a decimal.
+fn digits(most: u8, places: u8) -> i32 {
+    (i32::from(most) << 16 | i32::from(places)) + 4
 }
 
 /// Bytes of a value, or -1 if that varies, and the digits and decimal places of a decimal.
@@ -43,7 +50,8 @@ pub fn size(f: &Field) -> (i16, i32) {
         DATE => (4, -1),
         INT8 | FLOAT8 | TIMESTAMP | TIMESTAMPTZ => (8, -1),
         _ => match f.meaning {
-            Meaning::Decimal(places) => (-1, (i32::from(decimal::MAX_SCALE) << 16 | i32::from(places)) + 4),
+            Meaning::Decimal(places) => (-1, digits(decimal::MAX_SCALE, places)),
+            Meaning::Long(places) => (-1, digits(long::MAX_DIGITS, places)),
             _ => (-1, -1),
         },
     }
@@ -75,10 +83,18 @@ pub fn write(out: &mut Vec<u8>, f: &Field, v: &Value, oid: u32, binary: bool) ->
         (Value::Int64(v), Meaning::Decimal(places)) if oid == FLOAT8 => {
             Value::Float64(*v as f64 / decimal::power(places) as f64)
         }
+        (Value::Utf8(s), Meaning::Long(places)) if oid == FLOAT8 => {
+            Value::Float64(long::to_f64(long::value(s).map_err(|e| Problem::new("XX001", e.to_string()))?, places))
+        }
         _ => v.clone(),
     };
     match v {
         Value::Null => return Ok(false),
+        Value::Utf8(s) if matches!(f.meaning, Meaning::Long(_)) => {
+            let Meaning::Long(places) = f.meaning else { unreachable!("just matched") };
+            let text = long::show(s, places);
+            if binary && oid == NUMERIC { write_numeric(out, &text) } else { out.extend(text.as_bytes()) }
+        }
         Value::Bool(b) if binary => out.push((*b).into()),
         Value::Bool(b) => out.push(if *b { b't' } else { b'f' }),
         Value::Utf8(s) => {
@@ -101,6 +117,7 @@ pub fn write(out: &mut Vec<u8>, f: &Field, v: &Value, oid: u32, binary: bool) ->
             (Meaning::Decimal(places), true) => write_numeric(out, &decimal::format(*v, places)),
             (Meaning::Date, false) => out.extend(era(*v, time::format_date).as_bytes()),
             (Meaning::Timestamp, false) => out.extend(era(*v, time::format_timestamp).as_bytes()),
+            (Meaning::Long(_), _) => unreachable!("only texts are long decimals"),
             (Meaning::Instant, false) => out.extend(era(*v, time::format_instant).as_bytes()),
             (Meaning::Date, true) => match v.checked_sub(TO_2000).and_then(|v| i32::try_from(v).ok()) {
                 Some(v) => out.extend(v.to_be_bytes()),
@@ -173,7 +190,7 @@ fn read_numeric(b: &[u8]) -> Option<String> {
         return None;
     }
     // More cannot fit anyway, and the numbers could be anything.
-    if !(-8..=8).contains(&weight) || n > 16 || places > 64 {
+    if !(-10..=10).contains(&weight) || n > 20 || places > 80 {
         return None;
     }
     let groups: Vec<u16> = (0..n).map(|_| word().filter(|g| *g < 10_000)).collect::<Option<_>>()?;
@@ -198,9 +215,15 @@ fn read_numeric(b: &[u8]) -> Option<String> {
 fn number(s: &str) -> Option<(ParamType, Value)> {
     let digits = s.split_once('.').map_or(0, |(_, f)| f.len());
     let needed = s.split_once('.').map_or(0, |(_, f)| f.trim_end_matches('0').len());
-    (needed..=digits.min(decimal::MAX_SCALE.into())).rev().find_map(|places| {
+    let short = (needed..=digits.min(decimal::MAX_SCALE.into())).rev().find_map(|places| {
         let places = u8::try_from(places).ok()?;
         Some(((DataType::Int64, Meaning::Decimal(places)), Value::Int64(decimal::parse(s, places)?)))
+    });
+    short.or_else(|| {
+        (needed..=digits.min(long::MAX_DIGITS.into())).rev().find_map(|places| {
+            let places = u8::try_from(places).ok()?;
+            Some(((DataType::Utf8, Meaning::Long(places)), Value::Utf8(long::encode(long::parse(s, places)?))))
+        })
     })
 }
 
@@ -232,6 +255,8 @@ fn zone(s: &str) -> Option<i64> {
 pub fn read(b: &[u8], ty: ParamType, oid: u32, binary: bool) -> Res<(ParamType, Value)> {
     let bad = || Problem::new(if binary { "22P03" } else { "22P02" }, format!("a parameter is no valid {}", ty.1.type_name(ty.0)));
     let int = |v: i64| (ty, Value::Int64(v));
+    // A long decimal is read like any other.
+    let ty = if matches!(ty.1, Meaning::Long(_)) { (DataType::Int64, Meaning::Decimal(0)) } else { ty };
     if ty.0 == DataType::Utf8 {
         let s = std::str::from_utf8(b).map_err(|_| Problem::new("22021", "text that is not UTF-8"))?;
         return Ok((ty, Value::Utf8(s.into())));
@@ -246,7 +271,7 @@ pub fn read(b: &[u8], ty: ParamType, oid: u32, binary: bool) -> Res<(ParamType, 
             },
             (DataType::Float64, _) => s.parse().ok().map(|v| (ty, Value::Float64(v))),
             (_, Meaning::Plain) => s.parse().ok().map(int),
-            (_, Meaning::Decimal(_)) => number(s),
+            (_, Meaning::Decimal(_) | Meaning::Long(_)) => number(s),
             (_, Meaning::Date) => s.get(..10).filter(|_| s.len() == 10 || time::parse_timestamp(without_zone(s)).is_some())
                 .and_then(time::parse_date).map(int),
             (_, Meaning::Timestamp | Meaning::Instant) => {
@@ -275,7 +300,7 @@ pub fn read(b: &[u8], ty: ParamType, oid: u32, binary: bool) -> Res<(ParamType, 
         }
         .map(|v| (ty, Value::Float64(v))),
         (_, Meaning::Plain) => whole().map(int),
-        (_, Meaning::Decimal(_)) => read_numeric(b).and_then(|s| number(&s)),
+        (_, Meaning::Decimal(_) | Meaning::Long(_)) => read_numeric(b).and_then(|s| number(&s)),
         (_, Meaning::Date) if b.len() == 4 => whole().map(|v| int(v + TO_2000)),
         (_, Meaning::Date) => None,
         (_, Meaning::Timestamp | Meaning::Instant) if b.len() == 8 => {
@@ -308,7 +333,7 @@ mod tests {
     #[test]
     fn decimals_in_binary() {
         for s in ["0", "0.00", "1", "-1", "9999", "10000", "0.0001", "0.00010", "-12345678.90", "100000000", "1234.5678",
-            "9223372036854775807", "-9.223372036854775808", "0.000000000000000001", "10.05", "120000.5"] {
+            "9223372036854775807", "99999999999999999999999999999999999999", "-1234567890123456789.0123456789012345678", "0.00000000000000000000000000000000000001", "-9.223372036854775808", "0.000000000000000001", "10.05", "120000.5"] {
             let mut b = vec![];
             write_numeric(&mut b, s);
             assert_eq!(show(read(&b, DEC, NUMERIC, true).unwrap()), s, "{b:?}");
@@ -319,12 +344,13 @@ mod tests {
         write_numeric(&mut b, "12345.670");
         assert_eq!(b, [0, 3, 0, 1, 0, 0, 0, 3, 0, 1, 9, 41, 26, 44]);
         for bad in [&[][..], &[0, 1], &[0, 0, 0, 0, 0xC0, 0, 0, 0], &[0, 1, 0, 0, 0, 0, 0, 0], &[0, 1, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF],
-            &[0, 1, 0x7F, 0xFF, 0, 0, 0, 0, 0, 1], &[0, 1, 0x80, 0, 0, 0, 0, 0, 0, 1], &[0, 1, 0, 8, 0, 0, 0, 0, 0, 1]] {
+            &[0, 1, 0x7F, 0xFF, 0, 0, 0, 0, 0, 1], &[0, 1, 0x80, 0, 0, 0, 0, 0, 0, 1], &[0, 1, 0, 10, 0, 0, 0, 0, 0, 1]] {
             assert!(read(bad, DEC, NUMERIC, true).is_err(), "{bad:?}");
         }
         // Zeros that do not fit are left out, digits are not.
         assert_eq!(show(read(b"1234567890.0000000000", DEC, NUMERIC, false).unwrap()), "1234567890.000000000");
-        assert!(read(b"1234567890.0000000001", DEC, NUMERIC, false).is_err());
+        assert_eq!(show(read(b"1234567890.0000000001", DEC, NUMERIC, false).unwrap()), "1234567890.0000000001");
+        assert!(read(&[b'9'; 39], DEC, NUMERIC, false).is_err());
     }
 
     #[test]

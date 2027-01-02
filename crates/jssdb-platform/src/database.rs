@@ -2,7 +2,7 @@
 //! through here, so that another database could take its place.
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute_with};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CmpOp, Expr, FrameFunc, JoinKind, Node, TextFn, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CmpOp, Expr, FrameFunc, JoinKind, LongFn, Node, TextFn, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
 use jssdb_optimizer::Planner;
 use jssdb_sql::{Content, SqlError, Statement};
 use jssdb_storage::{Database, Room, Table};
@@ -210,6 +210,16 @@ impl<'a> Sharer<'a> {
                 // A product of two figures is another one, but one with a fixed number is the same in another unit.
                 if sum || a == Made::default() || b == Made::default() { a.with(b) } else { a.with(b).changed() }
             }
+            // As the same with fewer digits above.
+            Expr::Long(LongFn::Add | LongFn::Sub | LongFn::Mul, args) => {
+                let (a, b) = (self.of(&args[0], from), self.of(&args[1], from));
+                let sum = !matches!(e, Expr::Long(LongFn::Mul, _));
+                if sum {
+                    self.meet(&a, &b);
+                }
+                if sum || a == Made::default() || b == Made::default() { a.with(b) } else { a.with(b).changed() }
+            }
+            Expr::Long(_, args) => args.iter().map(|a| self.of(a, from)).reduce(Made::with).unwrap_or_default(),
             Expr::Compare(_, a, b) => {
                 let (a, b) = (self.of(a, from), self.of(b, from));
                 self.meet(&a, &b);
@@ -348,6 +358,12 @@ impl<'a> Tracer<'a> {
                 let both = &self.of(a, from) | &self.of(b, from);
                 self.looks.inside.extend(both);
             }
+            Expr::Long(f, args) => {
+                let all: Vec<Places> = args.iter().map(|a| self.of(a, from)).collect();
+                if matches!(f, LongFn::Add | LongFn::Sub | LongFn::Mul | LongFn::Down(_)) {
+                    self.looks.inside.extend(all.into_iter().flatten());
+                }
+            }
             // Zeros in front and digits that become a number do not depend on which digits these are.
             Expr::Text(TextFn::Pad { .. }, a) => drop(self.of(a, from)),
             Expr::FromText(r, a) if r.ty == DataType::Int64 && r.meaning == Meaning::Plain => drop(self.of(a, from)),
@@ -440,6 +456,7 @@ fn of(e: &Expr, from: &[Places]) -> Places {
         Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => of(a, from),
         Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => &of(a, from) | &of(b, from),
         Expr::If(a, b, c) => &(&of(a, from) | &of(b, from)) | &of(c, from),
+        Expr::Long(_, args) => args.iter().flat_map(|a| of(a, from)).collect(),
     }
 }
 

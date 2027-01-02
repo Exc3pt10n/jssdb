@@ -425,3 +425,14 @@ fn rules_are_checked_again_with_what_others_have_stored() {
     assert_eq!(b.sql("DELETE FROM p WHERE id = 2"), ["DONE 1 deleted"]);
     assert_error(&a.sql("COMMIT"), "conflict");
 }
+
+#[test]
+fn types_of_their_own_are_shown_as_what_they_mean() {
+    let s = start(&disk(), Options::default());
+    let mut a = Client::new(&s);
+    assert_eq!(a.sql("CREATE TABLE new (l DECIMAL(38,2), at TIMESTAMPTZ, s TEXT)"), ["DONE 0 created"]);
+    assert_eq!(a.sql("INSERT INTO new VALUES (-12345678901234567890.5, '2027-07-01 12:00+02', 'V'), (5, NULL, NULL)"), ["DONE 2 inserted"]);
+    assert_eq!(a.sql("SELECT * FROM new ORDER BY l"), [
+        "COLUMNS l:decimal(38,2)?\tat:timestamptz?\ts:utf8?", "ROW -12345678901234567890.50\t2027-07-01 10:00:00+00\tV", "ROW 5.00\t\\N\t\\N", "END 2 ordered",
+    ]);
+}

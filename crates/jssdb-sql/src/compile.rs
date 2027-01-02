@@ -1,10 +1,10 @@
 use crate::parser::{Ast, Directions, Distance, Edge, Func, Input, Item, Join, Kind, Order, Recursive, Select, Share, Source, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, ZoneFn, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, LongFn, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, ZoneFn, build};
 use crate::lexer::lex;
 use crate::params::Inferred;
 use crate::types::{Step, Type, Unit};
-use jssdb_types::{Reading, Rounding, Value, View, decimal, time};
+use jssdb_types::{Reading, Rounding, Value, View, decimal, long, time};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -228,6 +228,7 @@ fn node_weight(n: &Node) -> usize {
             Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => expr(a),
             Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => expr(a) + expr(b),
             Expr::If(c, a, b) => expr(c) + expr(a) + expr(b),
+            Expr::Long(_, args) => args.iter().map(expr).sum(),
         }
     }
     let named = |es: &[(String, Expr)]| es.iter().map(|(n, e)| 1 + n.len() / 64 + expr(e)).sum::<usize>();
@@ -339,6 +340,7 @@ fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
         Expr::Text(t, a) => Expr::Text(t, g(a)),
         Expr::DatePart(p, a) => Expr::DatePart(p, g(a)),
         Expr::Zone(z, a) => Expr::Zone(z, g(a)),
+        Expr::Long(w, args) => Expr::Long(w, args.into_iter().map(|a| replace_columns(a, f)).collect()),
         Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
         Expr::ToText(m, a) => Expr::ToText(m, g(a)),
         Expr::FromText(r, a) => Expr::FromText(r, g(a)),
@@ -1153,7 +1155,7 @@ impl Compiler<'_> {
                 Type::Bool => build::boolean(false),
                 Type::Int64 | Type::Date | Type::Timestamp | Type::Instant | Type::Decimal(_) => build::int(0),
                 Type::Float64 => build::float(0.0),
-                Type::Utf8 => build::text(""),
+                Type::Utf8 | Type::Long(_) => build::text(""),
             };
             on.push(build::is_null(build::col(i)));
             on.push(build::if_else(build::is_null(build::col(i)), zero, build::col(i)));
@@ -1391,7 +1393,7 @@ impl Compiler<'_> {
                 let (l, r) = if swapped { (b, a) } else { (a, b) };
                 let mut ctx = Context::Rows { scope, tables: c.tables, clause: c.clause };
                 let (l, r) = (self.bind(l, &mut ctx)?, self.bind(r, &mut ctx)?);
-                let (l, r, _) = unify(c.ast.pos, l, r)?;
+                let (l, r, _) = comparable(c.ast.pos, l, r)?;
                 on.push((
                     index(l.expr, left_names.len(), &mut left_extra),
                     index(r.expr, right_names.len(), &mut right_extra),
@@ -1598,7 +1600,7 @@ impl Compiler<'_> {
         let context = |scope| Context::Rows { scope, tables: scope.tables.len(), clause: "WHERE" };
         let (first, second) = if swapped { (scope, parent) } else { (parent, scope) };
         let (x, y) = (self.bind(x, &mut context(first))?, self.bind(y, &mut context(second))?);
-        let (x, y, _) = unify(a.pos, x, y)?;
+        let (x, y, _) = comparable(a.pos, x, y)?;
         Ok(Some(if swapped { (y, x) } else { (x, y) }))
     }
 
@@ -1692,7 +1694,7 @@ impl Compiler<'_> {
         let mut counts = None;
         if let (Some(x), Some(y)) = (x, y) {
             let x = self.bind(x, &mut Context::Rows { scope: outer, tables: outer.tables.len(), clause: "WHERE" })?;
-            let (x, y, _) = unify(pos, x, y)?;
+            let (x, y, _) = comparable(pos, x, y)?;
             let certain = !negated || never_null(&x, outer) && never_null(&y, &scope);
             if !certain && !(pairs.is_empty() && others.is_empty()) {
                 self.copies(pos, &x, 2)?;
@@ -2029,6 +2031,7 @@ impl Compiler<'_> {
                     Some(Type::Float64) if constant(&x.expr).is_none() => {
                         Bound { expr: build::round(Rounding::Places(*places), x.expr), size: x.size + 1, param: None, ..x }
                     }
+                    Some(Type::Long(_)) => self.cast(pos, x, Type::Long(*places))?,
                     None | Some(Type::Int64 | Type::Float64 | Type::Decimal(_)) => self.cast(pos, x, Type::Decimal(*places))?,
                     Some(t) => return semantic(pos, format!("ROUND needs a number, found {t}")),
                 }
@@ -2261,7 +2264,8 @@ impl Compiler<'_> {
         let text = x.ty == Some(Type::Utf8) && to != Type::Utf8;
         let loses = match (x.ty, to) {
             (Some(Type::Float64), Type::Decimal(to)) => rescaled(&x, to).is_none(),
-            (Some(Type::Float64 | Type::Decimal(_)), Type::Int64) => true,
+            (Some(Type::Float64), Type::Long(to)) => as_decimal(&x).is_none_or(|(_, scale)| scale > to),
+            (Some(Type::Float64 | Type::Decimal(_) | Type::Long(_)), Type::Int64) => true,
             _ => false,
         };
         if let (true, Some(from)) = (loses, x.ty) {
@@ -2293,7 +2297,18 @@ impl Compiler<'_> {
         Ok(match (x.ty, to) {
             (None, to) => x.adopt(to),
             (Some(from), to) if from == to => x,
-            (Some(Type::Int64 | Type::Decimal(_)), Type::Float64) => to_f64(x),
+            (Some(Type::Int64 | Type::Decimal(_) | Type::Long(_)), Type::Float64) => to_f64(x),
+            (Some(Type::Float64), Type::Long(to)) if as_decimal(&x).is_none() => wide(LongFn::FromF64(to), vec![x], Type::Long(to)),
+            (Some(Type::Int64 | Type::Float64 | Type::Decimal(_) | Type::Long(_)), Type::Long(to)) => {
+                let (x, from) = as_long(x).expect("an exact number");
+                places(x, from, to)
+            }
+            (Some(Type::Long(from)), Type::Decimal(to)) => wide(LongFn::ToI64, vec![places(x, from, to)], Type::Decimal(to)),
+            (Some(Type::Long(from)), Type::Int64) => wide(LongFn::ToI64, vec![places(x, from, 0)], Type::Int64),
+            (Some(Type::Utf8), Type::Long(to)) => match &x.expr {
+                Expr::Literal(_, Value::Utf8(s)) if let Some(v) = long::parse_rounded(s.trim_matches(' '), to) => long_literal(v, to),
+                _ => from_text(x, Type::Long(to), true),
+            },
             (Some(from), Type::Decimal(to)) => match (rescaled(&x, to), from) {
                 (Some(x), _) => x,
                 (None, Type::Int64) => rescale(pos, x, 0, to)?,
@@ -2400,7 +2415,10 @@ impl Compiler<'_> {
                 Ok(add(func, vec![to_f64(x).expr], Type::Float64))
             }
             Func::Spread { sample, root } => {
-                let x = bound.remove(0);
+                let x = match bound.remove(0) {
+                    x if is_long(&x) => to_f64(x),
+                    x => x,
+                };
                 let places = match x.ty {
                     Some(Type::Int64 | Type::Float64) => 0,
                     Some(Type::Decimal(places)) => places,
@@ -2454,12 +2472,25 @@ impl Compiler<'_> {
         add: &mut dyn FnMut(Func, Option<Expr>, Type) -> Bound,
     ) -> Res<Bound> {
         let numeric = |b: &Bound| match b.ty {
-            Some(t) if !matches!(t, Type::Int64 | Type::Float64 | Type::Decimal(_)) => {
+            Some(t) if !matches!(t, Type::Int64 | Type::Float64 | Type::Decimal(_) | Type::Long(_)) => {
                 semantic(pos, format!("cannot sum or average {t}"))
             }
             _ => Ok(()),
         };
         Ok(match (func, arg) {
+            (Func::AvgDistinct | Func::Distinct(AggFunc::Sum), Some(Bound { ty: Some(Type::Long(_)), .. })) => {
+                return unsupported(pos, "SUM and AVG with DISTINCT of decimals with more than 18 digits; write SELECT DISTINCT in a subquery");
+            }
+            (Func::Plain(AggFunc::Sum), Some(x)) if let Some(ty @ Type::Long(_)) = x.ty => {
+                self.copies(pos, &x, 4)?;
+                let part = |n| add(Func::Plain(AggFunc::Sum), Some(build::long(LongFn::Part(n), vec![x.expr.clone()])), Type::Int64);
+                wide(LongFn::Join, [0, 1, 2, 3].map(part).into(), ty)
+            }
+            (Func::Avg, Some(x)) if matches!(x.ty, Some(Type::Long(_))) => {
+                let count = add(Func::Plain(AggFunc::Count), Some(x.expr.clone()), Type::Int64);
+                let sum = self.aggregate_of(pos, Func::Plain(AggFunc::Sum), Some(x), add)?;
+                arith(pos, ArithOp::Div, to_f64(sum), to_f64(count))?
+            }
             (Func::Avg | Func::AvgDistinct, Some(x)) => {
                 numeric(&x)?;
                 self.copies(pos, &x, 2)?;
@@ -2735,7 +2766,7 @@ fn scale_up(v: i64, places: u8) -> Option<i64> {
 /// A constant or text literal as a decimal of this scale, if it is one exactly.
 fn rescaled(b: &Bound, to: u8) -> Option<Bound> {
     let v = match (&b.expr, b.ty) {
-        (Expr::Literal(_, Value::Utf8(s)), _) => decimal::parse(s, to)?,
+        (Expr::Literal(_, Value::Utf8(s)), Some(Type::Utf8)) => decimal::parse(s, to)?,
         (e, Some(Type::Int64 | Type::Float64)) => {
             let (v, scale) = constant(e)?;
             scale_up(v, to.checked_sub(scale)?)?
@@ -2789,7 +2820,71 @@ fn is_decimal(b: &Bound) -> bool {
 }
 
 fn is_number(b: &Bound) -> bool {
-    matches!(b.ty, Some(Type::Int64 | Type::Float64 | Type::Decimal(_)))
+    matches!(b.ty, Some(Type::Int64 | Type::Float64 | Type::Decimal(_) | Type::Long(_)))
+}
+
+fn is_long(b: &Bound) -> bool {
+    matches!(b.ty, Some(Type::Long(_)))
+}
+
+fn long_literal(v: i128, scale: u8) -> Bound {
+    Bound { ty: Some(Type::Long(scale)), ..literal(Value::Utf8(long::encode(v))) }
+}
+
+/// Computed at once if the operands are constants. What fails then fails only if a row needs it.
+fn wide(f: LongFn, args: Vec<Bound>, ty: Type) -> Bound {
+    let known = args.iter().map(|a| if let Expr::Literal(_, v) = &a.expr { Some(v.clone()) } else { None }).collect::<Option<Vec<_>>>();
+    match known.map(|v| f.apply(&v)) {
+        Some(Ok(Value::Null)) => Bound { expr: null(ty), ty: Some(ty), ..literal(Value::Null) },
+        Some(Ok(v)) => Bound { ty: Some(ty), ..literal(v) },
+        _ => {
+            let size = 1 + args.iter().map(|a| a.size).sum::<usize>();
+            Bound { expr: build::long(f, args.into_iter().map(|a| a.expr).collect()), ty: Some(ty), fallible: true, size, param: None }
+        }
+    }
+}
+
+/// A number as a decimal with up to 38 digits, and its scale. `None` for an f64 that is not an exact constant.
+fn as_long(b: Bound) -> Option<(Bound, u8)> {
+    if let Some(Type::Long(scale)) = b.ty {
+        return Some((b, scale));
+    }
+    let (x, scale) = as_decimal(&b)?;
+    Some((wide(LongFn::Of, vec![Bound { ty: Some(Type::Int64), ..x }], Type::Long(scale)), scale))
+}
+
+/// A long decimal of the scale `from` with another one.
+fn places(b: Bound, from: u8, to: u8) -> Bound {
+    match from.cmp(&to) {
+        std::cmp::Ordering::Less => wide(LongFn::Up(to - from), vec![b], Type::Long(to)),
+        std::cmp::Ordering::Equal => b,
+        std::cmp::Ordering::Greater => wide(LongFn::Down(from - to), vec![b], Type::Long(to)),
+    }
+}
+
+/// Two numbers, one of them a long decimal, as such ones with the larger scale, or as f64 if one is an f64.
+fn unify_longs(a: Bound, b: Bound) -> (Bound, Bound, Type) {
+    match (as_long(a.clone()), as_long(b.clone())) {
+        (Some((x, i)), Some((y, j))) => {
+            let to = i.max(j);
+            (places(x, i, to), places(y, j, to), Type::Long(to))
+        }
+        _ => (to_f64(a), to_f64(b), Type::Float64),
+    }
+}
+
+/// A product of decimals that may have more than 18 digits.
+fn long_product(at: usize, a: Bound, b: Bound) -> Res<Bound> {
+    let constant = [&a, &b].iter().any(|x| matches!(x.expr, Expr::Literal(..)));
+    let (Some((x, i)), Some((y, j))) = (as_long(a.clone()), as_long(b.clone())) else {
+        return arith(at, ArithOp::Mul, to_f64(a), to_f64(b));
+    };
+    match i + j {
+        scale if scale <= long::MAX_DIGITS => Ok(wide(LongFn::Mul, vec![x, y], Type::Long(scale))),
+        // Someone wrote more digits than can count.
+        _ if constant => arith(at, ArithOp::Mul, to_f64(a), to_f64(b)),
+        scale => unsupported(at, format!("a product with {scale} decimal places; CAST an operand to DOUBLE or to fewer places")),
+    }
 }
 
 /// Two numbers, one of them a decimal, with a common type: a decimal of the larger scale, or
@@ -2811,6 +2906,10 @@ fn unify_decimals(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, Type)> {
 /// The type `unify_decimals` would give to all of these numbers and NULLs at once.
 fn common_decimal(all: &[Bound]) -> Type {
     let typed = all.iter().filter(|b| b.ty.is_some());
+    if all.iter().any(is_long) {
+        let scales = typed.map(|b| as_long(b.clone()).map(|(_, s)| s)).collect::<Option<Vec<_>>>();
+        return scales.map_or(Type::Float64, |s| Type::Long(s.into_iter().max().unwrap_or(0)));
+    }
     let Some(all) = typed.map(as_decimal).collect::<Option<Vec<_>>>() else { return Type::Float64 };
     let scale = all.iter().map(|(_, s)| *s).max().unwrap_or(0);
     let fits = |(b, from): &(Bound, u8)| match &b.expr {
@@ -2830,7 +2929,7 @@ fn scale_decimals(at: usize, op: ArithOp, a: Bound, b: Bound) -> Res<Bound> {
     if op == ArithOp::Mul {
         let scale = i + j;
         if scale > decimal::MAX_SCALE {
-            return unsupported(at, format!("a product with {scale} decimal places; CAST an operand to DOUBLE"));
+            return long_product(at, a, b);
         }
         return Ok(Bound { ty: Some(Type::Decimal(scale)), ..arith(at, op, x, y)? });
     }
@@ -2847,6 +2946,7 @@ fn scale_decimals(at: usize, op: ArithOp, a: Bound, b: Bound) -> Res<Bound> {
 fn to_f64(b: Bound) -> Bound {
     match b.ty {
         Some(Type::Float64) => return b,
+        Some(Type::Long(scale)) => return wide(LongFn::ToF64(scale), vec![b], Type::Float64),
         Some(Type::Decimal(scale)) => {
             let x = to_f64(Bound { ty: Some(Type::Int64), ..b });
             let one = decimal::power(scale) as f64;
@@ -2876,6 +2976,7 @@ fn unify(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, Type)> {
         (Some(Int64), Some(Float64)) => (to_f64(a), b, Float64),
         (Some(Float64), Some(Int64)) => (a, to_f64(b), Float64),
         (Some(x), Some(y)) if x == y => (a, b, x),
+        _ if (is_long(&a) || is_long(&b)) && is_number(&a) && is_number(&b) => unify_longs(a, b),
         _ if (is_decimal(&a) || is_decimal(&b)) && is_number(&a) && is_number(&b) => unify_decimals(at, a, b)?,
         (Some(Date), Some(Timestamp)) => (to_timestamp(at, a)?, b, Timestamp),
         (Some(Timestamp), Some(Date)) => (a, to_timestamp(at, b)?, Timestamp),
@@ -2901,14 +3002,18 @@ fn arith(at: usize, op: ArithOp, a: Bound, b: Bound) -> Res<Bound> {
         (Some(Date | Type::Timestamp | Type::Instant), ArithOp::Sub, Some(Date | Type::Timestamp | Type::Instant)) => {
             return unsupported(at, format!("the difference of two timestamps alone; {}", crate::parser::BETWEEN_TIMES));
         }
+        (_, ArithOp::Mul, _) if (is_long(&a) || is_long(&b)) && is_number(&a) && is_number(&b) => return long_product(at, a, b),
         (_, ArithOp::Mul | ArithOp::Div, _) if (is_decimal(&a) || is_decimal(&b)) && is_number(&a) && is_number(&b) => {
             return scale_decimals(at, op, a, b);
         }
         _ => {}
     }
     let (a, b, ty) = unify(at, a, b)?;
-    if op == ArithOp::Div && matches!(ty, Type::Decimal(_)) {
+    if op == ArithOp::Div && matches!(ty, Type::Decimal(_) | Type::Long(_)) {
         return arith(at, op, to_f64(a), to_f64(b));
+    }
+    if let Type::Long(_) = ty {
+        return Ok(wide(if op == ArithOp::Add { LongFn::Add } else { LongFn::Sub }, vec![a, b], ty));
     }
     if !matches!(ty, Type::Int64 | Type::Float64 | Type::Decimal(_)) {
         return semantic(at, format!("arithmetic on {ty}"));
@@ -2955,15 +3060,25 @@ fn common_type(pos: usize, results: &[Bound]) -> Res<Bound> {
             common = Bound { ty: Some(ty), ..kept };
         }
     }
-    if results.iter().any(is_decimal) {
+    if results.iter().any(|b| is_decimal(b) || is_long(b)) {
         // Pairs do not settle this: one result may need more places than all others.
         common = Bound { expr: build::col(0), ty: Some(common_decimal(results)), fallible: false, size: 1, param: None };
     }
     Ok(common)
 }
 
+/// As `unify`, for values that are only compared: none is too large for the places of the other.
+fn comparable(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, Type)> {
+    if (is_long(&a) || is_long(&b)) && let (Some((x, i)), Some((y, j))) = (is_number(&a).then(|| as_long(a.clone())).flatten(), is_number(&b).then(|| as_long(b.clone())).flatten()) {
+        let to = Type::Long(i.max(j));
+        let up = |x: Bound, by: u8| if by == 0 { x } else { wide(LongFn::UpTo(by), vec![x], to) };
+        return Ok((up(x, j.saturating_sub(i)), up(y, i.saturating_sub(j)), to));
+    }
+    unify(at, a, b)
+}
+
 fn compare(at: usize, op: CmpOp, a: Bound, b: Bound) -> Res<Bound> {
-    let (a, b, _) = unify(at, a, b)?;
+    let (a, b, _) = comparable(at, a, b)?;
     let (fallible, size) = (a.fallible || b.fallible, a.size + b.size + 1);
     Ok(Bound { expr: build::cmp(op, a.expr, b.expr), ty: Some(Type::Bool), fallible, size, param: None })
 }

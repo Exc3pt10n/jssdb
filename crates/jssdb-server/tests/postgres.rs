@@ -742,6 +742,24 @@ fn views() {
 }
 
 #[test]
+fn decimals_with_many_digits() {
+    let s = start("long", Options::default());
+    let mut c = Client::new(&s);
+    assert_eq!(c.sql("CREATE TABLE l (k DECIMAL(38,0) PRIMARY KEY, v DECIMAL(30,2) DEFAULT 12345678901234567890.5 CHECK (v > 0))")[0], "CREATE TABLE");
+    assert_eq!(c.sql("INSERT INTO l (k) VALUES (99999999999999999999999999999999999999), (-7)")[0], "INSERT 0 2");
+    let twice = c.sql("INSERT INTO l (k) VALUES (-7)");
+    assert!(twice.iter().any(|m| m.contains("23505") && m.contains("-7")), "{twice:?}");
+    assert!(c.sql("INSERT INTO l VALUES (1, -0.01)").iter().any(|m| m.contains("23514")));
+    assert_eq!(c.sql("SELECT k, v FROM l ORDER BY k")[..3],
+        ["columns k:1700 v:1700", "row -7|12345678901234567890.50", "row 99999999999999999999999999999999999999|12345678901234567890.50"]);
+    c.send(&whole("SELECT v FROM l WHERE k = $1", &[Some("99999999999999999999999999999999999999")]));
+    let r = c.sync();
+    assert!(r.contains(&"row 12345678901234567890.50".to_string()), "{r:?}");
+    assert_eq!(c.sql("ALTER TABLE l ALTER v DROP DEFAULT, ALTER v TYPE DECIMAL(38,4)")[0], "ALTER TABLE");
+    assert_eq!(c.sql("SELECT sum(v) AS s FROM l")[1], "row 24691357802469135781.0000");
+}
+
+#[test]
 fn points_in_time_have_a_type_of_their_own() {
     let s = start("zones", Options::default());
     let mut c = Client::new(&s);

@@ -4,6 +4,7 @@
 
 mod cancel;
 pub mod decimal;
+pub mod long;
 mod exact_sum;
 pub mod time;
 pub mod zone;
@@ -139,7 +140,7 @@ pub struct Field {
     pub meaning: Meaning,
 }
 
-/// What the integers of an i64 column stand for. Plans ignore it: only what reads
+/// What the integers of an i64 column, or the texts of a long decimal, stand for. Plans ignore it: only what reads
 /// and shows values, and the SQL frontend, need to know.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Meaning {
@@ -153,6 +154,8 @@ pub enum Meaning {
     Instant,
     /// A decimal number times ten to the power of this scale, at most `decimal::MAX_SCALE`.
     Decimal(u8),
+    /// The same with up to 38 digits. Only for texts, which `long` explains.
+    Long(u8),
 }
 
 impl Meaning {
@@ -164,6 +167,7 @@ impl Meaning {
             Meaning::Timestamp => "timestamp".into(),
             Meaning::Instant => "timestamptz".into(),
             Meaning::Decimal(scale) => format!("decimal({},{scale})", decimal::MAX_SCALE).into(),
+            Meaning::Long(scale) => format!("decimal({},{scale})", long::MAX_DIGITS).into(),
         }
     }
     /// The inverse of `type_name`. A decimal may also be declared with fewer digits, but
@@ -172,7 +176,7 @@ impl Meaning {
         if let Some(inner) = s.strip_prefix("decimal(").and_then(|s| s.strip_suffix(')')) {
             let (digits, scale) = inner.split_once(',')?;
             let (digits, scale) = (digits.trim().parse().ok()?, scale.trim().parse().ok()?);
-            return Meaning::decimal(digits, scale).map(|m| (DataType::Int64, m));
+            return Meaning::any_decimal(digits, scale);
         }
         match s {
             "date" => Some((DataType::Int64, Meaning::Date)),
@@ -181,7 +185,13 @@ impl Meaning {
             s => DataType::parse(s).map(|t| (t, Meaning::Plain)),
         }
     }
-    /// `DECIMAL(digits, scale)`, if there is such a type.
+    /// `DECIMAL(digits, scale)`, if there is such a type. More than 18 digits are kept in another way.
+    pub fn any_decimal(digits: u8, scale: u8) -> Option<(DataType, Meaning)> {
+        let long = (1..=long::MAX_DIGITS).contains(&digits) && scale <= digits;
+        let short = Meaning::decimal(digits, scale).map(|m| (DataType::Int64, m));
+        short.or(long.then_some((DataType::Utf8, Meaning::Long(scale))))
+    }
+    /// `DECIMAL(digits, scale)` with at most 18 digits.
     pub fn decimal(digits: u8, scale: u8) -> Option<Meaning> {
         ((1..=decimal::MAX_SCALE).contains(&digits) && scale <= digits).then_some(Meaning::Decimal(scale))
     }
@@ -193,6 +203,8 @@ impl Meaning {
             Meaning::Timestamp => time::parse_timestamp(s),
             Meaning::Instant => time::parse_instant(s),
             Meaning::Decimal(scale) => decimal::parse(s, scale),
+            // Not made of an i64.
+            Meaning::Long(_) => None,
         }
     }
 }
@@ -205,6 +217,7 @@ pub fn to_text(meaning: Meaning, v: &Value) -> Value {
         (Meaning::Timestamp, Value::Int64(t)) => time::format_timestamp(*t),
         (Meaning::Instant, Value::Int64(t)) => time::format_instant(*t),
         (Meaning::Decimal(scale), Value::Int64(v)) => decimal::format(*v, scale),
+        (Meaning::Long(scale), Value::Utf8(s)) => long::show(s, scale),
         (_, Value::Float64(x)) => f64_text(*x),
         (_, v) => v.to_string(),
     })
@@ -213,9 +226,9 @@ pub fn to_text(meaning: Meaning, v: &Value) -> Value {
 /// How a text becomes another type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Reading {
-    /// Any type but text.
+    /// Text only for a decimal with more than 18 digits.
     pub ty: DataType,
-    /// Other than `Plain` only for i64.
+    /// Other than `Plain` only for i64 and such decimals.
     pub meaning: Meaning,
     /// A text that is no such value is an error, otherwise NULL.
     pub strict: bool,
@@ -238,6 +251,7 @@ impl Reading {
             }
             (DataType::Int64, Meaning::Decimal(scale)) => decimal::parse_rounded(t, scale).map(Value::Int64),
             (DataType::Int64, m) => m.parse_int(t).map(Value::Int64),
+            (DataType::Utf8, Meaning::Long(scale)) => long::parse_rounded(t, scale).map(|v| Value::Utf8(long::encode(v))),
             (DataType::Utf8, _) => unreachable!("validated type"),
         };
         match found {
@@ -320,9 +334,11 @@ impl Field {
     pub fn new(name: impl Into<String>, ty: DataType, nullable: bool) -> Self {
         Field { name: name.into(), ty, nullable, meaning: Meaning::Plain }
     }
-    /// Panics if a type other than i64 gets a meaning.
+    /// Panics if a type gets a meaning that it cannot have.
     pub fn meaning(self, meaning: Meaning) -> Self {
-        assert!(meaning == Meaning::Plain || self.ty == DataType::Int64, "only integers have a meaning");
+        let long = matches!(meaning, Meaning::Long(_));
+        let fits = meaning == Meaning::Plain || self.ty == if long { DataType::Utf8 } else { DataType::Int64 };
+        assert!(fits, "a {} has no such meaning", self.ty);
         Field { meaning, ..self }
     }
     pub fn type_name(&self) -> Cow<'static, str> {
@@ -335,6 +351,7 @@ impl Field {
             (Meaning::Timestamp, Value::Int64(t)) => time::format_timestamp(*t),
             (Meaning::Instant, Value::Int64(t)) => time::format_instant(*t),
             (Meaning::Decimal(scale), Value::Int64(v)) => decimal::format(*v, scale),
+            (Meaning::Long(scale), Value::Utf8(s)) => long::show(s, scale),
             _ => v.to_string(),
         }
     }

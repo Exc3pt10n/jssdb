@@ -74,9 +74,10 @@ pub(crate) fn of(ty: &Type, wanted: Option<ReadAs>, bytes_as_utf8: bool) -> Resu
             }
             Content::Decimal { digits, scale } => {
                 let small = |n: i32| u8::try_from(n).ok();
-                match small(digits).zip(small(scale)).and_then(|(d, s)| Meaning::decimal(d, s)) {
-                    Some(m) => int(m, Values::Decimal),
-                    None => Err(format!("decimal({digits},{scale}), more than 18 digits are not supported")),
+                match small(digits).zip(small(scale)).and_then(|(d, s)| Meaning::any_decimal(d, s)) {
+                    Some((DataType::Int64, m)) => int(m, Values::Decimal),
+                    Some((ty, m)) => Ok((ty, m, Values::Long)),
+                    None => Err(format!("decimal({digits},{scale}), more than 38 digits are not supported")),
                 }
             }
             Content::Other(what) => Err(format!("{what}, not supported")),

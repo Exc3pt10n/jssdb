@@ -99,11 +99,11 @@ fn unsupported_constructs_are_named() {
         ("SELECT TRY_CAST(5 AS DOUBLE) FROM t", "TRY_CAST from i64, only from text"),
         ("SELECT CAST(b AS BIGINT) FROM t", "CAST from bool to i64"),
         ("SELECT CAST(n AS DECIMAL) FROM t", "without digits"),
-        ("SELECT CAST(n AS DECIMAL(19,2)) FROM t", "more than 18 digits"),
+        ("SELECT CAST(n AS DECIMAL(39,2)) FROM t", "more than 38 digits"),
         ("SELECT CAST(n AS DECIMAL(2,3)) FROM t", "fewer digits"),
         ("SELECT round(r, id) FROM m", "ROUND to a number of places"),
         ("SELECT round(r, 19) FROM m", "ROUND to more than 18"),
-        ("SELECT p * p * p * p * p * p * p * p * p * p FROM m", "20 decimal places"),
+        ("SELECT CAST(p AS DECIMAL(38,20)) * CAST(p AS DECIMAL(38,20)) FROM m", "40 decimal places"),
         ("SELECT TIME '10:00' FROM t", "literal 'TIME'"),
         ("SELECT extract(week FROM DATE '2020-01-01') FROM t", "EXTRACT of 'week'"),
         ("SELECT d + INTERVAL '1' MONTH FROM e", "constant date"),
@@ -294,7 +294,7 @@ fn semantic_errors() {
         ("SELECT id FROM t ORDER BY 0", "out of range"),
         ("SELECT id FROM t ORDER BY -1", "out of range"),
         ("SELECT g FROM t GROUP BY 2", "out of range"),
-        ("SELECT 9223372036854775808 FROM t", "i64 range"),
+        ("SELECT 100000000000000000000000000000000000000 FROM t", "more than 38 digits"),
         ("SELECT 1e999 FROM t", "f64 range"),
     ]);
 }

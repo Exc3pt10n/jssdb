@@ -55,6 +55,11 @@ returns the same rows whatever the physical order.
 
 Dates, timestamps and decimals are i64 in a plan, see [SQL](sql.md#rules).
 
+[Decimals with more than 18 digits](storage-design.md#decimals-with-more-than-18-digits) are texts, and these functions compute with them: `(long I64)`, `(long-to-i64 L)`, `(long-to-f64 L SCALE)`,
+`(long-from-f64 F64 SCALE)`, `(long-up L N)` and `(long-down L N)` with `N` digits more or fewer, `(long-add L L)`, `long-sub`, `long-mul`, `(long-part L N)` with `N` from 0 to 3 and `(long-join A B C D)` for sums,
+`(long-to-text L SCALE)`, `(text-to-long EXPR SCALE)` and `(try-text-to-long EXPR SCALE)`. `(long-up-to-limit L N)` is for comparisons: where `long-up` would overflow, it gives a value beyond all others.
+Any other overflow is an error, and so is a text that stands for no such number.
+
 ## Semantics
 
 - **NULL**: arithmetic and comparison with NULL give NULL. `and`, `or` and `not` use

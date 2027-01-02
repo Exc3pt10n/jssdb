@@ -56,6 +56,10 @@ pub fn encoded(t: &Table) -> Table {
 pub fn table(r: &mut Rng, max_rows: usize) -> Table {
     let field = |i| {
         let f = Field::new(format!("c{i}"), r.pick(&TYPES), r.below(3) > 0);
+        if f.ty == DataType::Utf8 && i == 1 && r.below(8) == 0 {
+            // The store does not read the texts.
+            return f.meaning(Meaning::Long(38));
+        }
         if f.ty != DataType::Int64 {
             return f;
         }

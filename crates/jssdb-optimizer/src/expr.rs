@@ -9,6 +9,7 @@ pub fn children(e: &Expr) -> Vec<&Expr> {
         Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => vec![a, b],
         Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => vec![a],
         Expr::If(c, a, b) => vec![c, a, b],
+        Expr::Long(_, args) => args.iter().collect(),
     }
 }
 
@@ -28,6 +29,7 @@ pub fn map_children(e: &Expr, f: &mut impl FnMut(&Expr) -> Expr) -> Expr {
         Expr::Text(f, a) => Expr::Text(f.clone(), g(a)),
         Expr::DatePart(p, a) => Expr::DatePart(*p, g(a)),
         Expr::Zone(z, a) => Expr::Zone(*z, g(a)),
+        Expr::Long(f, args) => Expr::Long(*f, args.iter().map(|a| *g(a)).collect()),
         Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
         Expr::ToText(m, a) => Expr::ToText(*m, g(a)),
         Expr::FromText(r, a) => Expr::FromText(*r, g(a)),
@@ -53,6 +55,7 @@ pub fn infallible(e: &Expr, input: &Schema) -> bool {
     let other = match e {
         Expr::FromText(r, _) => r.strict,
         Expr::Round(r, _) => r.can_fail(),
+        Expr::Long(..) => true,
         _ => false,
     };
     !int && !other && children(e).into_iter().all(|c| infallible(c, input))
@@ -166,6 +169,7 @@ pub fn eval(e: &Expr, row: &[Value]) -> Option<Value> {
             _ => Value::Null,
         },
         Expr::Text(f, a) => f.apply(&eval(a, row)?),
+        Expr::Long(f, args) => f.apply(&args.iter().map(|a| eval(a, row)).collect::<Option<Vec<_>>>()?).ok()?,
         Expr::Zone(z, a) => match eval(a, row)? {
             Value::Int64(t) => Value::Int64(z.of(t)),
             _ => Value::Null,

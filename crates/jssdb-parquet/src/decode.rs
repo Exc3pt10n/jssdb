@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use jssdb_storage::{Bits, Chunk, Plain};
+use jssdb_types::long;
 use jssdb_types::time::{MICROS_PER_DAY, format_date, format_timestamp};
 use parquet::column::reader::{ColumnReader, ColumnReaderImpl, get_column_reader};
 use parquet::data_type::{DataType, Int96};
@@ -26,6 +27,8 @@ pub(crate) enum Values {
     Timestamp(Unit),
     OldTimestamp,
     Decimal,
+    /// A decimal with more than 18 digits.
+    Long,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,19 +69,17 @@ pub(crate) fn chunk(
         (Values::Float, ColumnReader::DoubleColumnReader(r)) => floats(r, rows, |v| *v)?,
         (Values::Float, ColumnReader::FloatColumnReader(r)) => floats(r, rows, |v| f64::from(*v))?,
         (Values::Text, ColumnReader::ByteArrayColumnReader(r)) => {
-            let (mut offsets, mut text) = (vec![0], String::new());
-            let validity = each(r, rows, |v| {
-                if let Some(v) = v {
-                    text.push_str(std::str::from_utf8(v.data()).map_err(|_| "not valid UTF-8")?);
-                }
-                offsets.push(text.len());
+            texts(r, rows, |v, text| {
+                text.push_str(std::str::from_utf8(v.data()).map_err(|_| "not valid UTF-8")?);
                 Ok(())
-            })?;
-            (Plain::Utf8 { offsets, bytes: text }, validity)
+            })?
         }
-        (Values::Decimal, ColumnReader::ByteArrayColumnReader(r)) => integers(r, rows, |v| big_endian(v.data()))?,
+        (Values::Long, ColumnReader::ByteArrayColumnReader(r)) => texts(r, rows, |v, text| long(v.data(), text))?,
+        (Values::Long, ColumnReader::FixedLenByteArrayColumnReader(r)) => texts(r, rows, |v, text| long(v.data(), text))?,
+        (Values::Long, _) => return Err(damaged("a decimal with more than 18 digits in too few bytes")),
+        (Values::Decimal, ColumnReader::ByteArrayColumnReader(r)) => integers(r, rows, |v| short(v.data()))?,
         (Values::Decimal, ColumnReader::FixedLenByteArrayColumnReader(r)) => {
-            integers(r, rows, |v| big_endian(v.data()))?
+            integers(r, rows, |v| short(v.data()))?
         }
         (Values::OldTimestamp, ColumnReader::Int96ColumnReader(r)) => integers(r, rows, old_timestamp)?,
         (Values::Integer { signed: false } | Values::UnsignedDate, ColumnReader::Int32ColumnReader(r)) => {
@@ -154,6 +155,20 @@ fn floats<T: DataType>(
     Ok((Plain::Float64(out), validity))
 }
 
+fn texts<T: DataType>(
+    reader: ColumnReaderImpl<T>,
+    rows: usize,
+    put: impl Fn(&T::T, &mut String) -> Result<(), String>,
+) -> Result<(Plain, Bits), Failure> {
+    let (mut offsets, mut bytes) = (vec![0], String::new());
+    let validity = each(reader, rows, |v| {
+        v.map_or(Ok(()), |v| put(v, &mut bytes))?;
+        offsets.push(bytes.len());
+        Ok(())
+    })?;
+    Ok((Plain::Utf8 { offsets, bytes }, validity))
+}
+
 fn integers<T: DataType>(
     reader: ColumnReaderImpl<T>,
     rows: usize,
@@ -215,15 +230,25 @@ fn old_timestamp(v: &Int96) -> Result<i64, String> {
 }
 
 /// A two's complement number of any length.
-fn big_endian(bytes: &[u8]) -> Result<i64, String> {
-    let sign = if bytes.first().ok_or("an empty decimal")? & 0x80 == 0 { 0 } else { 0xff };
-    let (extra, last) = bytes.split_at(bytes.len().saturating_sub(8));
-    let mut out = [sign; 8];
-    out[8 - last.len()..].copy_from_slice(last);
+fn big_endian<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    let sign = if bytes.first()? & 0x80 == 0 { 0 } else { 0xff };
+    let (extra, last) = bytes.split_at(bytes.len().saturating_sub(N));
+    let mut out = [sign; N];
+    out[N - last.len()..].copy_from_slice(last);
     if extra.iter().any(|b| *b != sign) || (out[0] ^ sign) & 0x80 != 0 {
-        return Err("the decimal has more than 18 digits".into());
+        return None;
     }
-    Ok(i64::from_be_bytes(out))
+    Some(out)
+}
+
+fn short(bytes: &[u8]) -> Result<i64, String> {
+    big_endian(bytes).map(i64::from_be_bytes).ok_or_else(|| "the decimal is empty or has more than 18 digits".into())
+}
+
+fn long(bytes: &[u8], text: &mut String) -> Result<(), String> {
+    let v = big_endian(bytes).map(i128::from_be_bytes).and_then(|v| long::checked(v).ok());
+    text.push_str(&long::encode(v.ok_or("the decimal is empty or has more than 38 digits")?));
+    Ok(())
 }
 
 /// A stretch of a file, addressed by positions in the file.
