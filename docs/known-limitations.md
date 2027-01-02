@@ -9,8 +9,8 @@
   rows with all their columns. They suit occasional corrections, not many small changes. For every run of neighboring rows that go,
   about 48 bytes are needed. If that exceeds a third of the memory, the statement fails and has to be divided.
 - In the server every `UPDATE` and `DELETE` copies the table it changes: [about 70 ms](server.md#writing) for 10M rows, also for one row. `INSERT` does not.
-- `INSERT` and `CREATE TABLE ... AS` hold new rows in memory as single values. If these exceed the memory limit, the query runs once more and
-  its rows go [to a temporary file](execution-engine.md#results-as-tables). Only the vectorized backend can do that. For much data, [`COPY`](sql.md#copy) with a CSV or Parquet file is faster. The types of a CSV file are never guessed, so its header or an existing table has to say them.
+- `INSERT` and `CREATE TABLE ... AS` gather new rows in memory, column by column if they read at least 65,536 rows. What does not fit
+  goes [to a temporary file](execution-engine.md#results-as-tables). Only the vectorized backend does that. For much data that is in a file, use [`COPY`](sql.md#copy). The types of a CSV file are never guessed, so its header or an existing table has to say them.
 - [Parquet files](storage-design.md#loading-parquet) are loaded, not queried in place. Nested values, times of day, UUIDs and
   decimals with more than 38 digits are refused. So are some columns of unsigned 32-bit integers in files that DuckDB wrote with
   `PARQUET_VERSION v2`, because the decoder does not accept how they are stored.

@@ -135,10 +135,13 @@ On a cloud machine with 4 cores, from a table with 5M rows of an integer key, an
 | `CREATE OR REPLACE TABLE a AS` | New rows | Time |
 |---|---|---|
 | `SELECT g, k, sum(x) ... GROUP BY g, k` | 1,000 | 0.07 s |
-| `SELECT * ... WHERE id < 1000000` | 1M | 0.4 to 0.5 s |
-| `SELECT *` | 5M | 2.1 to 2.2 s |
 
-For the last one the process grew from 0.4 to 1.5 GB, since the result exists as single values before it becomes a table.
+Large results are gathered column by column, never as single values. Medians of three runs in the [comparison with DuckDB](comparison-with-duckdb.md), 5M new rows each:
+
+| Query | JSSDB before | JSSDB | DuckDB 2.0.1 | Largest memory of JSSDB |
+|---|--:|--:|--:|--:|
+| `transform`: two joins, 14 columns | 9.29 s | 0.85 s | 1.02 s | 1.6 GiB |
+| `totals_as_table`: grouping with three keys | 2.29 s | 0.42 s | 0.52 s | 0.8 GiB |
 
 ### Loading files
 
