@@ -6,6 +6,7 @@
 //! keys, which no result depends on: rows are bags until sorted, and sorting breaks
 //! ties by value.
 
+use super::keyset::{CACHED, KeySet};
 use super::*;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64};
@@ -51,6 +52,8 @@ pub(super) struct JoinTable<'a> {
     /// found a match. Without a condition or output, that is only noted for the first row
     /// of each key until the probing has ended.
     marks: Option<Vec<AtomicU8>>,
+    /// For some of the keys: which values the build side has, and the probe column.
+    sets: Vec<(KeySet<'a>, usize)>,
 }
 
 /// Hash the keys of some rows, leaving out those with a NULL.
@@ -262,6 +265,12 @@ impl<'a> JoinTable<'a> {
         !matches!(self.index, JoinIndex::Hash { .. })
     }
 
+    /// Drop probe rows that find no partner, if that is easy to see and they are not needed. Says whether any are left.
+    pub(super) fn thin(&self, b: &mut Batch) -> bool {
+        let wanted = self.marks.is_some() || matches!(self.kind, JoinKind::Inner | JoinKind::Semi);
+        !wanted || self.sets.iter().all(|(s, column)| s.thin(b, *column))
+    }
+
     /// Join one probe batch, emitting output batches of bounded size.
     /// `probe` needs the keys in plain form.
     pub(super) fn settle_keys(&self, b: &mut Batch, simd: SimdLevel) {
@@ -452,7 +461,7 @@ macro_rules! swap {
 
 /// Call `f` with row and key for each row whose key is not NULL.
 #[inline(always)]
-fn each_int(v: &Vector, rows: Range<usize>, mut f: impl FnMut(usize, i64)) {
+pub(super) fn each_int(v: &Vector, rows: Range<usize>, mut f: impl FnMut(usize, i64)) {
     match v {
         Vector { data: Data::I64(d), valid: None } => {
             rows.clone().zip(&d[rows]).for_each(|(i, k)| f(i, *k));
@@ -561,7 +570,7 @@ impl<'a> Exec<'a> {
     }
 
     /// Run `f` on pieces of `0..rows`, on several threads if that is worth it.
-    fn by_rows(&self, rows: usize, f: impl Fn(Range<usize>) + Sync) -> Result<()> {
+    pub(super) fn by_rows(&self, rows: usize, f: impl Fn(Range<usize>) + Sync) -> Result<()> {
         let piece = self.opts.batch * MORSEL_BATCHES;
         let next = AtomicUsize::new(0);
         let work = || {
@@ -577,7 +586,7 @@ impl<'a> Exec<'a> {
         spread(self.workers(rows), &|| next.load(Ordering::Relaxed) < rows, &work).into_iter().collect()
     }
 
-    fn workers(&self, rows: usize) -> usize {
+    pub(super) fn workers(&self, rows: usize) -> usize {
         self.opts.threads.min(rows.div_ceil(self.opts.batch * MORSEL_BATCHES)).max(1)
     }
 
@@ -757,6 +766,7 @@ impl<'a> Exec<'a> {
             kind: JoinKind::Inner,
             condition: None,
             marks: flipped.then(|| atomics!(AtomicU8, count)),
+            sets: vec![],
         };
         if on.len() == 1 && types[table.build_keys[0]] == Some(DataType::Int64) {
             let c = table.build_keys[0];
@@ -776,11 +786,27 @@ impl<'a> Exec<'a> {
             let sparse = range <= (probe_rows / 8).min(MAX_SPARSE) as i128 && self.memory.has_plenty(4 * range as usize);
             if sparse || range <= 4 * count as i128 + 1024 {
                 self.index_dense(&mut table, count, min, range as usize)?;
+                if 4 * range as usize > CACHED {
+                    self.add_set(&mut table, 0, count, (min, range), 4 * range as usize, probe_rows)?;
+                }
                 return Ok(table);
             }
         }
         self.index_hash(&mut table, count)?;
+        for (i, c) in table.build_keys.clone().into_iter().enumerate() {
+            if types[c] == Some(DataType::Int64) {
+                let bounds = self.key_range(&table.cols[c], count)?;
+                self.add_set(&mut table, i, count, bounds, 16 * count, probe_rows)?;
+            }
+        }
         Ok(table)
+    }
+
+    /// Note the values of the `i`-th key if that pays. The index takes about so many `bytes`.
+    fn add_set(&self, t: &mut JoinTable<'a>, i: usize, count: usize, bounds: (i64, i128), bytes: usize, probe_rows: usize) -> Result<()> {
+        let set = self.keys_for(&t.cols[t.build_keys[i]], count, bounds, bytes, probe_rows)?;
+        t.sets.extend(set.map(|s| (s, t.probe_keys[i])));
+        Ok(())
     }
 
     /// Smallest key and the size of the range that all keys lie in.
@@ -940,7 +966,7 @@ fn insert(slots: &[AtomicU64], h: u64, row: u32, next: &[AtomicU32], alone: bool
 }
 
 /// Number of integers from the first to the second bound.
-fn range((min, max): (i64, i64)) -> i128 {
+pub(super) fn range((min, max): (i64, i64)) -> i128 {
     max as i128 - min as i128 + 1
 }
 

@@ -27,6 +27,11 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
   yields at least three times as many rows, judged from up to 16 batches of each side. Probing then marks the build
   rows that found a match. The rows that this decides about, all of a semi or anti join and those without a match of a left
   join, come from the marks in a later stage, which starts once all probing has ended.
+- Which integer keys a build side has is kept as a set with one bit for each integer between the smallest and the largest key
+  (`vectorized/keyset.rs`), if there are not too many gaps. A semi or anti join on one key without a further condition needs nothing else, so
+  neither side gets an index. Before other joins such a set sorts out probe rows without a partner, straight from narrow numbers, if the join
+  looks up at least four times as many rows as it has keys and there are gaps. It pauses for some batches when it lets nearly all rows pass,
+  and is left out if memory is short.
 - `LIKE` on plain text searches the text of a whole batch at once for the longest part of the pattern, and checks only
   the rows where it occurs.
 - A join on text that comes in dictionary codes looks up each string of the dictionary once, not each row.
