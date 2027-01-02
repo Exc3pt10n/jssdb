@@ -5,7 +5,7 @@ use crate::connect::{Access, Connection, Described, Texts, Trust};
 use crate::model::Type;
 use jiff::civil::DateTime;
 use jiff::{SignedDuration, ToSpan};
-use jssdb_odbc::{Column, Error, kind};
+use jssdb_odbc::{Column, Error, Row, kind};
 use jssdb_types::Meaning;
 
 pub mod log;
@@ -175,7 +175,14 @@ impl Odbc {
         if let Some(p) = &a.password {
             // Not every driver knows the braces, so they are only used where they are needed.
             let plain = p.chars().all(|c| c.is_alphanumeric() || "-_.:/+#$%&<>|~^".contains(c));
-            text += &if plain { format!(";PWD={p}") } else { format!(";PWD={{{}}}", p.replace('}', "}}")) };
+            let keys = keys(&a.address)?;
+            let driver = keys.iter().find(|(k, _)| k == "driver").map_or(String::new(), |(_, v)| v.to_lowercase());
+            // Those of Oracle and Db2 take braces for a part of the password.
+            let never = ["oracle", "sqora", "db2"].iter().any(|d| driver.contains(d));
+            if never && p.contains(';') {
+                return Err("der ODBC-Treiber dieser Datenbank kann kein Passwort mit einem ';' übernehmen. Gib dem Nutzer dort ein anderes".into());
+            }
+            text += &if plain || never { format!(";PWD={p}") } else { format!(";PWD={{{}}}", p.replace('}', "}}")) };
         }
         let hide = |e: Error| {
             let text = message(e);
@@ -206,6 +213,11 @@ impl Odbc {
                 run("SET TRANSACTION ISOLATION LEVEL SNAPSHOT")?;
             }
         }
+        if self.product == Product::Oracle {
+            // Otherwise times with a zone arrive in the one of this computer.
+            run("ALTER SESSION SET TIME_ZONE = 'UTC'")?;
+            self.keeps_characters()?;
+        }
         self.connection.begin();
         match self.product {
             Product::Hana => {
@@ -230,9 +242,68 @@ impl Odbc {
         }
     }
 
+    /// Beside a long text, the driver of Oracle hands over other texts in the characters of `NLS_LANG`. What
+    /// those lack would be lost in silence.
+    fn keeps_characters(&self) -> Result<(), String> {
+        let sql = "SELECT t, ASCIISTR(t), TO_CLOB('x') FROM (SELECT CAST(UNISTR('\\00C4\\20AC\\0141') AS VARCHAR2(20)) t FROM DUAL)";
+        let ascii = |t: &str| t.encode_utf16().map(|u| if u < 128 { char::from(u as u8).to_string() } else { format!("\\{u:04X}") }).collect::<String>();
+        let mut kept = true;
+        let s = self.connection.query(sql, 60, 0).map_err(message)?;
+        s.read(1, &mut |r| kept = r[0].as_deref().map(ascii) == r[1]).map_err(message)?;
+        if kept {
+            return Ok(());
+        }
+        Err("der ODBC-Treiber von Oracle würde Umlaute und andere Zeichen verlieren. Setze die Umgebungsvariable NLS_LANG auf .AL32UTF8 \
+             und starte JSSDB neu".into())
+    }
+
     fn ident(&self, name: &str) -> String {
         let q = self.quote;
         format!("{q}{}{q}", name.replace(q, &format!("{q}{q}")))
+    }
+
+    /// The columns of tables with this name: catalog, schema, table, column, and the name of the type in the sixth place.
+    fn catalog_columns(&self, catalog: Option<&str>, schema: Option<&str>, name: &str) -> Result<Vec<Row>, String> {
+        if self.product != Product::Oracle {
+            return self.connection.columns(catalog, schema, name).map_err(message);
+        }
+        // The function of its driver (23.26) gives wrong numbers there and sometimes ends the whole program.
+        let owner = schema.map_or(String::new(), |s| format!(" AND OWNER = {}", quoted(s)));
+        self.all(&format!("SELECT NULL, OWNER, TABLE_NAME, COLUMN_NAME, NULL, DATA_TYPE FROM ALL_TAB_COLUMNS \
+                           WHERE TABLE_NAME = {}{owner} ORDER BY OWNER, COLUMN_ID", quoted(name)))
+    }
+
+    /// The columns of the primary key. Empty if the driver does not know, or if the database does not check
+    /// the key, as is common in warehouses. Then the values have to tell.
+    fn primary_key(&self, catalog: Option<&str>, schema: Option<&str>, name: &str) -> Result<Vec<String>, String> {
+        let first = |rows: Vec<Row>, at: usize| rows.into_iter().filter_map(|r| r.into_iter().nth(at).flatten()).collect::<Vec<_>>();
+        if self.product == Product::Oracle {
+            let owner = quoted(schema.unwrap_or_default());
+            return Ok(first(self.all(&format!(
+                "SELECT k.COLUMN_NAME FROM ALL_CONSTRAINTS c JOIN ALL_CONS_COLUMNS k ON k.OWNER = c.OWNER AND k.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
+                 WHERE c.CONSTRAINT_TYPE = 'P' AND c.STATUS = 'ENABLED' AND c.VALIDATED = 'VALIDATED' AND c.OWNER = {owner} AND c.TABLE_NAME = {} ORDER BY k.POSITION", quoted(name)))?, 0));
+        }
+        let key = first(self.connection.primary_key(catalog, schema, name).unwrap_or_default(), 3);
+        if self.product == Product::Db2 && !key.is_empty() {
+            let checked = self.all(&format!("SELECT ENFORCED FROM SYSCAT.TABCONST WHERE TYPE = 'P' AND TABSCHEMA = {} AND TABNAME = {}",
+                                            quoted(schema.unwrap_or_default()), quoted(name)));
+            return Ok(if checked.is_ok_and(|r| first(r, 0) == ["Y"]) { key } else { Vec::new() });
+        }
+        // The driver of MariaDB finds none in MySQL 8 and later.
+        let Some(c) = catalog.filter(|c| self.product == Product::MySql && key.is_empty() && ![*c, name].iter().any(|n| n.contains(['\'', '\\']))) else {
+            return Ok(key);
+        };
+        let rows = self.all(&format!("SELECT COLUMN_NAME FROM information_schema.STATISTICS \
+                                      WHERE TABLE_SCHEMA = '{c}' AND TABLE_NAME = '{name}' AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX"));
+        Ok(first(rows.unwrap_or_default(), 0))
+    }
+
+    /// All rows of a short result.
+    fn all(&self, sql: &str) -> Result<Vec<Row>, String> {
+        let mut rows = Vec::new();
+        let s = self.connection.query(sql, QUERY_SECONDS, 0).map_err(message)?;
+        s.read(usize::MAX, &mut |r| rows.push(r)).map_err(message)?;
+        Ok(rows)
     }
 
     /// The description of a query, without reading rows.
@@ -241,6 +312,11 @@ impl Odbc {
         let s = self.connection.query(&sql, QUERY_SECONDS, 0).map_err(message)?;
         s.describe().map_err(message)
     }
+}
+
+/// A text in the SQL of Oracle and Db2, where a backslash has no meaning.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
 }
 
 /// A query that can only be one, so that nobody who writes a model can have something else run.
@@ -308,6 +384,8 @@ fn model_type(c: &Column, product: Product) -> Option<Type> {
     let time = Type { ty: Type::INTEGER.ty, meaning: Meaning::Timestamp };
     Some(match c.kind {
         kind::TINYINT | kind::SMALLINT | kind::INTEGER | kind::BIGINT => Type::INTEGER,
+        // Also what SUM gives there. The values have to tell.
+        kind::FLOAT if product == Product::Oracle => return None,
         kind::REAL | kind::FLOAT | kind::DOUBLE => Type::FLOAT,
         kind::BIT => Type::BOOL,
         kind::DATE => Type::DATE,
@@ -330,13 +408,14 @@ fn model_type(c: &Column, product: Product) -> Option<Type> {
 fn plain(text: String, c: &Column) -> String {
     match c.kind {
         // Some drivers leave out the 0 before the point, or write a comma as Windows is set up.
-        kind::DECIMAL | kind::NUMERIC => {
+        kind::DECIMAL | kind::NUMERIC | kind::FLOAT if !text.contains(['e', 'E']) => {
             let text = if text.contains('.') { text } else { text.replace(',', ".") };
             let (sign, digits) = text.strip_prefix('-').map_or(("", text.as_str()), |d| ("-", d));
             let digits = if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits };
             let zero = if digits.is_empty() || digits.starts_with('.') { "0" } else { "" };
             format!("{sign}{zero}{digits}")
         }
+        kind::XML => text.trim_start_matches('\u{feff}').into(),
         kind::WITH_OFFSET => utc(&text).unwrap_or(text),
         // CHAR, filled up with blanks that have no meaning.
         1 | -8 | kind::GRAPHIC => text.trim_end_matches(' ').into(),
@@ -381,6 +460,7 @@ impl Connection for Odbc {
         let own = match self.product {
             Product::Hana => Some(hana),
             Product::MySql => Some(mysql),
+            Product::Oracle => Some("SELECT NULL, OWNER, TABLE_NAME FROM ALL_TABLES UNION ALL SELECT NULL, OWNER, VIEW_NAME FROM ALL_VIEWS"),
             _ => None,
         };
         let mut rows = Vec::new();
@@ -417,11 +497,11 @@ impl Connection for Odbc {
         // As it was written, then as databases store names without quotes.
         for spelled in [str::to_string as fn(&str) -> String, str::to_uppercase, str::to_lowercase] {
             let (c, s, n) = (catalog.map(spelled), schema.map(spelled), spelled(name));
-            let mut rows = self.connection.columns(c.as_deref(), s.as_deref(), &n).map_err(message)?;
+            let mut rows = self.catalog_columns(c.as_deref(), s.as_deref(), &n)?;
             // `_` in a name stands for any character there.
             rows.retain(|r| r.get(2).cloned().flatten().is_some_and(|t| t.eq_ignore_ascii_case(name)));
             // With `Kunde` and `kunde` the one that was asked for, and otherwise all, which is an error below.
-            let exact = |r: &Vec<Option<String>>| {
+            let exact = |r: &Row| {
                 [(0, catalog), (1, schema), (2, Some(name))].iter().all(|(i, want)| want.is_none_or(|w| r.get(*i).cloned().flatten().as_deref() == Some(w)))
             };
             if rows.iter().any(exact) {
@@ -451,20 +531,16 @@ impl Connection for Odbc {
         let name = name.unwrap_or_default();
         let within = schema.as_ref().or(catalog.as_ref().filter(|_| of_catalog));
         let full = within.map_or(String::new(), |w| format!("{}.", self.ident(w))) + &self.ident(&name);
-        let names: Vec<_> = found.iter().filter_map(|r| text(r, 3)).map(|n| format!("  {}", self.ident(&n))).collect();
+        let column = |r: &Row| {
+            let name = self.ident(&text(r, 3)?);
+            // Its driver fails on these without saying why.
+            let interval = self.product == Product::Oracle && text(r, 5).is_some_and(|t| t.starts_with("INTERVAL"));
+            Some(if interval { format!("  TO_CHAR({name}) AS {name}") } else { format!("  {name}") })
+        };
+        let names: Vec<_> = found.iter().filter_map(column).collect();
         let sql = format!("SELECT\n{}\nFROM {full}\n", names.join(",\n"));
         let columns = self.columns_of(&sql)?.iter().map(|c| (c.name.clone(), model_type(c, self.product))).collect();
-        // Not every driver knows, and then the values have to tell.
-        let key = self.connection.primary_key(catalog.as_deref(), schema.as_deref(), &name).unwrap_or_default();
-        let mut key: Vec<_> = key.iter().filter_map(|r| text(r, 3)).collect();
-        // The driver of MariaDB finds none in MySQL 8 and later.
-        if key.is_empty() && of_catalog && let Some(c) = &catalog && ![c, &name].iter().any(|n| n.contains(['\'', '\\'])) {
-            let sql = format!("SELECT COLUMN_NAME FROM information_schema.STATISTICS \
-                               WHERE TABLE_SCHEMA = '{c}' AND TABLE_NAME = '{name}' AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX");
-            if let Ok(s) = self.connection.query(&sql, 60, 0) {
-                s.read(usize::MAX, &mut |r| key.extend(text(&r, 0))).map_err(message)?;
-            }
-        }
+        let key = self.primary_key(catalog.as_deref(), schema.as_deref(), &name)?;
         Ok(Described { sql, columns, key, since: None })
     }
 
@@ -476,7 +552,7 @@ impl Connection for Odbc {
         let columns = self.columns_of(sql)?;
         // A missing column is told by whoever reads it.
         let Some(c) = columns.iter().find(|c| c.name == column) else { return Ok(()) };
-        let number = matches!(c.kind, kind::DECIMAL | kind::NUMERIC | kind::DECFLOAT);
+        let number = matches!(c.kind, kind::DECIMAL | kind::NUMERIC | kind::FLOAT | kind::DECFLOAT);
         if number || model_type(c, self.product).is_some_and(|t| t != Type::TEXT && t != Type::BOOL) {
             return Ok(());
         }
@@ -485,7 +561,16 @@ impl Connection for Odbc {
     }
 
     fn read(&mut self, sql: &str, columns: &[&str], from: Option<(&str, &str)>, limit: Option<u32>, row: &mut dyn FnMut(Texts)) -> Result<(), String> {
-        let names: Vec<_> = columns.iter().map(|c| format!("q.{}", self.ident(c))).collect();
+        // The driver of Oracle rounds numbers without fixed digits, such as sums, to 15. Oracle itself does not.
+        let rounded: Vec<Column> = match self.product {
+            Product::Oracle => self.columns_of(sql)?.into_iter().filter(|c| c.kind == kind::FLOAT).collect(),
+            _ => Vec::new(),
+        };
+        let names: Vec<_> = columns.iter().map(|c| {
+            let name = self.ident(c);
+            let exact = rounded.iter().any(|r| r.name == *c);
+            if exact { format!("TO_CHAR(q.{name}, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''') AS {name}") } else { format!("q.{name}") }
+        }).collect();
         let mut all = format!("SELECT {} FROM (\n{}\n) q", names.join(", "), single(sql)?);
         if let Some((column, value)) = from {
             let column = self.ident(column);
@@ -493,7 +578,12 @@ impl Connection for Odbc {
         }
         let most = limit.map_or(0, |n| n as usize);
         let s = self.connection.query(&all, QUERY_SECONDS, most).map_err(message)?;
-        let types = s.describe().map_err(message)?;
+        let mut types = s.describe().map_err(message)?;
+        for t in &mut types {
+            if let Some(r) = rounded.iter().find(|r| r.name == t.name) {
+                *t = r.clone();
+            }
+        }
         // Times are written so that their order as text is right, once zeros at the end are gone.
         let bare = |t: &str| if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t.to_string() };
         let since = from.filter(|(_, v)| v.contains(' ')).and_then(|(c, v)| Some((columns.iter().position(|n| *n == c)?, bare(v))));
@@ -546,6 +636,8 @@ mod tests {
         for (text, want) in [(".50", "0.5"), ("-.5", "-0.5"), ("1200", "1200"), ("12.00", "12"), ("3,25", "3.25"), (".00", "0")] {
             assert_eq!(plain(text.into(), &c(kind::DECIMAL)), want);
         }
+        assert_eq!(plain("1.50E-130".into(), &c(kind::FLOAT)), "1.50E-130");
+        assert_eq!(plain("\u{feff}<a/>".into(), &c(kind::XML)), "<a/>");
         assert_eq!(plain("2027-01-01 01:30:00.1234567 +02:00".into(), &c(kind::WITH_OFFSET)), "2026-12-31 23:30:00.123456");
         assert_eq!(plain("2027-01-01 01:30:00 -05:30".into(), &c(kind::WITH_OFFSET)), "2027-01-01 07:00:00");
         assert_eq!(literal("-5", Product::Other), "-5");

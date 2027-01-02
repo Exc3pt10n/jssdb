@@ -855,8 +855,8 @@ After `odbc:` stands what the driver expects; its documentation lists the keywor
 | SQLite | by hand, two rows | no |
 | SAP HANA | **no**, prepared from public sources | meant to be |
 | MySQL 8.0, 8.4 and 9.7, with the driver of MySQL (9.7) and that of MariaDB (3.1) | by hand, and 8.4 with the driver of MariaDB in the automatic tests on Linux | yes |
-| Oracle | **no**, prepared from public sources | meant to be |
-| Db2 | **no**, prepared from public sources | no |
+| Oracle 23.26 (Free), driver 23.26 on Linux | by hand | yes |
+| Db2 11.5.8 for Linux, with its own driver | by hand | no |
 | others | **no** | no |
 
 Everything said above about copies, `neu_ab`, passwords and backups holds here too, with these differences:
@@ -882,18 +882,26 @@ Everything said above about copies, `neu_ab`, passwords and backups holds here t
 
 1 million rows with four columns take 4 seconds with the driver of MySQL until all tables are stored and 2.5 if nothing has changed, with that of MariaDB 6 and 5 (MySQL 8.4, one run each, 4-core cloud machine, 2027-01-02).
 
-**Oracle.** None of this has been tried with a real Oracle; it follows its documentation.
+**Oracle.**
 
-- On Linux the driver is a file of the Instant Client, for example `Driver=/opt/oracle/instantclient_23_9/libsqora.so.23.1;DBQ=db.firma.de:1521/ERP;UID=LESER`.
-- `DATE` columns have a time of day there and arrive as `zeitpunkt`. `CAST(x AS DATE)` changes nothing; write `TO_CHAR(x, 'YYYY-MM-DD') AS x` and choose the type `datum`.
-- An empty text is the same as no value there.
-- If umlauts arrive wrong on Linux, set `NLS_LANG=.AL32UTF8` for the process.
+- **The driver** is part of the Instant Client ("Basic" and "ODBC"), under a license of Oracle. On Linux unpack both into one folder, enter that in `/etc/ld.so.conf.d/oracle.conf`, run `ldconfig`, and give the file: `Driver=/opt/oracle/instantclient_23_26/libsqora.so.23.1;DBQ=db.firma.de:1521/ERP;UID=LESER`. Ubuntu 24.04 also needs the package `libaio1t64` and the old name for it: `sudo ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1`.
+- **Passwords** go in as they are, but cannot contain a `;`. This needs `Driver=` in the address; with `DSN=` only letters, digits and a few other characters work.
+- **Umlauts:** the driver loses them beside long texts unless `NLS_LANG` ends in `.AL32UTF8`. On Linux and Windows JSSDB sets that if nothing is set. It tries this out with every connection and refuses to read if something would be lost.
+- **`DATE` columns** have a time of day there and arrive as `zeitpunkt`. For a `datum` write `TO_CHAR(x, 'YYYY-MM-DD') AS x`, but not for the column in `neu_ab`.
+- **`NUMBER` without digits,** which is also what `SUM` gives, gets its type from the first rows. Check it, and correct it to `dezimal(18,2)` or the like where needed.
+- **Times with a time zone** arrive in UTC. An empty text is the same as no value there. `INTERVAL` columns need `TO_CHAR(x) AS x`, which `vorschlag` writes by itself.
+- A long run can end with "snapshot too old" (ORA-01555) if much is written meanwhile. Then the old data stay. A table that was created or changed a few seconds ago cannot be read yet (ORA-01466).
 
-**Db2.** None of this has been tried with a real Db2 either.
+**Db2.**
 
-- On Linux IBM names `libdb2o.so` as the driver for unixODBC: `Driver=/opt/ibm/clidriver/lib/libdb2o.so;Hostname=db.firma.de;Port=50000;Protocol=TCPIP;Database=ERP;UID=leser`.
-- Reading from Db2 for z/OS or for i needs a license of its own from IBM, for the client or the server.
-- The tables of a run are not read as of one moment.
+- On Linux take `libdb2o.so`, which IBM names for unixODBC: `Driver=/opt/ibm/clidriver/lib/libdb2o.so;Hostname=db.firma.de;Port=50000;Protocol=TCPIP;Database=ERP;UID=leser`. Tried was the one that comes with the server, not the separate package from IBM, and not Windows.
+- Passwords are as with Oracle: no `;`, and `Driver=` in the address.
+- Each table is read with what was committed then, so the tables of a run are not as of one moment. A locked table ends the run after a minute.
+- A primary key that is `NOT ENFORCED` is not used, because its values can occur twice. The same holds for one that is disabled or not validated in Oracle.
+- A query can change data there (`WITH x AS (SELECT * FROM FINAL TABLE (INSERT ...))`). JSSDB takes that back at the end of the run, but the rows are locked until then, so give JSSDB a user who may only read.
+- Not tried: Db2 for z/OS and for i. They need a license of their own from IBM, for the client or the server.
+
+1 million rows with four columns take about 5 seconds from Oracle until all tables are stored and 4 if nothing has changed, from Db2 6 and 4 (one run each, 4-core cloud machine, 2027-01-02).
 
 **SAP HANA.** None of this has been tried with a real system.
 

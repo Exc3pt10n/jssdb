@@ -41,6 +41,8 @@ pub mod kind {
     pub const BLOB: i16 = -98;
     /// As many digits as each value needs.
     pub const DECFLOAT: i16 = -360;
+    /// Db2 puts a byte order mark before the text.
+    pub const XML: i16 = -370;
     /// `datetimeoffset` of SQL Server, which arrives as text with the distance to UTC.
     pub const WITH_OFFSET: i16 = -155;
 }
@@ -104,6 +106,8 @@ impl Owned {
                 break;
             }
             let message = narrow(&text[..(len.max(0) as usize).min(text.len() - 1)]);
+            // Oracle says it is longer than it is.
+            let message = message.split('\0').next().unwrap_or_default();
             if out.text.is_empty() {
                 out.state = narrow(&state[..5]);
             }
@@ -113,7 +117,7 @@ impl Owned {
             }
         }
         if out.text.is_empty() {
-            out.text = "unknown error".into();
+            out = Error { state: "HY000".into(), text: "unknown error".into() };
         }
         out
     }
@@ -137,6 +141,17 @@ fn environment() -> Done<Owned> {
     // SAFETY: this attribute takes a number in place of the pointer.
     env.check(unsafe { (api.set_env_attr)(env.raw, VERSION, 3 as *mut c_void, 0) })?;
     Ok(env)
+}
+
+/// Have the driver of Oracle hand over all characters. Without this it takes `A` for `Ä` in rows with long
+/// texts. To be called first of all: it changes the environment, so it does nothing once other threads run.
+pub fn prepare() {
+    const LANG: &str = "NLS_LANG";
+    let alone = cfg!(windows) || std::fs::read_dir("/proc/self/task").is_ok_and(|t| t.count() == 1);
+    if alone && std::env::var_os(LANG).is_none() {
+        // SAFETY: nobody else can read the environment now. On Windows that would do no harm.
+        unsafe { std::env::set_var(LANG, ".AL32UTF8") };
+    }
 }
 
 /// The names of the drivers that are installed.
@@ -192,9 +207,16 @@ impl Connection {
         // SAFETY: the text ends in 0, and nobody asks for the completed one.
         let r = unsafe { (dbc.api.driver_connect)(dbc.raw, null_mut(), text.as_ptr(), NTS as i16, null_mut(), 0, &mut len, 0) };
         dbc.check(r)?;
-        // Not before: some drivers forget it, others refuse the connection.
-        set(ACCESS_MODE, 1);
-        Ok(Connection { dbc: Connected(dbc), _env: env })
+        let c = Connection { dbc: Connected(dbc), _env: env };
+        // The driver of Oracle would begin a transaction of its own before the next statement, which
+        // fails after `SET TRANSACTION READ ONLY`. That of Db2 would read what others have not committed.
+        if !["Oracle", "DB2"].iter().any(|p| c.product().starts_with(p)) {
+            let dbc = &c.dbc.0;
+            // Not before: some drivers forget it, others refuse the connection.
+            // SAFETY: as above.
+            unsafe { (dbc.api.set_connect_attr)(dbc.raw, ACCESS_MODE, std::ptr::without_provenance_mut(1), 0) };
+        }
+        Ok(c)
     }
 
     /// Everything that follows is one transaction, which is never committed. Databases without
@@ -361,7 +383,8 @@ impl Form {
                 narrow(&units)
             }
             Form::Bytes => b.iter().map(|b| format!("{b:02X}")).collect(),
-            Form::Bit => if b[0] == 1 { "true" } else { "false" }.into(),
+            // Oracle writes the digit as a character.
+            Form::Bit => if b[0] == 1 || b[0] == b'1' { "true" } else { "false" }.into(),
             Form::Real => (double() as f32).to_string(),
             Form::Double => double().to_string(),
             Form::Date => date(),
@@ -584,7 +607,7 @@ mod tests {
         assert_eq!(Form::Date.show(&bytes(&[2027, 1, 31], 0)), "2027-01-31");
         assert_eq!(Form::Double.show(&1e21f64.to_ne_bytes()), "1000000000000000000000");
         assert_eq!(Form::Real.show(&f64::from(0.1f32).to_ne_bytes()), "0.1");
-        assert_eq!(Form::Bit.show(&[1]), "true");
+        assert_eq!([1, 0, b'1', b'0'].map(|b| Form::Bit.show(&[b])), ["true", "false", "true", "false"]);
         assert_eq!(Form::Bytes.show(&[0, 255, 16]), "00FF10");
     }
 }

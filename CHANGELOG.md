@@ -35,6 +35,7 @@ Noch in Arbeit.
 - `vorschau` und `ausfuehren` warnen, wenn zwei Blätter oder zwei Tabellen einer Sicht dieselben Zeilen enthalten, und nennen die Summen, die doppelt zählen.
 - `vorschlag` fragt nach Nummern, die sich nur in Groß- und Kleinschreibung unterscheiden.
 - InfluxDB als Quelle, Version 1, 2 und 3: `jssdb app quelle PROJEKT NAME influxdb:https://SERVER:8086/DATENBANK`. `vorschlag` macht aus einer Messung ein Modell, und jeder Lauf lädt nur neue Werte, auch verspätete. Was InfluxDB nach einer Frist löscht, bleibt in JSSDB erhalten.
+- Oracle und Db2 als Quellen, von Hand geprüft mit Oracle 23.26 und Db2 11.5.8 unter Linux. Zahlen, Umlaute und Ja/Nein-Werte kommen richtig an, auch wo der Treiber von Oracle sie verfälscht.
 - MySQL als Quelle, geprüft mit den Versionen 8.0, 8.4 und 9.7 und den ODBC-Treibern von MySQL und MariaDB. Der Primärschlüssel wird jetzt auch mit dem MariaDB-Treiber erkannt, und `quelle` sagt, was für eine verschlüsselte Verbindung in die Adresse gehört.
 
 **Besser**
