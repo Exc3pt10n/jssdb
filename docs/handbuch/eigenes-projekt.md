@@ -108,10 +108,37 @@ jssdb app vorschlag wohnen public.reparaturen --quelle technik --name reparature
 
 Der zweite Befehl zeigt die Tabellen, die dieser Nutzer lesen darf. Ab dem dritten ist alles wie bei einer Datei. Zwei Dinge sind anders:
 
-- **Jeder Lauf liest die ganze Tabelle,** wenn du nichts anderes sagst. Hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit, lädt `neu_ab: SPALTE` nur neue Zeilen. Gelöschte bemerkt JSSDB dann nicht.
+- **Jeder Lauf liest die ganze Tabelle,** wenn du nichts anderes sagst. Hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit, lädt `neu_ab: SPALTE` nur neue Zeilen. Gelöschte bemerkt JSSDB dann nicht. Aus PostgreSQL und SQL Server holt `vorschlag` mit `--aus-log` stattdessen nach dem ersten Lauf nur noch, was neu, geändert oder gelöscht ist. Dafür muss ein Verwalter der Datenbank sie einmal einrichten, siehe [Changes from the log of a database](../database-log.md).
 - **Adresse und Passwort** bleiben auf diesem Rechner, in `zugang/quellen.yaml`. Auf einem Server und nach dem Wiederherstellen einer Sicherung richtest du die Quelle noch einmal ein. Was fehlt, zeigt `jssdb app einrichten wohnen`.
 
-Andere Datenbanken gehen über ODBC, siehe [Datenbanken als Quellen](../platform.md#databases-as-sources).
+Andere Datenbanken gehen über ODBC, siehe [Datenbanken als Quellen](../platform.md#databases-as-sources). Messwerte aus InfluxDB lädt JSSDB direkt und danach nur noch neue, siehe [InfluxDB](../platform.md#influxdb).
+
+## Dateien aus der Cloud dazunehmen
+
+Legt ein anderes Programm seine Dateien in Amazon S3, einem Speicher mit demselben Protokoll oder in Azure ab, holt JSSDB sie dort. Nimm einen Zugang, der nur auflisten und lesen darf:
+
+```sh
+jssdb app quelle wohnen ablage s3://SCHLUESSEL@s3.eu-central-1.amazonaws.com/BUCKET
+jssdb app quelle wohnen ablage
+jssdb app vorschlag wohnen "abrechnung/*.csv" --quelle ablage
+```
+
+Der erste Befehl fragt nach dem geheimen Schlüssel, der zweite zeigt, welche Dateien dort liegen. Jeder Lauf holt nur neue und geänderte Dateien, und jede zählt einmal. Wird dort eine gelöscht, bleiben ihre Zeilen hier. Adressen für Azure und alles Weitere: [Dateien aus der Cloud](../platform.md#files-from-the-cloud).
+
+## Eine Schnittstelle dazunehmen
+
+Viele Programme im Internet, etwa für Shops oder Kundenpflege, geben ihre Daten über eine REST-Schnittstelle heraus. Was es dort gibt, steht in ihrer Beschreibung. Den Zugang legst du im Programm an, am besten einen, der nur lesen darf, und richtest ihn hier selbst ein:
+
+```sh
+jssdb app quelle wohnen portal rest:https://portal.firma.de/api/v1
+jssdb app vorschlag wohnen "tickets?limit=100" --quelle portal --name ticket
+```
+
+- **Die Seiten** einer langen Liste findet `vorschlag` oft selbst. Sonst fragt es danach, und die Antwort steht in der Beschreibung der Schnittstelle.
+- **Jeder Lauf liest alles.** Kennt die Schnittstelle einen Parameter für „geändert seit“, liest JSSDB mit `neu_ab` nur das Neue.
+- **Welcher Art das Geheimnis ist,** sagt `--anmeldung`.
+
+Alles Weitere steht unter [REST services as sources](../rest.md).
 
 ## Einen Datenstrom dazunehmen
 

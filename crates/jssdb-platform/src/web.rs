@@ -14,7 +14,7 @@ use crate::spread::Basis;
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, failed_store, forget_old, made};
 use crate::points::Target;
-use crate::build::{Change, Load, MAX_LOG, checksum, compute, is_log_long, load_own};
+use crate::build::{Change, Load, MAX_LOG, checksum, compute, is_log_long, load_own, preview};
 use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_of, last_quick, last_whole, next_due, now, past, reason, show_time, user, whole};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
@@ -1092,10 +1092,10 @@ impl Web {
             more.insert_str(0, "Lieferungen:\n");
         }
         let missing: Vec<&str> = project.tables.iter().filter(|(n, t)| {
-            !t.file.is_empty() && db.table(n).is_none() && project.deliveries(&t.file).is_ok_and(|f| f.is_empty())
+            upload::takes(t) && db.table(n).is_none() && project.deliveries(&t.file).is_ok_and(|f| f.is_empty())
         }).map(|(_, t)| t.file.as_str()).collect();
         // Somebody else, such as root, may have put them there.
-        let folders: BTreeSet<&str> = project.tables.values().filter_map(|t| t.file.rsplit_once('/')).map(|f| f.0).collect();
+        let folders: BTreeSet<&str> = project.tables.values().filter(|t| upload::takes(t)).filter_map(|t| t.file.rsplit_once('/')).map(|f| f.0).collect();
         let closed = |f: &&str| std::fs::read_dir(root.join(f)).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
         if let Some(folder) = folders.into_iter().find(closed) {
             return Err(format!("auf dem Server darf JSSDB den Ordner {} nicht lesen. Er muss dem Konto gehören, unter dem JSSDB dort läuft", root.join(folder).display()));
@@ -1104,7 +1104,7 @@ impl Web {
             return Err(format!("auf dem Server fehlen noch Lieferungen, denn sie werden nicht von selbst mitgeschickt: {}. Schick die Dateien mit, jede mit --lieferung DATEI, oder lege sie dort in den Ordner {}",
                 missing.join(", "), root.display()));
         }
-        let changes = compute(&project, &db, Load::All, &Progress::default())?;
+        let changes = preview(&project, &db, Load::All)?;
         let mut text = format!("Dateien:\n{}{more}Daten:\n", ship::differences(&old, &new)).into_bytes();
         crate::command::show(&changes, &mut text)?;
         text.extend(crate::impact::report((&self.app().project, &old), (&project, &new)).into_bytes());
@@ -1272,7 +1272,7 @@ impl Web {
         // The same file for the same model in the same place.
         let print = checksum(format!("{} {sum} {replaced:?} {p:?}", sent.target).as_bytes())[..16].to_string();
         let Some(agreed) = agreed else {
-            let changes = compute(&with, &db, Load::Only(&readers), &Progress::default()).map_err(wrong)?;
+            let changes = preview(&with, &db, Load::Only(&readers)).map_err(wrong)?;
             let own: Vec<&Change> = changes.iter().filter(|c| readers.contains(&c.table)).collect();
             if own.iter().all(|c| c.is_nothing()) {
                 let notes: Vec<_> = own.iter().flat_map(|c| std::iter::once(&c.note).chain(&c.warnings)).map(String::as_str).collect();

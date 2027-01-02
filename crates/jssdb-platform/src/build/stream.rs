@@ -1,16 +1,13 @@
 //! `Rohdaten` that are a stream: each run adds the messages that came since the last one.
 
 use super::*;
-use crate::stream::{Positions, rows};
+use crate::stream::{NUMBER, Positions, rows};
 
 /// How far each table has read its stream.
 pub const POSITIONS: &str = "plattform_positionen";
 
 /// So many messages are taken at once, because they are in memory until they are stored.
 const MOST: usize = 500_000;
-
-/// The part of the positions with the number of the last row.
-const NUMBER: &str = "nummer";
 
 const FROM_STREAM: &str = "strom:";
 
@@ -60,10 +57,11 @@ pub(super) fn load_stream(p: &Project, (name, t): (&str, &Table), o: &Origin, to
     let failed = |e: String| format!("Quelle '{}': {e}", o.source);
     let link = known.links.stream(&o.source).map_err(|e| format!("tabellen/{name}.yaml: {e}"))?;
     let again = link.read_again();
-    if again != topic.service {
-        let (is, not) = if again { ("entitaet", "thema") } else { ("thema", "entitaet") };
+    let (is, not) = (link.word(), o.word());
+    if is != not {
         return Err(format!("tabellen/{name}.yaml: die Quelle '{}' braucht '{is}' statt '{not}'", o.source));
     }
+    link.prepare(name, o, &t.fields);
     let mut from = before_all.clone();
     from.remove(NUMBER);
     if again && !same {
@@ -112,7 +110,7 @@ pub(super) fn load_stream(p: &Project, (name, t): (&str, &Table), o: &Origin, to
         // What was wrong before may be right by now.
         known.errors.retain(|k, _| k.0 != name);
     }
-    set_aside((name, t), &topic.title(), next, bad, added.rows(), known.errors, notes)?;
+    set_aside((name, t), &o.title(topic), next, bad, added.rows(), known.errors, notes)?;
     from.insert(NUMBER.into(), number.to_string());
     known.positions.insert(name.into(), (stream, from));
 

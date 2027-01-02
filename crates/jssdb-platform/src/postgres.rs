@@ -12,6 +12,8 @@ use std::io::{BufRead, BufReader};
 use std::time::Duration;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
+pub mod log;
+
 pub struct Postgres(Client);
 
 /// Holds until the connection is closed, which ends the transaction too. A table that somebody
@@ -70,26 +72,30 @@ pub fn check_address(address: &str) -> Result<(), String> {
 
 impl Postgres {
     pub fn connect(a: &Access) -> Result<Postgres, String> {
-        let (mut config, local) = config(&a.address)?;
-        config.application_name("jssdb").connect_timeout(Duration::from_secs(15));
-        config.keepalives_idle(Duration::from_secs(60)).tcp_user_timeout(Duration::from_secs(120));
-        if let Some(p) = &a.password {
-            config.password(p);
-        }
-        let authority = match &a.trust {
-            Trust::Authority(pem) => Some(pem.as_bytes()),
-            _ => None,
-        };
-        // On the own computer there is nobody in between.
-        let done = if a.trust == Trust::Unencrypted || local && authority.is_none() {
-            config.ssl_mode(SslMode::Disable).connect(NoTls)
-        } else {
-            config.ssl_mode(SslMode::Require).connect(MakeRustlsConnect::new(client(authority)?))
-        };
-        let mut client = done.map_err(|e| message(&e))?;
+        let mut client = sign_in(a)?;
         client.batch_execute(BEGIN).map_err(|e| message(&e))?;
         Ok(Postgres(client))
     }
+}
+
+fn sign_in(a: &Access) -> Result<Client, String> {
+    let (mut config, local) = config(&a.address)?;
+    config.application_name("jssdb").connect_timeout(Duration::from_secs(15));
+    config.keepalives_idle(Duration::from_secs(60)).tcp_user_timeout(Duration::from_secs(120));
+    if let Some(p) = &a.password {
+        config.password(p);
+    }
+    let authority = match &a.trust {
+        Trust::Authority(pem) => Some(pem.as_bytes()),
+        _ => None,
+    };
+    // On the own computer there is nobody in between.
+    let done = if a.trust == Trust::Unencrypted || local && authority.is_none() {
+        config.ssl_mode(SslMode::Disable).connect(NoTls)
+    } else {
+        config.ssl_mode(SslMode::Require).connect(MakeRustlsConnect::new(client(authority)?))
+    };
+    done.map_err(|e| message(&e))
 }
 
 /// Ready to stand within another query.
@@ -195,7 +201,7 @@ impl Connection for Postgres {
         let columns: Vec<(String, Option<Type>)> = rows.iter().map(|r| (r.get(0), model_type(r.get(1)))).collect();
         let key = rows.iter().filter(|r| r.get(2)).map(|r| r.get(0)).collect();
         let list: Vec<_> = columns.iter().map(|(n, _)| format!("  {}", ident(n))).collect();
-        Ok(Described { sql: format!("SELECT\n{}\nFROM {name}\n", list.join(",\n")), columns, key })
+        Ok(Described { sql: format!("SELECT\n{}\nFROM {name}\n", list.join(",\n")), columns, key, since: None })
     }
 
     fn headings(&mut self, sql: &str) -> Result<Vec<String>, (Option<usize>, String)> {

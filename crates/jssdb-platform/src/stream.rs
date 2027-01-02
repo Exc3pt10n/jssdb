@@ -6,7 +6,8 @@ use crate::csv::{Bad, Format, value};
 use crate::kafka::{self, Kafka};
 use crate::mqtt::{self, Mqtt};
 use crate::odata::{self, OData};
-use crate::model::{Field, Topic, Type};
+use crate::model::{Field, Origin, Topic, Type};
+use crate::rest::{self, Rest};
 use jssdb_types::{Meaning, Value};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
@@ -28,6 +29,9 @@ pub struct Message {
 /// How far a table has read: for each part of a stream what the next message there is. Stored
 /// together with the rows, so that a crash neither loses a message nor counts it twice.
 pub type Positions = BTreeMap<String, String>;
+
+/// The part of the positions with the number of the last row.
+pub const NUMBER: &str = "nummer";
 
 /// What came of asking for news.
 #[derive(Debug, Default)]
@@ -60,19 +64,30 @@ pub trait Stream {
     fn read_again(&self) -> bool {
         false
     }
+    /// What the model calls a part of such a source.
+    fn word(&self) -> &'static str {
+        "thema"
+    }
+    /// What the model says about a table, before it is read.
+    fn prepare(&mut self, _table: &str, _: &Origin, _: &[Field]) {}
+    /// What came out with a sample: lines for the table, and questions.
+    fn told(&mut self) -> (String, Vec<String>) {
+        Default::default()
+    }
     /// What came after `from`, but not many more than `most` messages, for one table. Does not wait
     /// for new ones. `from` is stored, so nobody will ask for what was before it again.
     fn read(&mut self, table: &str, topic: &str, from: &Positions, most: usize) -> Result<Read, String>;
 }
 
 pub fn is_stream(address: &str) -> bool {
-    [kafka::PREFIX, mqtt::PREFIX, odata::PREFIX].iter().any(|p| address.starts_with(p))
+    [kafka::PREFIX, mqtt::PREFIX, odata::PREFIX, rest::PREFIX].iter().any(|p| address.starts_with(p))
 }
 
 pub fn check_address(address: &str) -> Result<(), String> {
     match address {
         a if a.starts_with(mqtt::PREFIX) => mqtt::check_address(a),
         a if a.starts_with(odata::PREFIX) => odata::check_address(a),
+        a if a.starts_with(rest::PREFIX) => rest::check_address(a),
         a => kafka::check_address(a),
     }
 }
@@ -84,6 +99,9 @@ pub fn connect(a: &Access, project: &Path, source: &str) -> Result<Box<dyn Strea
     }
     if a.address.starts_with(odata::PREFIX) {
         return Ok(Box::new(OData::connect(a)?));
+    }
+    if a.address.starts_with(rest::PREFIX) {
+        return Ok(Box::new(Rest::connect(a)?));
     }
     Ok(Box::new(Kafka::connect(a)?))
 }
@@ -136,10 +154,17 @@ pub enum About {
     Key,
     /// All of it as text.
     Content,
+    /// Whether the row is gone; only from the log of a database.
+    Gone,
 }
 
 impl About {
-    pub const NAMES: &str = "nummer, zeit, thema, thema/1 (seine erste Ebene), schluessel oder inhalt";
+    pub const NAMES: &str = "nummer, zeit, thema, thema/1 (seine erste Ebene), schluessel oder inhalt, bei 'aenderungen_von' nummer, zeit oder geloescht";
+
+    /// Whether a change in the log of a database has it.
+    pub fn is_logged(&self) -> bool {
+        matches!(self, About::Number | About::Time | About::Gone)
+    }
 
     pub fn parse(s: &str) -> Option<About> {
         Some(match s {
@@ -148,6 +173,7 @@ impl About {
             "thema" => About::Topic(None),
             "schluessel" => About::Key,
             "inhalt" => About::Content,
+            "geloescht" => About::Gone,
             s => About::Topic(Some(s.strip_prefix("thema/")?.parse().ok().filter(|n| *n > 0)?)),
         })
     }
@@ -157,6 +183,7 @@ impl About {
             About::Number => ty == Type::INTEGER,
             About::Time => ty.meaning == Meaning::Timestamp,
             About::Topic(None) => ty == Type::TEXT,
+            About::Gone => ty == Type::BOOL,
             About::Topic(_) | About::Key | About::Content => true,
         }
     }
@@ -205,7 +232,7 @@ fn moment(s: &str) -> Option<Value> {
 }
 
 /// The value of a field, or why there is none.
-fn typed(text: &str, ty: Type) -> Option<Value> {
+pub fn typed(text: &str, ty: Type) -> Option<Value> {
     if ty == Type::TEXT {
         return Some(Value::Utf8(text.into()));
     }
@@ -285,6 +312,8 @@ pub fn rows(m: &Message, topic: &Topic, fields: &[Field], number: &mut i64) -> (
                 Some(About::Topic(None)) => Some(m.topic.clone()),
                 Some(About::Topic(Some(n))) => m.topic.split('/').nth(n - 1).map(str::to_string),
                 Some(About::Key) => m.key.as_deref().map(|k| String::from_utf8_lossy(k).into_owned()),
+                // The model is refused before.
+                Some(About::Gone) => None,
                 Some(About::Content) => whole.as_deref().map(str::to_string),
                 None => inside(&f.heading).and_then(text),
             };

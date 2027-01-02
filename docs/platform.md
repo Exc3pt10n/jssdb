@@ -4,7 +4,7 @@
 
 This is the reference. The [Handbuch](handbuch/README.md) (German) shows the way step by step, with an example.
 
-State: from CSV, Excel and Parquet files, [databases](#databases-as-sources), [streams](streams.md) and [SAP](sap.md) to reports, dashboards and planning forms. It can serve other computers, encrypted and with users and rights, and ships models to a server from Git. It has not run in a company yet; see [known limitations](known-limitations.md).
+State: from CSV, Excel and Parquet files, also [from S3 and Azure](#files-from-the-cloud), [databases](#databases-as-sources), [REST services](rest.md), [streams](streams.md) and [SAP](sap.md) to reports, dashboards and planning forms. It can serve other computers, encrypted and with users and rights, and ships models to a server from Git. It has not run in a company yet; see [known limitations](known-limitations.md).
 
 ## First steps
 
@@ -788,7 +788,7 @@ Values that no node contains stand under `(nicht zugeordnet)`, so that nothing i
 
 ## Databases as sources
 
-`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc). Messages from Kafka or MQTT are described in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md).
+`Rohdaten` can come from a table or query in a database instead of a file in the project, and files can come [from the cloud](#files-from-the-cloud). Databases are read from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc), and there is [InfluxDB](#influxdb). Services of shops, customer relations and other systems that answer in JSON are described in [REST services as sources](rest.md), messages from Kafka or MQTT in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md). From PostgreSQL and SQL Server, new, changed and deleted rows can also be taken [from its log](database-log.md), without reading the table each time.
 
 ```
 jssdb app quelle    verkauf erp postgresql://leser@db.firma.de:5432/erp   set up, asks for the password
@@ -817,7 +817,7 @@ felder:
 
 **With `neu_ab` each run adds what is new** by a column that only grows: a number, a date or a time. Use it for large tables, and know what it cannot see:
 
-- **Deleted rows stay,** and so do changes that leave the column as it was. `ausfuehren --neu` reads the source anew and puts both right.
+- **Deleted rows stay,** and so do changes that leave the column as it was. `ausfuehren --neu` reads the source anew and puts both right. With PostgreSQL and SQL Server, [the log](database-log.md) tells both.
 - **Changed rows come again** if the column is the time of the change. A `bestand` with `ueberschreiben` then has the new value; with `addieren` both would count.
 - **Rows that were committed late** can have a smaller value than one that is loaded already. `ueberlappung` goes back a little in every run: minutes for a `zeitpunkt`, days for a `datum`, otherwise numbers. Choose it longer than transactions in the source take. Rows that are here already are not added twice.
 - **A new column or another query** reads the source anew. This is refused if the source does not go back as far as the table, because the older rows would be lost.
@@ -909,6 +909,108 @@ Everything said above about copies, `neu_ab`, passwords and backups holds here t
 - **Dates** are often texts such as `20270131` in SAP systems. Convert them with `TO_DATE("BUDAT", 'YYYYMMDD') AS "BUDAT"`. Without that, `neu_ab` refuses the column.
 - **Clients:** tables of ABAP systems hold all clients, so add `WHERE "MANDT" = '100'`.
 
+### InfluxDB
+
+```
+jssdb app quelle    halle messung influxdb:https://influx.firma.de:8086/werk            versions 2 and 3: asks for a token
+jssdb app quelle    halle messung "influxdb:https://leser@influx.firma.de:8086/werk"    version 1: asks for the password
+jssdb app vorschlag halle luft --quelle messung                                         propose a model for a measurement
+```
+
+Behind the server stands the database, which version 2 calls a bucket; write a blank in its name as `%20`. `?rp=NAME` at the end chooses a retention policy. A token that may only read this database is enough. Certificates, `--ca`, `--unverschluesselt` and the place of the secret are as for PostgreSQL. Without `https`, `--unverschluesselt` is needed unless InfluxDB runs on the same computer. A server in `HTTPS_PROXY` or `HTTP_PROXY` is used unless `NO_PROXY` names InfluxDB.
+
+**The query** is in the language that the version speaks: InfluxQL for versions 1 and 2, SQL for version 3. Flux does not work.
+
+```yaml
+tabelle: luft_roh
+art: rohdaten
+quelle: messung
+abfrage: abfragen/luft_roh.sql
+neu_ab: time
+ueberlappung: 60        # minutes
+felder:
+  time: zeitpunkt
+  halle: text
+  temp: gleitkomma
+```
+
+```sql
+SELECT mean("temp") AS "temp" FROM "luft" WHERE time <= now() GROUP BY time(1h), "halle" fill(none)
+```
+
+In InfluxQL the tags behind `GROUP BY` are columns of the result too. Times arrive in UTC, as everywhere in the platform, and with millionths of a second; what is finer is cut off.
+
+**Only new values.** A proposal has `neu_ab: time`, so each run asks for what is not older than the newest value here, and goes back 60 minutes for values that came late. Choose `ueberlappung` longer than a device can be without a connection, or its values from that time are missing here. A value that was written again within that time replaces the old one, because time and tags are the key of the proposed table. A point without one of the tags has an empty text there.
+
+- **What InfluxDB deletes after its retention time stays here.** So the history can be longer than in the source. `--neu` is refused if it would lose rows.
+- **Groups of time,** such as `GROUP BY time(1h)`: the last one is not complete yet. Go back at least as long as a group, so that the next run replaces it. Groups of which only a part would be read are left out.
+- **Only some functions,** because a run reads only the last part of the time. With `neu_ab`, InfluxQL may use `COUNT`, `SUM`, `MEAN`, `MEDIAN`, `MODE`, `SPREAD`, `STDDEV`, `MIN`, `MAX`, `FIRST`, `LAST`, `PERCENTILE` and `DISTINCT` with `GROUP BY time(...)`, and functions of a single value such as `ROUND`. Others, such as `DIFFERENCE`, `INTEGRAL`, `TOP` and `fill(previous)`, and `LIMIT` are refused. Compute them in the `umrechnung`, or leave out `neu_ab`.
+- **Clocks that are ahead.** One point from the year 2036 would hide everything that comes after it. So proposed queries end with `WHERE time <= now()`. Keep that in your own.
+
+**Only reading.** InfluxQL could write with `INTO`. So that word and a `;` before the end are refused anywhere in a query, also in names, texts and comments.
+
+**Names that do not exist.** InfluxQL says nothing about them. A wrong database or measurement stops the run if nothing comes, but a field with a wrong name is only empty.
+
+**InfluxDB 3 Core** reads only about the last 72 hours in one query. For the first run, limit the query, for example with `WHERE time >= now() - INTERVAL '2 days'`, or raise `--query-file-limit` on the server until all is loaded. Later runs only ask for new rows.
+
+**Averages.** Numbers with decimals are proposed as averages over time, because most are measured states such as a temperature. For a counter or an amount change `zusammenfassen`.
+
+InfluxDB knows no transactions: tables of one run can differ by what was written meanwhile. A run stops and the old data stay if the answer ends too early.
+
+| Version | Tried by hand |
+|---|---|
+| 1.8.10 | yes, without sign-in |
+| 1.12.4 | yes, with user and password |
+| 2.7.12, 2.10.3 | yes, with a token |
+| 3.12.4 Core | yes, with a token |
+| 3 Enterprise, InfluxDB Cloud, company proxies | **no** |
+
+1 million points with two tags and two fields take 5 to 7 seconds until all tables are stored, and 1 second if nothing is new (versions 1.8, 2.7 and 3.12, one run each, 4-core cloud machine, 2027-01-02). The first run needed 0.9 GB of memory. The automatic tests use a stand-in that answers as these versions did.
+
+### Files from the cloud
+
+CSV, Excel and Parquet files can also come from Amazon S3, from services that speak its protocol (such as MinIO, Ceph, SeaweedFS, Cloudflare R2 or those of other providers) and from Azure Blob Storage. JSSDB lists and reads them, and never writes there:
+
+```
+jssdb app quelle    verkauf ablage s3://SCHLUESSEL@s3.eu-central-1.amazonaws.com/BUCKET/ORDNER     set up, asks for the secret key
+jssdb app quelle    verkauf ablage azure://KONTO@KONTO.blob.core.windows.net/CONTAINER/ORDNER      the same for Azure
+jssdb app quelle    verkauf ablage                                     patterns for the files there, with their number and size
+jssdb app vorschlag verkauf "auftraege/*.csv" --quelle ablage          propose a model from the last one by name
+```
+
+```yaml
+# in the file of a table with art: rohdaten
+quelle: ablage
+datei: "lager/jahr=*/monat=*/*.parquet"   # below the address of the source
+felder:
+  jahr: {typ: ganzzahl, aus_dateiname: 1}   # the first *
+  monat_nr: {typ: ganzzahl, aus_dateiname: 2}
+  filiale: text
+  menge: ganzzahl
+```
+
+Everything said about [files and patterns](#files) holds here too: each file is a delivery and counts once, `lieferung: vollstaendig` takes only the last one by name, and `blatt` chooses a sheet. What is different:
+
+- **Each part of the path may have one `*`.** What it stands for can be a column: `aus_dateiname: ja` or the number of the `*`. `vorschlag` turns folders like `jahr=2027` into columns and puts them into the key. In folders, capitals make a difference.
+- **Only new files are fetched.** Each run lists the files that fit and fetches those whose size or tag (`ETag`) is new. With the same content as an earlier one, such as a copy under another name, a file does not count again. One that was changed is another delivery, and as in the project folder, rows of the old one stay unless the key replaces them.
+- **Files deleted there stay here.** But a change to the description of the table reads all files anew. If some are gone by then, their rows are kept, and a column that they have cannot be changed or removed any more.
+- **A file is stored on this computer only while it is loaded,** in a folder inside the database directory that nobody else may open. That takes room for up to 16 files at once, or for one large one.
+- **If a transfer breaks off** or a file is replaced meanwhile, the run stops and the data stay as they were. Short failures are tried again first.
+
+| Sign-in | Address | Secret |
+|---|---|---|
+| S3: access key | `s3://SCHLUESSEL@SERVER/BUCKET` | The secret key that belongs to it |
+| Azure: shared access signature | `azure://KONTO.blob.core.windows.net/CONTAINER` | The SAS token, with `sig=` in it |
+| Azure: application in Entra ID | The same with `?mandant=MANDANT&anwendung=ANWENDUNG` | The secret of the application |
+| Azure: key of the account | `azure://KONTO@KONTO.blob.core.windows.net/CONTAINER` | The key. It can do everything, so take one of the others if you can |
+| Public files | Without `SCHLUESSEL@` or `KONTO@` | None |
+
+**Rights.** Give this access nothing but listing and reading: `s3:ListBucket` and `s3:GetObject`, in Azure the role "Storage Blob Data Reader" or a SAS with `r` and `l` for the container. The region is taken from the name of an Amazon server; for others `?region=...` sets it, and without it is `us-east-1`. Certificates, `--ca`, `--unverschluesselt` and storing the secret are as with databases. If the computer reaches the internet through a proxy, set `HTTPS_PROXY`.
+
+**Limits.** Not possible are roles and temporary keys of AWS, compressed CSV files (`.csv.gz`) and files in an archive tier. More than a million files for one table are refused. New files come with each run, not with `alle_sekunden`. Deleting [a person](#the-data-of-one-person) does not touch files in the cloud: delete the person there too. Later runs leave them out here in any case.
+
+**What it was tried with:** SeaweedFS (S3) and Azurite (Azure) on the same computer, with signatures checked, and listing a public bucket of Amazon. Not tried: a private bucket at Amazon, a real Azure account and a real sign-in with Entra ID. 5,000 small files and one of 164 MB with 6 million rows took 18.5 seconds in the first run and 0.13 in the second, when nothing was new (one run each, 4-core cloud machine, service on the same computer, 2027-01-02).
+
 ## What a run does
 
 1. **Deliveries.** [Databases](#databases-as-sources) are read as described above. If a file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error. While the page runs, it remembers the checksum of a file as long as its size and time of change stay the same. On Windows this means that a file replaced by another of the same size, with the old time set by hand, is noticed only after the next start.
@@ -985,7 +1087,7 @@ alle_sekunden: 10              # only new rows from databases and streams, 5 to 
 
 One of them is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
 
-**New rows within seconds.** `alle_sekunden` asks only [streams](streams.md) and the databases of tables with [`neu_ab`](#databases-as-sources), and only for new rows, then computes what follows from them. So it needs at least one such table. Everything else waits for the next whole run: files, copies of tables without `neu_ab`, and changes of the model. Give the project a whole run too, for example `taeglich`. The seconds count from the end of one look to the beginning of the next, so a slow source is not asked without a pause. The database needs an index on the column in `neu_ab`; otherwise it reads the whole table each time.
+**New rows within seconds.** `alle_sekunden` asks only [streams](streams.md), tables that follow [the log of a database](database-log.md) and the databases of tables with [`neu_ab`](#databases-as-sources), and only for new rows, then computes what follows from them. So it needs at least one such table. Everything else waits for the next whole run: files, [REST services](rest.md), copies of tables without `neu_ab`, and changes of the model. Give the project a whole run too, for example `taeglich`. The seconds count from the end of one look to the beginning of the next, so a slow source is not asked without a pause. The database needs an index on the column in `neu_ab`; otherwise it reads the whole table each time.
 
 In the log these runs have the `anlass` `Neue Zeilen`. If nothing is new, no row is written, and runs one after the other that say the same share one, with the `beginn` of the first and the `ende` of the last. If the source cannot be reached, the page says since when, and the platform goes on asking.
 

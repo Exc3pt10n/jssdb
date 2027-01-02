@@ -7,7 +7,7 @@ For whoever decides about using JSSDB in a company, and for testers from outside
 ## What there is to attack
 
 ```
-browser ── HTTPS ──┐                            ┌── sources: PostgreSQL, ODBC, OData, Kafka, MQTT
+browser ── HTTPS ──┐                            ┌── sources: PostgreSQL, ODBC, InfluxDB, OData, Kafka, MQTT, S3, Azure
 jssdb app ─ HTTPS ─┤ one process: pages, rights,├── Active Directory (LDAPS) or provider (HTTPS)
  (hochladen,       │ model, runs, database      └── mail server, webhooks
   ausliefern)      └── project folder: model, data, zugang/
@@ -85,7 +85,8 @@ With one exception JSSDB connects only to what was set up on the command line. T
 
 | To | Protected by | If it does not answer |
 |---|---|---|
-| PostgreSQL, Kafka, MQTT, OData | TLS with a checked certificate. Without it only on the same computer or with `--unverschluesselt` | The run says so, the data stay as they are |
+| PostgreSQL, InfluxDB, Kafka, MQTT, OData | TLS with a checked certificate. Without it only on the same computer or with `--unverschluesselt` | The run says so, the data stay as they are |
+| S3, Azure Blob Storage | TLS with a checked certificate, as for PostgreSQL. Only listing and reading. No redirects. Keys sign each request and are not sent; a SAS token and the secret of an application in Entra ID are. Names of files from there never become paths here | The same |
 | ODBC | The driver and its address decide. JSSDB gives a hint if it does not ask for encryption | The same |
 | Active Directory | LDAPS only | 5 seconds, then the next server. Who is signed in stays for about an hour |
 | Provider (OpenID Connect) | HTTPS only, no redirects | The same |

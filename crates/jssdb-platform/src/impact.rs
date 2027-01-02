@@ -30,7 +30,7 @@ fn plain(all: &[(String, usize)]) -> Vec<&str> {
 fn same_field(a: &Field, b: &Field) -> bool {
     let of = |f: &Field| f.unit_of.as_ref().map(|u| u.0.clone());
     let total = |f: &Field| f.total.as_ref().map(|t| (t.fold, t.over.as_ref().map(|o| o.0.clone())));
-    (a.ty, a.update, a.from_name, &a.heading, &a.unit, of(a), total(a)) == (b.ty, b.update, b.from_name, &b.heading, &b.unit, of(b), total(b))
+    (a.ty, a.update, (a.from_name, a.star), &a.heading, &a.unit, of(a), total(a)) == (b.ty, b.update, (b.from_name, b.star), &b.heading, &b.unit, of(b), total(b))
 }
 
 fn table(a: &Table, b: &Table) -> Diff {
@@ -42,7 +42,7 @@ fn table(a: &Table, b: &Table) -> Diff {
         ..Diff::default()
     };
     let valid = |t: &Table| t.valid.as_ref().map(|v| (v.from.0.clone(), v.to.0.clone()));
-    let source = |t: &Table| t.origin.as_ref().map(|o| (o.source.clone(), o.sql.1.clone(), o.topic.clone()));
+    let source = |t: &Table| t.origin.as_ref().map(|o| (o.source.clone(), o.sql.1.clone(), o.topic.clone(), o.log.clone()));
     let guides = |t: &Table| [&t.order, &t.deleted].map(|c| c.as_ref().map(|c| c.0.clone()));
     let turn = |t: &Table| t.turn.as_ref().map(|t| format!("{t:?}"));
     d.whole = a.kind != b.kind || a.whole != b.whole || valid(a) != valid(b) || a.file != b.file || a.part != b.part || a.format != b.format

@@ -8,6 +8,8 @@ use jiff::{SignedDuration, ToSpan};
 use jssdb_odbc::{Column, Error, kind};
 use jssdb_types::Meaning;
 
+pub mod log;
+
 pub const PREFIX: &str = "odbc:";
 
 /// As long as those of PostgreSQL.
@@ -158,6 +160,13 @@ pub fn advice(address: &str) -> Option<String> {
 
 impl Odbc {
     pub fn connect(a: &Access) -> Result<Odbc, String> {
+        let mut out = Odbc::open(a)?;
+        out.begin()?;
+        Ok(out)
+    }
+
+    /// Without a transaction, so that each query sees what is there by then.
+    fn open(a: &Access) -> Result<Odbc, String> {
         check_address(&a.address)?;
         if a.trust != Trust::System {
             return Err("--ca und --unverschluesselt gelten nicht für ODBC. Schreib in die Adresse, was der Treiber dafür kennt".into());
@@ -179,9 +188,7 @@ impl Odbc {
         let connection = jssdb_odbc::Connection::new(&text, LOGIN_SECONDS).map_err(hide)?;
         let quote = connection.quote().chars().next().filter(|c| !c.is_whitespace()).unwrap_or('"');
         let product = Product::of(&connection.product());
-        let mut out = Odbc { connection, quote, product };
-        out.begin()?;
-        Ok(out)
+        Ok(Odbc { connection, quote, product })
     }
 
     /// See to it that all tables are read as of one moment, where that disturbs nobody who writes.
@@ -432,7 +439,7 @@ impl Connection for Odbc {
             let columns = columns.map_err(|e| format!("die Tabelle {table} gibt es dort nicht, oder der Nutzer darf sie nicht lesen ({e})"))?;
             let names: Vec<_> = columns.iter().map(|c| format!("  {}", self.ident(&c.name))).collect();
             let sql = format!("SELECT\n{}\nFROM {full}\n", names.join(",\n"));
-            return Ok(Described { sql, columns: columns.iter().map(|c| (c.name.clone(), model_type(c, self.product))).collect(), key: Vec::new() });
+            return Ok(Described { sql, columns: columns.iter().map(|c| (c.name.clone(), model_type(c, self.product))).collect(), key: Vec::new(), since: None });
         }
         let text = |r: &[Option<String>], i: usize| r.get(i).cloned().flatten().filter(|t| !t.is_empty());
         let first = &found[0];
@@ -458,7 +465,7 @@ impl Connection for Odbc {
                 s.read(usize::MAX, &mut |r| key.extend(text(&r, 0))).map_err(message)?;
             }
         }
-        Ok(Described { sql, columns, key })
+        Ok(Described { sql, columns, key, since: None })
     }
 
     fn headings(&mut self, sql: &str) -> Result<Vec<String>, (Option<usize>, String)> {

@@ -3,8 +3,9 @@
 use crate::backup::back_up;
 use crate::points;
 use crate::restoring::{no_backup, rehearse, restore};
-use crate::build::{Change, Load, compute, is_log_long};
+use crate::build::{Change, Load, is_log_long, preview};
 use crate::check::{check, hints};
+use crate::cloud::{Cloud, is_cloud};
 use crate::model::{hint, Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
@@ -32,7 +33,7 @@ use crate::odbc::{advice, parts};
 use crate::company::{self, Company, Way};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
 use crate::stream::is_stream;
-use crate::suggest::{check_new, sap_part, Sample, Suggestion, name_of, series, suggest, suggest_stream, suggest_table};
+use crate::suggest::{check_new, sap_part, InCloud, Sample, Suggestion, name_of, series, suggest, suggest_from, suggest_stream, suggest_table, Told};
 use crate::web::{FOR_OTHERS, Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -50,7 +51,9 @@ jssdb app - Anwendungen aus Textdateien
                                                   mit --bereich NAME in diesem Bereich,
                                                   mit --mit-planung auch eine Planung
   jssdb app vorschlag  PROJEKT TABELLE --quelle NAME [--name NAME]
-                                                  dasselbe für eine Tabelle in einer Datenbank
+                                                  dasselbe für eine Tabelle in einer Datenbank; mit
+                                                  --aus-log kommen nach dem ersten Lauf nur noch
+                                                  Änderungen aus deren Log (PostgreSQL, SQL Server)
   jssdb app quelle     PROJEKT                    zeigen, welche Datenbanken dieser Rechner kennt
   jssdb app quelle     PROJEKT NAME               deren Tabellen zeigen
   jssdb app quelle     PROJEKT NAME postgresql://NUTZER@SERVER:5432/DATENBANK
@@ -58,6 +61,15 @@ jssdb app - Anwendungen aus Textdateien
            [--ca DATEI | --unverschluesselt]      eine Datenbank einrichten oder ändern, nachdem die
                                                   Verbindung geklappt hat; mit --loeschen vergessen.
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
+  jssdb app quelle     PROJEKT NAME s3://SCHLUESSEL@SERVER/BUCKET
+  jssdb app quelle     PROJEKT NAME azure://KONTO@KONTO.blob.core.windows.net/CONTAINER
+                                                  dasselbe für Dateien in der Cloud
+  jssdb app vorschlag  PROJEKT \"ORDNER/*.csv\" --quelle NAME
+                                                  ein Modell für alle Dateien, die so heißen
+  jssdb app quelle     PROJEKT NAME rest:https://SERVER/PFAD
+           [--anmeldung ART] [--darf-senden]      eine REST-Schnittstelle einrichten. ART ist bearer,
+                                                  \"kopfzeile NAME\", \"parameter NAME\" oder
+                                                  \"oauth https://ADRESSE\"
   jssdb app nachricht  PROJEKT                    zeigen, wer erfährt, wenn Daten nicht wie geplant laden,
                                                   Sicherungen scheitern oder die Platte voll wird
   jssdb app nachricht  PROJEKT NAME teams         einen Kanal in Teams einrichten. Fragt nach der Adresse
@@ -225,6 +237,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let (mut release, mut save, mut releasers, mut only, mut emergency, mut reason_given, mut own) = (None, None, None, None, None, None, false);
     let (mut verify, mut visits, mut forward_to, mut stay): (_, _, Option<String>, Option<String>) = (false, false, None, None);
     let mut planning = false;
+    let mut logged = false;
+    let (mut sign, mut sends) = (None, false);
     let (mut keep_sums, mut empty): (bool, Vec<String>) = (false, Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -239,6 +253,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             "--rollen" => &mut roles,
             "--nutzer" => &mut login,
             "--ca" => &mut authority,
+            "--anmeldung" => &mut sign,
             "--ja" => &mut agreed,
             "--stichtag" => &mut on_day,
             "--bis" => &mut until,
@@ -303,6 +318,14 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 open_line = true;
                 continue;
             }
+            "--aus-log" => {
+                logged = true;
+                continue;
+            }
+            "--darf-senden" => {
+                sends = true;
+                continue;
+            }
             "--mit-planung" => {
                 planning = true;
                 continue;
@@ -335,6 +358,9 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if area.is_some() && positional.first() != Some(&"vorschlag") && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren" | &"ausliefern" | &"freigabe")) {
         return Err("--bereich gehört nur zu 'vorschlag', 'vorschau', 'ausfuehren', 'ausliefern' und 'freigabe'".into());
     }
+    if logged && !(positional.first() == Some(&"vorschlag") && source.is_some()) {
+        return Err("--aus-log gehört nur zu 'vorschlag' mit --quelle".into());
+    }
     if (name.is_some() || sheet.is_some() || source.is_some() || planning) && positional.first() != Some(&"vorschlag") {
         return Err("--name, --blatt, --mit-planung und --quelle gehören nur zu 'vorschlag'".into());
     }
@@ -344,6 +370,9 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let connects = matches!(positional[..], ["quelle", _, _, _] | ["nachricht", _, _, _]);
     if (to.is_some() || from.is_some()) && !matches!(positional[..], ["nachricht", _, _, _]) || trial && !matches!(positional[..], ["nachricht", _, _] | ["protokoll", _]) {
         return Err("--an, --von und --testen gehören nur zu 'nachricht PROJEKT NAME', --testen auch zu 'protokoll PROJEKT'".into());
+    }
+    if (sign.is_some() || sends) && !matches!(positional[..], ["quelle", _, _, _]) {
+        return Err("--anmeldung und --darf-senden gehören nur zu 'quelle' mit einer ADRESSE".into());
     }
     let is_protocol = positional.first() == Some(&"protokoll");
     let is_person = positional.first() == Some(&"person");
@@ -422,10 +451,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     match positional[..] {
         [] => say(out, USAGE),
         ["vorschlag", project, table] if source.is_some() => {
-            if sheet.is_some() {
-                return Err("--blatt geht nicht zusammen mit --quelle".into());
-            }
-            propose_table(Path::new(project), table, source.unwrap_or_default(), &Wish { name, sheet: None, area: area.as_deref(), planning }, out)
+            propose_table(Path::new(project), table, source.unwrap_or_default(), &Wish { name, sheet, area: area.as_deref(), planning }, logged, out)
         }
         ["quelle", project] => {
             let all = Sources::of(Path::new(project)).read()?;
@@ -433,17 +459,27 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 return say(out, "Auf diesem Rechner ist keine Datenbank als Quelle eingerichtet");
             }
             for (name, a) in all {
-                let how = if a.trust == Trust::Unencrypted { " (unverschlüsselt)" } else { "" };
-                say(out, &format!("{name}: {}{how}", a.address))?;
+                say(out, &format!("{name}: {}", a.shown()))?;
             }
             Ok(())
         }
         ["quelle", project, name] if delete => {
+            let_go_of_log(Path::new(project), name, out)?;
             Sources::of(&existing(Path::new(project))?).change(&user(), |all| all.remove(name).map(|_| ()).ok_or(format!("die Quelle '{name}' gibt es nicht")))?;
             say(out, &format!("'{name}' ist gelöscht. Geladene Daten bleiben"))
         }
         ["quelle", project, name] => {
             let mut links = Links::of(Path::new(project));
+            if is_cloud(&links.access(name)?.address) {
+                let (all, complete) = links.cloud(name)?.overview()?;
+                if all.is_empty() {
+                    say(out, "Dort liegen keine Dateien")?;
+                }
+                for (pattern, count, bytes) in all {
+                    say(out, &format!("{pattern}: {}, {}", if count == 1 { "eine Datei".into() } else { format!("{count} Dateien") }, crate::upload::show_size(bytes)))?;
+                }
+                return if complete { Ok(()) } else { say(out, "Es gibt noch mehr, gezeigt ist nur, was unter den ersten 100.000 Dateien ist") };
+            }
             if is_stream(&links.access(name)?.address) {
                 for (topic, count) in links.stream(name)?.topics()? {
                     say(out, &count.map_or(topic.clone(), |n| format!("{topic}: etwa {n} Nachrichten")))?;
@@ -456,7 +492,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             Ok(())
         }
         ["quelle", project, name, address] => {
-            add_source(Path::new(project), name, address, trust(authority, open_line)?, out)
+            let access = Access { address: address.into(), password: None, trust: trust(authority, open_line)?, sign, sends };
+            add_source(Path::new(project), name, access, out)
         }
         ["nachricht", project] => {
             let all = Ways::of(Path::new(project)).read()?;
@@ -571,7 +608,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             let dir = database(project);
             // Opening a database would create it.
             let db = if dir.is_dir() { open(&dir)?.database().clone() } else { Database::default() };
-            show(&compute(&p, &db, load, &Progress::default())?, out)?;
+            show(&preview(&p, &db, load)?, out)?;
             if let Some(text) = since_last_run(&p).filter(|t| !t.is_empty()) {
                 say(out, &format!("\n{text}"))?;
             }
@@ -1310,13 +1347,17 @@ fn fetch_tests(
 }
 
 /// Remember a database once it has answered.
-fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut dyn Write) -> Done {
+fn add_source(project: &Path, name: &str, mut access: Access, out: &mut dyn Write) -> Done {
+    let address = access.address.clone();
+    let (address, is_rest) = (address.as_str(), address.starts_with(crate::rest::PREFIX));
+    if (access.sign.is_some() || access.sends) && !is_rest {
+        return Err("--anmeldung und --darf-senden gehören nur zu Adressen, die mit rest: beginnen".into());
+    }
     if !is_name(name) {
         return Err(format!("'{name}' geht nicht als Name: nur Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
     }
     check_address(address)?;
-    let password = Some(ask_password(name)?).filter(|p| !p.is_empty());
-    let access = Access { address: address.into(), password, trust };
+    access.password = Some(ask_password(name)?).filter(|p| !p.is_empty());
     if let Some(a) = advice(address) {
         say(out, &a)?;
     }
@@ -1324,7 +1365,9 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
         say(out, crate::odata::ADVICE)?;
     }
     let stream = is_stream(address);
+    let cloud = is_cloud(address);
     let found = match stream {
+        _ if cloud => Cloud::connect(&access)?.check().map(|()| "Dateien lassen sich auflisten".into())?,
         true => crate::stream::connect(&access, project, name)?.check()?,
         false => format!("{} Tabellen sind lesbar", connect(&access)?.tables()?.len()),
     };
@@ -1333,9 +1376,30 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
         all.insert(name.into(), access);
         Ok(())
     })?;
+    if is_rest {
+        return say(out, &format!(
+            "'{name}' ist eingerichtet, {found}. Adresse und Geheimnis stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
+             Was es dort gibt, sagt die Beschreibung der Schnittstelle. Weiter mit einem Pfad daraus: jssdb app vorschlag {} \"orders?limit=50\" --quelle {name} --name bestellung", project.display()));
+    }
     say(out, &format!(
         "'{name}' ist eingerichtet, {found}. Adresse und Passwort stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
-         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(), if address.starts_with(crate::odata::PREFIX) { "ENTITAET" } else if stream { "THEMA" } else { "TABELLE" }))
+         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(), if cloud { "\"ORDNER/*.csv\"" } else if address.starts_with(crate::odata::PREFIX) { "ENTITAET" } else if stream { "THEMA" } else { "TABELLE" }))
+}
+
+/// A source that is forgotten must not go on keeping its log for us. If it cannot be told, it is forgotten all the same.
+fn let_go_of_log(project: &Path, name: &str, out: &mut dyn Write) -> Done {
+    let Some(access) = Sources::of(project).read()?.remove(name) else { return Ok(()) };
+    let place = crate::log::name_there(project, name, true)?;
+    // Without a name of our own, no log was ever read.
+    if !project.join("zugang").join(crate::log::FILE).exists() {
+        return Ok(());
+    }
+    match crate::log::end(&access, &place) {
+        Ok(false) => Ok(()),
+        Ok(true) => say(out, "Die Datenbank hebt ihr Log nicht länger für JSSDB auf"),
+        Err(e) => say(out, &format!("Achtung: Falls JSSDB Änderungen aus dem Log dieser Datenbank las, hebt sie es weiter auf, bis ihre Platte voll ist. Abmelden ging nicht: {e}. \
+            Ein Verwalter der Datenbank führt dort aus: SELECT pg_drop_replication_slot('{place}');")),
+    }
 }
 
 /// So many rows tell what a table is like.
@@ -1370,13 +1434,30 @@ impl Wish<'_> {
     }
 }
 
-fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: &mut dyn Write) -> Done {
+fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, logged: bool, out: &mut dyn Write) -> Done {
     let (name, area) = (wish.name.clone(), wish.area);
     let p = read(project)?;
     let mut links = Links::of(project);
-    if is_stream(&links.access(&source)?.address) {
+    let access = links.access(&source)?;
+    if logged && is_cloud(&access.address) {
+        return Err(format!("die Quelle '{source}' enthält Dateien. --aus-log ist für Datenbanken"));
+    }
+    if is_cloud(&access.address) {
+        return propose_cloud(project, &p, links.cloud(&source)?, &source, table, wish, out);
+    }
+    if wish.sheet.is_some() {
+        return Err("--blatt gibt es bei --quelle nur für Excel-Dateien in der Cloud".into());
+    }
+    if logged && is_stream(&access.address) {
+        return Err(format!("die Quelle '{source}' ist ein Strom und bringt ohnehin nur Neues. --aus-log ist für Datenbanken"));
+    }
+    // First, because it says what an administrator of the database has to do.
+    let told = if logged { Some(crate::log::check(&access, table).map_err(|e| format!("Quelle '{source}': {e}"))?) } else { None };
+    if is_stream(&access.address) {
         // The gateway of SAP puts before each name what kind of data it is.
-        let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| table.strip_prefix(p)).unwrap_or(table);
+        let short = table.split('?').next().unwrap_or(table).trim_end_matches('/').rsplit('/').next().unwrap_or(table);
+        let short = short.strip_suffix(".json").unwrap_or(short);
+        let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| short.strip_prefix(p)).unwrap_or(if links.access(&source)?.address.starts_with(crate::rest::PREFIX) { short } else { table });
         let name = name.unwrap_or_else(|| name_of(short));
         let link = links.stream(&source)?;
         // Before a message is taken from anybody, and before the name becomes part of a path.
@@ -1388,7 +1469,9 @@ fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: 
                 return Err(format!("in '{table}' ist nichts, daraus lässt sich nichts ableiten. Bei MQTT wartet der Befehl 10 Sekunden auf welche"));
             }
             let key = if link.read_again() { Some(link.key(table)?) } else { None };
-            let mut s = suggest_stream(&crate::area::within(&p, area), &name, (&source, table), &messages, key).map_err(|e| format!("{table}: {e}"))?;
+            let (lines, questions) = link.told();
+            let about = Told { word: link.word(), key, lines, questions };
+            let mut s = suggest_stream(&crate::area::within(&p, area), &name, (&source, table), &messages, about).map_err(|e| format!("{table}: {e}"))?;
             wish.grant(&p, &mut s);
             write_suggestion(project, &s, None)?;
             Ok((s, messages.len()))
@@ -1408,7 +1491,13 @@ fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: 
         return Ok(());
     }
     let link = links.get(&source)?;
-    let described = link.describe(table)?;
+    let mut described = link.describe(table)?;
+    if let Some(l) = told {
+        described.columns.retain(|c| l.columns.contains(&c.0));
+        if !l.key.is_empty() {
+            described.key = l.key;
+        }
+    }
     // Names in SAP systems look like /BIC/AZSALES2.
     let parts = parts(table);
     let last = parts.last().and_then(|p| p.rsplit('/').next()).unwrap_or(table);
@@ -1416,12 +1505,81 @@ fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: 
     let mut rows = Vec::new();
     let columns: Vec<&str> = described.columns.iter().map(|c| c.0.as_str()).collect();
     link.read(&described.sql, &columns, None, Some(SAMPLE), &mut |r| rows.push(r))?;
-    let complete = rows.len() < SAMPLE as usize;
-    let mut s = suggest_table(&crate::area::within(&p, area), &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
+    // Where rows are only added, others will come.
+    let complete = rows.len() < SAMPLE as usize && described.since.is_none();
+    let mut s = suggest_table(&crate::area::within(&p, area), &name, Sample { source, table: described, rows, complete, log: logged.then(|| table.to_string()) }).map_err(|e| format!("{table}: {e}"))?;
     wish.grant(&p, &mut s);
     write_suggestion(project, &s, None)?;
     s.questions.extend(known_before(project, &p)?);
     tell(project, &s, out)
+}
+
+/// A model for files in the cloud: `file` is one of them or a pattern.
+fn propose_cloud(project: &Path, p: &Project, cloud: &Cloud, source: &str, file: &str, wish: &Wish, out: &mut dyn Write) -> Done {
+    let (files, _) = cloud.find(file)?;
+    // The last one is most likely the latest.
+    let sample = files.iter().rev().find(|f| f.size > 0);
+    let sample = sample.ok_or_else(|| format!("'{file}' gibt es in der Quelle '{source}' nicht oder nur ohne Inhalt. Was da ist, zeigt: jssdb app quelle {} {source}", project.display()))?;
+    let last = |path: &str| path.rsplit('/').next().unwrap_or("").to_string();
+    let name = wish.name.clone().unwrap_or_else(|| {
+        let text = last(file);
+        let stem = text.rsplit_once('.').map_or(text.as_str(), |s| s.0);
+        let plain = stem.split('*').next().unwrap_or("").trim_end_matches(|c: char| !c.is_alphanumeric());
+        // Programs call parts of a table like this.
+        let telling = |n: &&str| !n.is_empty() && !["part", "data", "export"].contains(n);
+        let folder = file.rsplit('/').skip(1).find(|f| !f.contains(['*', '=']));
+        let stem = name_of(Some(plain).filter(telling).or(folder).unwrap_or(source));
+        series(&stem).map_or(stem.clone(), |(start, _)| start.trim_end_matches('_').into())
+    });
+    check_new(p, &name)?;
+    let stars: Vec<&str> = file.split('/').filter(|f| f.contains('*')).collect();
+    let values = |i: usize| files.iter().map(move |f| f.star.split('/').nth(i).unwrap_or("")).collect::<Vec<_>>();
+    let ty = |values: &[&str]| {
+        let all = |fits: &dyn Fn(&str) -> bool| values.iter().all(|v| fits(v));
+        match () {
+            _ if all(&|v| (1..=4).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())) => crate::model::Type::INTEGER,
+            _ if all(&|v| v.len() == 10 && crate::csv::value(v, crate::model::Type::DATE, &Default::default()).is_some()) => crate::model::Type::DATE,
+            _ => crate::model::Type::TEXT,
+        }
+    };
+    let folders = stars.iter().enumerate().filter_map(|(i, part)| {
+        let key = part.strip_suffix("=*")?;
+        Some((key.to_string(), i + 1, ty(&values(i)), sample.star.split('/').nth(i).unwrap_or("").to_string()))
+    }).collect();
+    let in_cloud = InCloud { source, star: (stars.len() == 1 && files.len() > 1 && last(file).contains('*')).then(|| ty(&values(0))), folders };
+
+    let path = Keep::new(&sample.name)?;
+    cloud.fetch(sample, || crate::users::create_private(&path.0)).map_err(|e| format!("{}: {e}", sample.name))?;
+    let look = Look::at(&path.0).map_err(|e| format!("{}: {e}", sample.name))?.called(&last(&sample.name));
+    let mut s = suggest_from(&crate::area::within(p, wish.area), (&name, wish.name.is_some()), file, wish.sheet.clone(), &look, Some(in_cloud)).map_err(|e| format!("{}: {e}", sample.name))?;
+    if files.len() > 1 {
+        s.questions.insert(0, format!("Auf {file} passen {} Dateien. Jede gilt als eine Lieferung, und neue kommen mit jedem Lauf dazu. Angesehen habe ich nur {}. Sind die anderen gleich aufgebaut?", files.len(), sample.name));
+    }
+    wish.grant(p, &mut s);
+    write_suggestion(project, &s, None)?;
+    s.questions.extend(known_before(project, p)?);
+    tell(project, &s, out)
+}
+
+/// A place for one file that is gone afterwards.
+struct Keep(PathBuf);
+
+impl Keep {
+    /// With the ending of `name`, if it says what kind of file it is.
+    fn new(name: &str) -> Result<Keep, String> {
+        let end = match crate::source::kind(name) {
+            crate::source::Kind::Csv => "csv".into(),
+            _ => name.rsplit('.').next().unwrap_or("").to_ascii_lowercase(),
+        };
+        // Nobody else can have guessed it.
+        Ok(Keep(std::env::temp_dir().join(format!("jssdb-{}.{end}", crate::users::random_text()?))))
+    }
+}
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Asks whether names that a proposal has brought are others for something that was there.
@@ -1575,7 +1733,7 @@ fn is_known(project: &Path, p: &Project, f: &Path) -> bool {
     let inside = |root: PathBuf| Some(f.canonicalize().ok()?.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"));
     let here = project.canonicalize().ok().and_then(inside);
     let here = here.unwrap_or_else(|| format!("daten/{}.{end}", name_of(&f.file_stem().unwrap_or_default().to_string_lossy())));
-    p.tables.values().any(|t| t.kind == Kind::Raw && (t.file.eq_ignore_ascii_case(&here) || fits(&t.file, &here).is_some()))
+    p.tables.values().any(|t| t.kind == Kind::Raw && t.origin.is_none() && (t.file.eq_ignore_ascii_case(&here) || fits(&t.file, &here).is_some()))
 }
 
 /// Files with data in the folder of `csv` that no table of the project reads.

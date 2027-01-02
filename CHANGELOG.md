@@ -15,6 +15,9 @@ Noch in Arbeit.
 
 - **Prognose** in Planungen nach Monaten oder Quartalen: Mit `prognose: ja` im Modell schlägt JSSDB Werte aus dem bisherigen Verlauf vor, mit einer unteren und oberen Grenze. Jedes Verfahren muss an bekannten Monaten besser sein als der Vorjahreswert, sonst gilt dieser. Ein angefangener letzter Monat zählt nicht mit. Ein Klick übernimmt die Prognose in die Planung, dort lässt sie sich anpassen oder zurücknehmen.
 - Auffällige Ist-Werte stehen daneben, und ein Lauf weist darauf hin, wenn im letzten ganzen Monat neue dazukommen. Beides auch mit `jssdb app prognose`.
+- Dateien aus der Cloud: CSV, Excel und Parquet aus Amazon S3, aus Speichern mit demselben Protokoll und aus Azure Blob Storage, auch mit Mustern wie `lager/jahr=*/monat=*/*.parquet`. Jeder Lauf holt nur neue und geänderte Dateien. Ausprobiert mit Nachbauten auf dem eigenen Rechner, noch nicht mit einem echten Azure-Konto oder einem privaten Bucket bei Amazon.
+- **Änderungen aus dem Log einer Datenbank** (PostgreSQL ab Version 14, SQL Server ab 2016): `jssdb app vorschlag PROJEKT TABELLE --quelle NAME --aus-log` legt eine Tabelle an, die nach dem ersten Lauf nur noch neue, geänderte und gelöschte Zeilen holt, auf Wunsch alle paar Sekunden. Ein Verwalter der Datenbank muss das dort einmal erlauben, die Befehle nennt JSSDB. Achtung: Lädt JSSDB lange nicht, hebt PostgreSQL sein Log auf und braucht dafür Platz.
+- **REST-Schnittstellen als Quelle**, etwa von Shops oder Programmen für Kundenpflege: `jssdb app quelle PROJEKT NAME rest:https://SERVER/PFAD`, danach schlägt `vorschlag` aus einer Antwort ein Modell vor. JSSDB liest alle Seiten, fragt auf Wunsch nur nach dem, was seit dem letzten Lauf neu ist (`neu_ab`), und wartet, wenn der Dienst eine Pause verlangt. Anmeldung mit Nutzer und Passwort, Token, eigener Kopfzeile, Parameter oder OAuth (Client Credentials). Auch GraphQL.
 - Views in SQL: `CREATE VIEW` speichert eine Abfrage unter einem Namen, der sich lesen lässt wie eine Tabelle. Auch Programme, die über PostgreSQL verbunden sind, sehen sie.
 - Tabellen in SQL ändern: `ALTER TABLE` fügt Spalten hinzu, entfernt sie, benennt sie um oder gibt ihnen einen anderen Typ.
 - Regeln für Tabellen in SQL: `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK` und `DEFAULT`. `UPDATE ... SET spalte = DEFAULT` setzt wieder den Vorgabewert. Was gegen sie verstößt, wird nicht gespeichert, auch wenn mehrere gleichzeitig schreiben.
@@ -31,6 +34,7 @@ Noch in Arbeit.
 - `vorschlag` nimmt alle Blätter einer Arbeitsmappe mit denselben Spalten auf einmal auf, auch ein Blatt, das später dazukommt. Zeilen, die in zwei Blättern stehen, zählen nur einmal, und weitere Blätter werden genannt.
 - `vorschau` und `ausfuehren` warnen, wenn zwei Blätter oder zwei Tabellen einer Sicht dieselben Zeilen enthalten, und nennen die Summen, die doppelt zählen.
 - `vorschlag` fragt nach Nummern, die sich nur in Groß- und Kleinschreibung unterscheiden.
+- InfluxDB als Quelle, Version 1, 2 und 3: `jssdb app quelle PROJEKT NAME influxdb:https://SERVER:8086/DATENBANK`. `vorschlag` macht aus einer Messung ein Modell, und jeder Lauf lädt nur neue Werte, auch verspätete. Was InfluxDB nach einer Frist löscht, bleibt in JSSDB erhalten.
 - MySQL als Quelle, geprüft mit den Versionen 8.0, 8.4 und 9.7 und den ODBC-Treibern von MySQL und MariaDB. Der Primärschlüssel wird jetzt auch mit dem MariaDB-Treiber erkannt, und `quelle` sagt, was für eine verschlüsselte Verbindung in die Adresse gehört.
 
 **Besser**

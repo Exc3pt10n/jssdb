@@ -41,6 +41,13 @@ fn told(all: &[String], what: &str) -> BTreeMap<String, String> {
 
 /// An address as the protocol has it, as words of a command.
 fn options(how: &str) -> String {
+    // Only REST services have these, see `Access::shown`.
+    if let Some(how) = how.strip_suffix(" (darf senden)") {
+        return options(how) + " --darf-senden";
+    }
+    if let Some((how, sign)) = how.strip_suffix(')').and_then(|h| h.rsplit_once(" (Anmeldung: ")) {
+        return format!("{} --anmeldung {}", options(how), word(sign, "ART"));
+    }
     for (end, option) in [(Trust::Unencrypted.shown(), " --unverschluesselt"), (Trust::Authority(String::new()).shown(), " --ca DATEI")] {
         if let Some(address) = how.strip_suffix(end) {
             return word(address, "ADRESSE") + option;
@@ -300,6 +307,8 @@ mod tests {
         let found = told(&all, "Quelle");
         assert_eq!(found.len(), 1);
         assert_eq!(options(&found["erp"]), "\"odbc:Driver={X};UID=a\" --unverschluesselt");
+        let a = crate::connect::Access { address: "rest:http://a@b/c".into(), password: None, trust: Trust::Unencrypted, sign: Some("oauth http://b/token a b".into()), sends: true };
+        assert_eq!(options(&a.shown()), "rest:http://a@b/c --unverschluesselt --anmeldung \"oauth http://b/token a b\" --darf-senden");
         assert_eq!(options("odbc:Driver={X};UID=a$b (unverschlüsselt)"), "ADRESSE --unverschluesselt");
     }
 
