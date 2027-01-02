@@ -6,3 +6,7 @@ kennzahlen: [umsatz, marge]
 aufriss: [region, monat]
 berechnet:
   quote: {formel: 100 * marge / umsatz, nachkommastellen: 1, einheit: "%", bezeichnung: Margenquote}
+ampeln:
+  umsatz: {gruen_ab: 2500, gelb_ab: 1000}
+  quote: {gruen_ab: 15, gelb_ab: 12}
+belege: [monat, region, produkt]

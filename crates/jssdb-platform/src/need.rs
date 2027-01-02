@@ -335,7 +335,7 @@ impl Search<'_> {
 fn shows(r: &Report, f: &Found) -> bool {
     let named = |all: &[(String, usize)], n: &str| all.iter().any(|(t, _)| t == n);
     match f {
-        Found::Trait(n) => named(&r.rows, n) || named(&r.more, n) || r.column.as_ref().is_some_and(|c| c.0 == *n),
+        Found::Trait(n) => named(&r.rows, n) || named(&r.more, n) || named(&r.documents, n) || r.column.as_ref().is_some_and(|c| c.0 == *n),
         Found::Figure(n) => named(&r.measures, n),
         Found::Computed { name, .. } => r.computed.iter().any(|c| c.name == *name),
         _ => false,

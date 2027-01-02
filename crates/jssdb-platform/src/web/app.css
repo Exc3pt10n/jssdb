@@ -182,6 +182,20 @@ td.plan input:read-only { background: transparent; border-color: transparent; }
 button.schloss { display: block; margin: 2px 0 0 auto; padding: 0 6px; font-size: 11px; font-weight: 400; }
 button.schloss.zu { font-weight: 600; }
 .leise { color: var(--leise); }
+/* A shape for each, because not everybody can tell the colours apart. */
+.ampel { margin-right: 6px; font-weight: 400; }
+.ampel.gruen::before { content: "●"; color: var(--gut); }
+.ampel.gelb::before { content: "▲"; color: var(--warnung); }
+.ampel.rot::before { content: "◆"; color: var(--fehler); }
+.grenzen { margin: 8px 0 0; font-size: 13px; white-space: pre-line; }
+td.offen { cursor: pointer; }
+td.offen:hover { background: var(--auswahl); text-decoration: underline; }
+.ansicht { display: inline-flex; align-items: center; gap: 8px; }
+#aktionen .ansicht input { width: 12em; }
+dialog:has(.belege) { max-width: min(1100px, calc(100vw - 32px)); }
+.belege p { margin: 0 0 6px; }
+.belege .liste { max-height: 55vh; border: 1px solid var(--linie); border-radius: 8px; }
+.belege tfoot tr > * { position: sticky; bottom: 0; background: var(--boden); border-top: 1px solid var(--linie); z-index: 1; }
 .diagramme { background: var(--flaeche); border: 1px solid var(--linie); border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; }
 .diagramme p { margin: 6px 0 0; font-size: 13px; }
 figure { margin: 0; }

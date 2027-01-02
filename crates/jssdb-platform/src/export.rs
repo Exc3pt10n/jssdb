@@ -1,7 +1,8 @@
 //! Reports as files for spreadsheets, and the names that people read.
 
 use crate::model::{Computed, Course, Limit, Project, Report};
-use crate::report::{Pivot, show, today};
+use crate::lights::Colour;
+use crate::report::{Pivot, german, show, today};
 use jssdb_types::time::format_date;
 use jssdb_types::{Field, Meaning, Value};
 use crate::steps::ASIDE;
@@ -119,12 +120,31 @@ pub fn csv(p: &Project, of: &Report, r: &Pivot) -> String {
     out
 }
 
-/// A workbook with the report as a table, and a second sheet that says what it is.
-pub fn xlsx(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, String> {
-    write(p, of, r).map_err(|e| format!("die Excel-Datei ließ sich nicht erstellen: {e}"))
+/// A workbook with the report as a table, and a second sheet that says what it is, with the lines of `about`.
+pub fn xlsx(p: &Project, of: &Report, r: &Pivot, about: &[String]) -> Result<Vec<u8>, String> {
+    write(p, of, r, about).map_err(|e| format!("die Excel-Datei ließ sich nicht erstellen: {e}"))
 }
 
-fn write(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, XlsxError> {
+/// The colours that spreadsheets themselves use for good, neutral and bad.
+fn lit(light: Option<Colour>) -> Format {
+    let Some(light) = light else { return Format::new() };
+    let (back, text) = match light {
+        Colour::Green => (0xC6EFCE, 0x006100),
+        Colour::Yellow => (0xFFEB9C, 0x9C5700),
+        Colour::Red => (0xFFC7CE, 0x9C0006),
+    };
+    Format::new().set_background_color(back).set_font_color(text)
+}
+
+/// The limits of all lights in a report, each with what they are for.
+pub fn lights_text(p: &Project, r: &Report) -> Vec<(String, String)> {
+    let own = r.lights.iter().map(|(name, l)| (measure_label(p, &r.view.0, &r.computed, name), l));
+    let lines = r.rows.iter().chain(&r.column).filter_map(|(t, _)| p.structures.get(t)).flat_map(|s| &s.lines);
+    let lines = lines.filter_map(|l| Some((l.look.unit.as_ref().map_or(l.label.clone(), |u| format!("{} ({u})", l.label)), l.look.light.as_deref()?)));
+    own.chain(lines).map(|(label, l)| (label, l.text(german))).collect()
+}
+
+fn write(p: &Project, of: &Report, r: &Pivot, about: &[String]) -> Result<Vec<u8>, XlsxError> {
     let mut book = Workbook::new();
     let sheet = book.add_worksheet();
     sheet.set_name("Bericht")?;
@@ -172,19 +192,19 @@ fn write(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, XlsxError> {
                     continue;
                 }
             };
-            sheet.write_number_with_format(row, column, number, &bold(Format::new().set_num_format(format + &unit)))?;
+            sheet.write_number_with_format(row, column, number, &bold(lit(r.light(n, i)).set_num_format(format + &unit)))?;
         }
     }
     sheet.set_freeze_panes(1, at(r.rows.len())?)?;
     sheet.autofit();
-    let about = book.add_worksheet();
-    about.set_name("Angaben")?;
-    about.write_string_with_format(0, 0, &of.title, &head)?;
-    about.write_string(1, 0, format!("Stand: {}", crate::runs::show_time(crate::runs::now())))?;
-    for (row, f) in (2..).zip(filters_text(p, of, false)) {
-        about.write_string(row, 0, f)?;
+    let sheet = book.add_worksheet();
+    sheet.set_name("Angaben")?;
+    sheet.write_string_with_format(0, 0, &of.title, &head)?;
+    sheet.write_string(1, 0, format!("Stand: {}", crate::runs::show_time(crate::runs::now())))?;
+    for (row, f) in (2..).zip(about) {
+        sheet.write_string(row, 0, f)?;
     }
-    about.autofit();
+    sheet.autofit();
     book.save_to_buffer()
 }
 

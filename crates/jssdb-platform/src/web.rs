@@ -7,8 +7,10 @@ use crate::answers::Answers;
 use crate::functions;
 use crate::outlook::{self, Source as Foreseen, Wanted};
 use crate::http::{self, Hurried, attachment, Request, Response, list, text};
+use crate::lights::Colour;
 use crate::locks::{LOCKS, Locks, lock};
-use crate::export::{self, filters_text, measure_label, trait_label};
+use crate::documents::{self, Documents, MOST_IN_FILE, documents};
+use crate::export::{self, filters_text, lights_text, measure_label, trait_label};
 use crate::model::{COLOURS, Chart, Input, Journal, Limit, Overview, Project, Report, Show, Sort};
 use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread_by, take_back, trait_value as typed};
 use crate::spread::Basis;
@@ -23,6 +25,7 @@ use crate::metrics;
 use crate::notify::{Sender, Situation, Ways, missed, troubles};
 use crate::ship;
 use crate::transport::{Entrance, Transport};
+use crate::saved::{self, VIEWS};
 use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_aside, show_millis, steps};
 use crate::structure::Look;
 use crate::mqtt::Listeners;
@@ -398,6 +401,9 @@ impl Drop for Shown<'_> {
 const MAX_RUNS: usize = 1000;
 /// How many set-aside rows the page shows. The file has all that Excel can hold.
 const ASIDE_SHOWN: usize = 200;
+
+/// How many single rows the page shows. A file has more.
+const DOCUMENTS_SHOWN: usize = 500;
 
 const SPREADSHEET: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
@@ -1524,6 +1530,7 @@ impl Web {
             ("GET", "/") => ("text/html", include_str!("web/index.html").replacen("<html ", &format!("<html data-farben=\"{}\" ", colours(&self.app().project)), 1)),
             ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
             ("GET", "/forecast.js") => ("text/javascript", include_str!("web/forecast.js").into()),
+            ("GET", "/documents.js") => ("text/javascript", include_str!("web/documents.js").into()),
             ("GET", "/admin.js") => ("text/javascript", include_str!("web/admin.js").into()),
             ("GET", "/chart.js") => ("text/javascript", include_str!("web/chart.js").into()),
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
@@ -1578,6 +1585,12 @@ impl Web {
                 self.taken(r, &person, &format!("Bericht {} gespeichert als {}", value("name")?, value("format")?))?;
                 let headers = attachment(&format!("{}.{}", value("name")?, value("format")?));
                 return Ok(Response { status: "200 OK", kind, body, cookie, headers });
+            }
+            ("GET", "/api/belege_datei") => {
+                let person = self.person(r)?;
+                let (kind, body, about) = self.may_be_refused(r, &person, self.documents_file(r, &person))?;
+                self.taken(r, &person, &format!("Belege aus dem Bericht {} gespeichert als {}\n{about}", value("name")?, value("format")?))?;
+                return Ok(Response { status: "200 OK", kind, body, cookie, headers: attachment(&format!("{}-belege.{}", value("name")?, value("format")?)) });
             }
             ("GET", "/api/aussortiert.xlsx") => {
                 let person = self.person(r)?;
@@ -1634,7 +1647,7 @@ impl Web {
     /// Write down what somebody takes along. Without that line they do not get it.
     fn taken(&self, r: &Request, person: &Person, what: &str) -> Result<(), Failure> {
         let mut text = what.to_string();
-        for (n, v) in r.values.iter().filter(|(n, v)| !v.is_empty() && !["name", "format", "tabelle"].contains(&n.as_str())) {
+        for (n, v) in r.values.iter().filter(|(n, v)| !v.is_empty() && !["name", "format", "tabelle"].contains(&n.as_str()) && !n.starts_with("beleg_")) {
             text.push_str(&format!("\n{n}: {v}"));
         }
         self.visits.note(&person.name, &text).map_err(|e| ("500 Internal Server Error", format!("das Protokoll lässt sich nicht schreiben, und ohne das geht kein Export: {e}")))
@@ -1808,12 +1821,41 @@ impl Web {
 
     fn export(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>), Failure> {
         let (p, shown, found, _) = self.report(r, person)?;
+        let lights = lights_text(&p, &shown).into_iter().map(|(of, text)| format!("Ampel {of}: {text}"));
+        let about: Vec<String> = filters_text(&p, &shown, false).into_iter().chain(lights).collect();
         let failed = |e: String| ("500 Internal Server Error", e);
         match r.value("format") {
             Some("csv") => Ok(("text/csv", export::csv(&p, &shown, &found).into_bytes())),
-            Some("xlsx") => Ok((SPREADSHEET, export::xlsx(&p, &shown, &found).map_err(failed)?)),
+            Some("xlsx") => Ok((SPREADSHEET, export::xlsx(&p, &shown, &found, &about).map_err(failed)?)),
             _ => Err(wrong("'format' ist csv oder xlsx".into())),
         }
+    }
+
+    /// The rows behind the cell that `beleg_zeile` and `beleg_spalte` name, counted from 0, of the report as it was in `beleg_stand`.
+    fn documents(&self, r: &Request, name: &str, (p, db, state, reach): Now, most: usize) -> Result<(Project, Documents), Failure> {
+        // The places are only right while nothing has changed.
+        if needed(r, "beleg_stand")? != state {
+            return Err(("409 Conflict", "der Bericht hat sich gerade geändert. Wähle die Zahl noch einmal".into()));
+        }
+        let place = |n: &str| needed(r, n)?.parse().map_err(|_| wrong(format!("'{n}' ist eine Zahl ab 0")));
+        let at = (place("beleg_zeile")?, place("beleg_spalte")?);
+        let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?;
+        let _turn = self.turn()?;
+        let found = documents(&p, &shown, at, most, &reach, &db).map_err(wrong)?;
+        Ok((p, found))
+    }
+
+    /// The same as a file, and what it is about.
+    fn documents_file(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>, String), Failure> {
+        let name = needed(r, "name")?;
+        let (p, found) = self.documents(r, name, self.report_now(name, person)?, MOST_IN_FILE)?;
+        let about = found.told(&p);
+        let (kind, body) = match r.value("format") {
+            Some("csv") => ("text/csv", export::csv(&p, &found.report, &found.rows).into_bytes()),
+            Some("xlsx") => (SPREADSHEET, export::xlsx(&p, &found.report, &found.rows, &about).map_err(|e| ("500 Internal Server Error", e))?),
+            _ => return Err(wrong("'format' ist csv oder xlsx".into())),
+        };
+        Ok((kind, body, found.about.join("\n")))
     }
 
     /// A planning form as an Excel file.
@@ -1869,9 +1911,14 @@ impl Web {
                 let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
                 let last = found.lines.len().checked_sub(1);
                 let labels = found.headings(|f| measure_label(&p, &shown.view.0, &shown.computed, &f.name)).split_off(found.rows.len());
-                let one = |(i, label): (usize, &String)| last.map(|l| list([text(label), text(&found.cell(l, i)), found.is_exact(l, i).to_string()]));
-                Ok(format!("{{\"zustand\":\"{state}\",\"titel\":{},{},\"summen\":{}}}", text(&shown.title),
-                    filters_json(&p, &shown), list(labels.iter().enumerate().filter_map(one))))
+                let one = |(i, label): (usize, &String)| last.map(|l| list([text(label), text(&found.cell(l, i)), found.is_exact(l, i).to_string(), found.light(l, i).map_or("null".into(), |c| text(c.name()))]));
+                Ok(format!("{{\"zustand\":\"{state}\",\"titel\":{},{},\"ampeln\":{},\"summen\":{}}}", text(&shown.title),
+                    filters_json(&p, &shown), lights_json(&p, &shown, &found), list(labels.iter().enumerate().filter_map(one))))
+            })?),
+            // The single rows behind a number of a report that somebody looks at.
+            ("GET", "/api/belege") => (JSON, self.same_for_all(r, person, |name, now| {
+                let (p, found) = self.documents(r, name, now, DOCUMENTS_SHOWN)?;
+                Ok(documents_json(&p, &found))
             })?),
             ("GET", "/api/werte") => (JSON, self.same_for_all(r, person, |name, (p, db, _, reach)| {
                 let _turn = self.turn()?;
@@ -2148,6 +2195,29 @@ impl Web {
                 }
                 ("text/plain", self.someone(r, person).map_err(wrong)?)
             }
+            // What somebody chose for a page, kept for them alone.
+            ("POST", "/api/ansicht") => {
+                let (kind, page, name) = (value("art")?, value("seite")?, value("ansicht")?);
+                let sent = saved::choice_in(&r.values);
+                let mut app = self.app();
+                let App { project, store, .. } = &mut *app;
+                if !has_page(project, &Rights::of(project, &person.roles, &person.name, store.database()), kind, page) {
+                    return Err(hidden("die Seite", page));
+                }
+                let wish = choice(&sent)?;
+                if kind == "bericht" {
+                    // What the page cannot show is not kept either.
+                    let mut own = project.clone();
+                    report_reach(&mut own, page, person, store.database())?;
+                    chosen(&own, page, &wish).map_err(wrong)?;
+                }
+                saved::save(&person.name, kind, page, name, &sent, store).map_err(wrong)?;
+                (JSON, "{}".into())
+            }
+            ("POST", "/api/ansicht_loeschen") => {
+                saved::delete(&person.name, value("art")?, value("seite")?, value("ansicht")?, &mut self.app().store).map_err(wrong)?;
+                (JSON, "{}".into())
+            }
             ("POST", "/api/passwort") => {
                 if person.token.is_empty() {
                     return Err(wrong("es gibt keine Nutzer".into()));
@@ -2322,7 +2392,7 @@ fn planning_state(app: &App, name: &str, person: &Person) -> String {
 
 /// What stands beside every page: the last run, the last backup and what there is to see.
 fn app_state(app: &App, person: &Person, backup: &str) -> String {
-    checksum(format!("{} {backup} {:?}", state(app, person, |t| t == RUNS), app.unwritten).as_bytes())
+    checksum(format!("{} {backup} {:?}", state(app, person, |t| t == RUNS || t == VIEWS), app.unwritten).as_bytes())
 }
 
 /// The part of a planning that this person may change.
@@ -2395,7 +2465,7 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"farben\":\"{}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"paket\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        "{{\"zustand\":\"{state}\",\"farben\":\"{}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"paket\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"ansichten\":{},\"bereiche\":{{{}}}}}",
         colours(p),
         text(&name),
         person.company,
@@ -2412,11 +2482,24 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         list(p.overviews.iter().filter_map(tiles)),
         list(p.reports.iter().filter(|(n, _)| rights.report(p, n) != Reach::Nothing).map(|(n, r)| list([text(n), text(&r.title)]))),
         list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)),
+        list(saved::of(&person.name, db).iter().filter(|s| has_page(p, &rights, &s.kind, &s.page)).map(|s| {
+            let choice = saved::pairs(&s.choice);
+            list([text(&s.kind), text(&s.page), text(&s.name), list(choice.iter().map(|(n, v)| list([text(n), text(v)])))])
+        })),
         [
             areas("uebersichten", "uebersicht", p.overviews.iter().filter(|(_, o)| o.tiles.iter().any(|t| rights.report(p, &t.report.0) != Reach::Nothing)).map(|o| o.0).collect()),
             areas("berichte", "bericht", p.reports.keys().filter(|n| rights.report(p, n) != Reach::Nothing).collect()),
             areas("planungen", "planung", p.plannings.keys().filter(|n| rights.planning(p, n) != Reach::Nothing).collect()),
         ].concat().join(","))
+}
+
+/// Whether somebody may open a report or an overview.
+fn has_page(p: &Project, rights: &Rights, kind: &str, page: &str) -> bool {
+    match kind {
+        "bericht" => rights.report(p, page) != Reach::Nothing,
+        "uebersicht" => p.overviews.get(page).is_some_and(|o| o.tiles.iter().any(|t| rights.report(p, &t.report.0) != Reach::Nothing)),
+        _ => false,
+    }
 }
 
 /// Whether `host` from a request names this computer itself, with a port or without.
@@ -2515,6 +2598,49 @@ fn filters_json(p: &Project, r: &Report) -> String {
     format!("\"filter_ganz\":{more},\"filter\":{}", list(short.iter().map(|f| text(f))))
 }
 
+/// The limits of all lights, each with what they are for. Nothing if no cell can have one.
+fn lights_json(p: &Project, shown: &Report, r: &Pivot) -> String {
+    let all = if r.has_lights() { lights_text(p, shown) } else { Vec::new() };
+    list(all.iter().map(|(of, limits)| list([text(of), text(limits)])))
+}
+
+/// For each line with lights one letter for each of its cells: `g`reen, `y`ellow, `r`ed, or `-`.
+fn lit_json(r: &Pivot) -> String {
+    if !r.has_lights() {
+        return "{}".into();
+    }
+    let letter = |l: Option<Colour>| match l {
+        Some(Colour::Green) => 'g',
+        Some(Colour::Yellow) => 'y',
+        Some(Colour::Red) => 'r',
+        None => '-',
+    };
+    let line = |(n, (_, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
+        let all: String = (0..cells.len()).map(|c| letter(r.light(n, c))).collect();
+        all.contains(|c| c != '-').then(|| format!("\"{n}\":\"{all}\""))
+    };
+    format!("{{{}}}", r.lines.iter().enumerate().filter_map(line).collect::<Vec<_>>().join(","))
+}
+
+/// Which cells lead to single rows: for each of a line, and the lines that have none.
+fn open_json(p: &Project, shown: &Report, r: &Pivot) -> String {
+    documents::open(p, shown, r).map_or("null".into(), |(cells, without)| {
+        format!("{{\"zellen\":{},\"ohne\":{}}}", list(cells.iter().map(bool::to_string)), list(without.iter().map(usize::to_string)))
+    })
+}
+
+fn documents_json(p: &Project, d: &Documents) -> String {
+    let r = &d.rows;
+    let line = |(n, (keys, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
+        format!("[{},{}]", list(r.head(keys).iter().map(|k| text(k))), list((0..cells.len()).map(|c| text(&r.cell(n, c)))))
+    };
+    let texts = |all: &[String]| list(all.iter().map(|t| text(t)));
+    format!("{{\"zu\":{},\"hinweise\":{},\"merkmale\":{},\"kennzahlen\":{},\"anzahl\":{},\"summen\":{},\"daten\":{}}}",
+        texts(&d.about), texts(&d.notes), list(r.rows.iter().map(|f| label(p, f))),
+        list(r.measures.iter().map(|f| text(&measure_label(p, &d.report.view.0, &[], &f.name)))),
+        d.count, texts(&d.sums), list(r.lines.iter().enumerate().map(line)))
+}
+
 fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) -> String {
     let view = &shown.view.0;
     let line = |(i, (keys, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
@@ -2525,7 +2651,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"struktur\":{},\"uebrige\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{}}}",
+        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"struktur\":{},\"uebrige\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{},\"ampeln\":{},\"lichter\":{},\"belege\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         filters_json(p, shown),
@@ -2549,6 +2675,9 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         }),
         // Only if one can choose another one.
         if shown.any_day { text(&jssdb_types::time::format_date(shown.day.unwrap_or_else(today))) } else { "null".into() },
+        lights_json(p, shown, r),
+        lit_json(r),
+        open_json(p, shown, r),
     )
 }
 

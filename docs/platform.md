@@ -570,6 +570,43 @@ sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 
 YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
 
+### Lights
+
+```yaml
+ampeln:                      # in a report: what is good, what needs a look
+  marge: {gruen_ab: 20, gelb_ab: 10}                # green from 20 on, yellow from 10 on, otherwise red
+  ausschuss: {gruen_bis: 2, gelb_bis: 5}            # the other way round
+  temperatur: {gruen_ab: 18, gruen_bis: 22, gelb_ab: 15, gelb_bis: 25}
+  umsatz: {gruen_ab: 50000, summen: ja}             # no yellow; also on sums
+```
+
+- A light stands beside each number of that figure, in tables, in tiles with `als: zahl`, in `jssdb app bericht` and as the colour of the cell in Excel files. Each colour has a shape of its own, and the limits stand below the table, so nobody has to tell colours apart or guess.
+- The number counts as it is shown. What is rounded to 20,0 is green from 20 on.
+- What is much for one shop is little for all of them together. So sums, nodes of hierarchies and `Übrige` have a light only for figures in `berechnet`, such as a margin. `summen: ja` or `nein` says otherwise.
+- There is no light for plan values and deviations, for `*`, or when a reader converts to another unit than the model does. `pruefen` refuses limits for a figure whose rows have different units, unless `umrechnung` turns them into one.
+- With a [structure](#lines-of-your-own) in the report each line means something else, so there the limits belong to the line: `marge: {formel: ..., ampel: {gruen_ab: 20, gelb_ab: 10}}`. They do not count for the single values of `einzeln`.
+- Limits are part of the model. Readers cannot change them, so everybody talks about the same red.
+
+### From a number to its rows
+
+```yaml
+belege: [belegnr, datum, kunde]   # in a report: what people see of the rows behind a number
+```
+
+A click on a number of the report, or Enter on it, then opens the single rows of the `sicht` that it is made of: these `Merkmale`, the figures of the report and those that its formulas need, and their sums to compare with the number. The page shows the first 500 and says how many there are. As an Excel or CSV file people get up to 100,000.
+
+- **Without `belege` a report does not show single rows.** Name only what every reader of the report may see: the limits of their roles hold for the rows, and hidden figures stay hidden, but a customer named here is seen by everybody who may open the report.
+- The rows are those of the `sicht`. If it reads a `bestand` with one row per product and month, there is nothing finer to see. Any `Merkmal` of the `sicht` can be named, also one from `Stammdaten`.
+- Plan values, deviations, running sums and lines or columns with a `formel` have no rows of their own. A figure in `berechnet` shows the rows of the figures that it uses.
+- Where the report turns the sign or converts a currency, the rows show what was booked, and a note says so.
+- Files with rows are written to the access log, like every other file.
+
+### Views of one's own
+
+Whoever has chosen filters, columns or an order for a report or an overview can keep them under a name with `Ansicht speichern`. It then stands in the menu under `Meine Ansichten`, for this person only. To show it to somebody else, send the address.
+
+A view keeps the choice, not the numbers: whoever opens it gets today's data with today's rights. If the model no longer has what was chosen, the page says so and offers the report as it is in the model. Views without rights for their report are not shown. Somebody can keep 200. They stand in the table `plattform_ansichten`, and go when the user is deleted with [`person`](#the-data-of-one-person), as do views whose filter or order names a deleted person. Whoever reads the database with SQL sees them; the read access for assistants leaves them out.
+
 ### Charts and overviews
 
 ```yaml
@@ -1191,7 +1228,7 @@ Everybody waits only while a run is stored, and that does not take longer with m
 
 ## Users and roles
 
-Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. What they planned stays, also a draft that they never published: whoever gets the same name later finds it, so give a name to one person only. All of this works while the platform runs and holds from the next request on.
+Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. What they planned stays, also a draft that they never published and the views that they saved: whoever gets the same name later finds it, so give a name to one person only. All of this works while the platform runs and holds from the next request on.
 
 Roles belong to the model and into Git, users to one computer and not into Git:
 
@@ -1345,7 +1382,7 @@ This says what the program does. Whether that is enough for a law is not for a p
 
 **Who is meant.** `merkmal=WERT` covers every column that holds this `merkmal`, also under other names in `Rohdaten` if the model takes it from there unchanged. `tabelle.spalte=WERT` is one column, `nutzer=NAME` somebody with access. Everything else is looked for as whole words in all texts, without regard to case, order of first and last name, and `ä`/`ae`. A number is found in texts only next to the name of its `merkmal`.
 
-**Where it looks.** All tables, also journals, drafts, comments, rows set aside, messages of runs and tables that left the model; both files of the protocol; users and people of the company sign-in; every file of the project.
+**Where it looks.** All tables, also journals, drafts, comments, saved views, rows set aside, messages of runs and tables that left the model; both files of the protocol; users and people of the company sign-in; every file of the project.
 
 **Deleting** computes everything in memory first and stores it in one step:
 

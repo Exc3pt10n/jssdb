@@ -265,10 +265,11 @@ impl Assistant {
         })
     }
 
-    /// All tables without the names of users and without their drafts, which nobody else sees.
+    /// All tables without the names of users and without their drafts and saved views, which nobody else sees.
     fn public_data(&self) -> Result<Database, String> {
         let p = read(&self.root)?;
         let mut db = self.data()?;
+        db.remove(crate::saved::VIEWS);
         let own: Vec<_> = db.tables().map(|(n, _)| n.to_string()).filter(|n| !p.tables.contains_key(n)).collect();
         for name in own {
             let Some(t) = db.table(&name) else { continue };
