@@ -178,7 +178,7 @@ SELECT produkt, produktname, produktgruppe FROM produkte_roh
 
 `COALESCE(x, 0)` ersetzt leere Werte, `a || '-' || b` verbindet Texte, Zahlen und Daten zu einem Text, `LPAD(nr, 4, '0')` füllt auf.
 
-Den häufigsten Wert je Gruppe gibt `MODE(text)`, etwa die übliche Beschreibung je Artikel, `ARG_MAX(text, datum)` den zum neuesten Datum. Dazu `MEDIAN(x)` und `SUM(x) FILTER (WHERE bedingung)`.
+Den häufigsten Wert je Gruppe gibt `MODE(text)`, etwa die übliche Beschreibung je Artikel, `ARG_MAX(text, datum)` den zum neuesten Datum. Dazu `MEDIAN(x)`, `STDDEV(x)`, `STRING_AGG(x, ', ')` und `SUM(x) FILTER (WHERE bedingung)`.
 
 Die neueste Zeile je Kunde: `QUALIFY ROW_NUMBER() OVER (PARTITION BY kunde ORDER BY datum DESC) = 1`.
 

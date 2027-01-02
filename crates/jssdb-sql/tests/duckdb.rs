@@ -238,7 +238,24 @@ impl Gen<'_> {
 
     /// An aggregate that is no window function. Infinities have no difference to interpolate.
     fn other_aggregate(&mut self) -> String {
-        let of = match self.r.below(7) {
+        let of = match self.r.below(10) {
+            7 => {
+                let x = self.number(1);
+                let f = self.r.pick(&["stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"]);
+                // DuckDB loses digits if the values are large and close to each other, such as years.
+                return format!("round({f}({x}) FILTER (WHERE {x} BETWEEN -1e6 AND 1e6), 6)");
+            }
+            8 => {
+                // DuckDB writes -0.0.
+                let (x, by) = (format!("NULLIF({}, 0)", self.number(1)), self.any());
+                let to = self.r.pick(&["", " DESC", " NULLS FIRST", " DESC NULLS LAST"]);
+                let sep = self.r.pick(&[", ", "", "ä|"]);
+                format!("string_agg(CAST({x} AS VARCHAR), '{sep}' ORDER BY {by}{to}, CAST({x} AS VARCHAR))")
+            }
+            9 => {
+                let x = format!("NULLIF({}, 0)", self.number(1));
+                format!("string_agg(DISTINCT CAST({x} AS VARCHAR), '-' ORDER BY CAST({x} AS VARCHAR){})", self.r.pick(&["", " DESC"]))
+            }
             0 | 1 if self.tables.len() == 1 => {
                 // Each row has an id of its own, so there is one answer.
                 let by = self.r.pick(&["id", "-id", "CASE WHEN n > 0 THEN id END", "CAST(id AS VARCHAR)"]);
@@ -246,7 +263,8 @@ impl Gen<'_> {
             }
             2 => {
                 let x = self.number(1);
-                let q = self.r.pick(&["0.5", "0", "1", "0.25", "0.9", "0.333"]);
+                // Other shares are rounded in different places, which shows if the result is near 0.
+                let q = self.r.pick(&["0.5", "0", "1", "0.25", "0.75", "0.375"]);
                 let call = match self.r.below(3) {
                     0 => format!("median({x})"),
                     1 => format!("quantile_cont({x}, {q})"),

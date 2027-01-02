@@ -20,6 +20,7 @@ Noch in Arbeit.
 - Regeln für Tabellen in SQL: `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK` und `DEFAULT`. Was gegen sie verstößt, wird nicht gespeichert, auch wenn mehrere gleichzeitig schreiben.
 - SQL: `INTERSECT` und `EXCEPT`, auch mit `ALL`, zum Beispiel um zwei Tabellen zu vergleichen.
 - SQL: `MODE(x)` gibt den häufigsten Wert, `ARG_MAX(x, y)` und `ARG_MIN(x, y)` den Wert zur größten oder kleinsten Angabe daneben. Dazu `MEDIAN`, Quantile, `FILTER (WHERE ...)`, `COUNT_IF`, `SUM(DISTINCT x)` und andere. Fehlt eine Funktion, sagt die Meldung, was stattdessen geht.
+- SQL: `STDDEV` und `VARIANCE` geben Standardabweichung und Varianz, `SQRT(x)` die Wurzel. `STRING_AGG(x, ', ' ORDER BY y)` schreibt alle Werte einer Gruppe in einen Text.
 - SQL: Fensterfunktionen mit Rahmen, etwa ein gleitender Durchschnitt über sieben Tage. Dazu `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `NTILE`, `PERCENT_RANK` und `CUME_DIST`, ein Ersatzwert bei `LAG` und `LEAD`, benannte Fenster mit `WINDOW` und `QUALIFY`, um danach zu filtern.
 - SQL: `UPDATE ... FROM` und `DELETE ... USING` ändern und löschen Zeilen anhand anderer Tabellen, `MERGE` ändert, löscht und ergänzt in einem Schritt. Passen mehrere Zeilen mit verschiedenen Werten zu einer, bricht die Anweisung ab, statt eine davon zu nehmen.
 - Filter „alle außer“: in Berichten mit `region: {ausser: [Nord]}`, im Browser mit „alle außer angekreuzten“. Neue Werte erscheinen damit von selbst.

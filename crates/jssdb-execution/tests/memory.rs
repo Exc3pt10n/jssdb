@@ -76,6 +76,7 @@ fn queries_stay_near_their_limit() {
             Windowed { name: "wm".into(), func: WindowFunc::Aggregate(AggFunc::Max), arg: Some(3) },
             Windowed { name: "ws".into(), func: WindowFunc::Running(AggFunc::Sum), arg: Some(2) },
         ])),
+        ("collected texts", some().window(&[1], vec![SortKey { column: 0, descending: false, nulls_first: false }], vec![Windowed { name: "w".into(), func: WindowFunc::Collect, arg: Some(3) }])),
         ("groups", some().aggregate(vec![("g", col(1))], vec![agg("s", AggFunc::Sum, Some(col(2)))])),
         ("dense groups", all().aggregate(vec![("g", col(0))], vec![agg("s", AggFunc::Sum, Some(col(2)))])),
         ("text groups", some().aggregate(vec![("g", col(3))], vec![agg("m", AggFunc::Max, Some(col(3)))])),

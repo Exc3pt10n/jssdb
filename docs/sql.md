@@ -39,6 +39,8 @@ LIMIT n [OFFSET m]
 - `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each also with `DISTINCT`, and `COUNT_IF(c)`, `BOOL_AND(c)`, `BOOL_OR(c)`.
 - `MODE(x)`, the most frequent value; `ARG_MAX(x, y)` and `ARG_MIN(x, y)`, also `MAX_BY` and `MIN_BY`, the x where y is largest or smallest; `ANY_VALUE(x)`.
 - `MEDIAN(x)`, `QUANTILE_CONT(x, 0.9)`, `QUANTILE_DISC(x, 0.9)` and `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)`, `PERCENTILE_DISC` likewise.
+- `STDDEV(x)` or `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE(x)` or `VAR_SAMP`, `VAR_POP`.
+- `STRING_AGG([DISTINCT] x, ', ' [ORDER BY y, ...])`, also `GROUP_CONCAT` and `LISTAGG`, and with `WITHIN GROUP (ORDER BY y)`: all values as one text.
 - `aggregate(...) FILTER (WHERE condition)` for all of them.
 - Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year', t)`,
@@ -66,6 +68,7 @@ LIMIT n [OFFSET m]
 - `WINDOW w AS (...)` after `HAVING` for `OVER w` and `OVER (w ROWS ...)`, and behind it `QUALIFY condition`, which filters by window functions.
 - `ROUND(x, places)`; for i64 and decimals it is the same as `CAST(x AS DECIMAL(18, places))`.
   A division of decimals directly inside of either, such as `ROUND(amount * part / total, 2)`, is computed on integers and exact.
+- `SQRT(x)`, NaN for a negative number.
 - `a || b` joins texts and converts other types as `CAST(x AS VARCHAR)` does. It is NULL if one part is, and binds weaker than `+`, stronger than comparisons.
   `CONCAT(a, b, ...)` leaves out what is NULL.
 - `LOWER(s)`, `UPPER(s)`.
@@ -79,7 +82,7 @@ LIMIT n [OFFSET m]
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
 Everything else is an error. Notably missing: `DISTINCT ON`, `EXCLUDE` in frames, `DISTINCT` and ordered aggregates as window functions, other scalar
-functions, standard deviations, aggregates that collect values such as `STRING_AGG`, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
+functions, aggregates that give lists such as `ARRAY_AGG`, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
 Tables can be written as `public.name`, but there are no other schemas.
 
 ## INSERT
@@ -426,8 +429,16 @@ results do not change from run to run; DuckDB gives the one it finds first. `ANY
 of the values, of any type: the first one up to which the given share of all lies. The share is a literal from 0 to 1 with at most 6 decimal
 places. These sort the values of each group, which is much slower than other aggregates: 0.6 s for 3M rows in 1,000 groups on 4 cores.
 
+**STDDEV and VARIANCE** are those of a sample, divided by one less than the number of values, and NULL for a single one; those with `_POP` divide by the
+number. They give an f64. The mean is subtracted before squaring, so large numbers close to each other lose nothing. This needs the rows of each group together and
+takes as long as a median.
+
+**STRING_AGG** passes over NULL and converts values as `CAST(x AS VARCHAR)` does. The separator is a constant text, a comma if it is missing. Without `ORDER BY`, and
+where that leaves a choice, the values are sorted as texts, so that results do not change from run to run; DuckDB takes them as they come. With `DISTINCT` they can only be
+sorted by themselves.
+
 **FILTER** computes nothing for the rows that it leaves out, so `SUM(a / b) FILTER (WHERE b <> 0)` is safe. `COUNT_IF` is 0 without rows, in DuckDB it is NULL.
-Each `DISTINCT`, mode, quantile, `ARG_MAX` or `ARG_MIN` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function.
+Each `DISTINCT`, mode, quantile, deviation, `STRING_AGG`, `ARG_MAX` or `ARG_MIN` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function.
 
 **SELECT DISTINCT** groups by all output columns, so NULLs count as equal. It applies after `GROUP BY` and `HAVING` and before
 `LIMIT`. `ORDER BY` can then use only what is selected.

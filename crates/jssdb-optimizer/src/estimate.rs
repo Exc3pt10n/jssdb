@@ -260,6 +260,8 @@ impl<'s> Estimator<'s> {
                         (WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank, _) => {
                             new(if parts > 0.0 { r.rows / parts } else { 0.0 })
                         }
+                        // As if each text had the same share.
+                        (WindowFunc::Collect, Some(c)) => Col { null_fraction: 1.0 - parts / r.rows.max(1.0), bytes: r.cols[c].bytes * r.rows / parts.max(1.0), ..new(parts) },
                         _ => new(r.rows),
                     };
                     r.cols.push(col);
@@ -744,6 +746,7 @@ fn shape(n: &Node) -> u64 {
                     WindowFunc::Aggregate(f) => 8 + f as u64,
                     WindowFunc::Running(f) => 16 + f as u64,
                     WindowFunc::Framed(FrameFunc::Aggregate(f), _) => 32 + f as u64,
+                    WindowFunc::Collect => 48,
                     WindowFunc::Framed(FrameFunc::First(_), _) => 5,
                     WindowFunc::Framed(FrameFunc::Last(_), _) => 6,
                     WindowFunc::Framed(FrameFunc::Nth(_), _) => 7,
