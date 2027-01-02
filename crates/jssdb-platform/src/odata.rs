@@ -5,6 +5,7 @@
 //! Prepared from public descriptions and tried only against the stand-in in `tests/odata.rs`.
 
 use crate::connect::{Access, Trust};
+use crate::exact;
 use crate::stream::{Message, Positions, Read, Stream};
 use crate::web_client::{self, Address, Way, basic, unreachable};
 use quick_xml::events::{BytesStart, Event};
@@ -165,7 +166,7 @@ impl OData {
 
     fn json(&self, path: &str, link: &str, prefer: &str) -> Result<Json, String> {
         let body = self.get(path, link, true, prefer)?;
-        serde_json::from_str(&body).map_err(|e| format!("der Dienst antwortet nicht in JSON: {e}"))
+        exact::json(&body).map_err(|e| format!("der Dienst antwortet nicht in JSON: {e}"))
     }
 }
 

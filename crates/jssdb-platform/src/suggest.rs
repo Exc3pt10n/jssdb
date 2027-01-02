@@ -469,9 +469,19 @@ fn detect_csv(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Vec<
         let read = |d| plain_number(v.trim(), d);
         read(',').is_some() && read('.').is_some() && read(',') != read('.')
     };
-    if comma == point && let Some(v) = columns.iter().flatten().find(|v| unclear(v)) {
-        let sign = if format.decimal == ',' { "Komma" } else { "Punkt" };
-        questions.push(format!("Zahlen wie {v} sind mehrdeutig. Ich nehme ein {sign} als Dezimalzeichen an. Stimmt das?"));
+    let (sign, other, thousands) = if format.decimal == ',' { ("Komma", '.', "Punkt") } else { ("Punkt", ',', "Komma") };
+    let swapped = Format { decimal: other, ..format };
+    // Other columns say nothing about one that somebody has written in another way.
+    for i in 0..width {
+        let (heading, values) = (records[0].values[i].trim(), filled(&records, i));
+        let (ours, theirs) = (number_type(&values, &format).is_some(), values.iter().all(|v| plain_number(v.trim(), other).is_some()));
+        if ours && theirs && let Some(v) = values.iter().find(|v| unclear(v)) {
+            questions.push(format!("Zahlen wie {v} in der Spalte \"{heading}\" sind mehrdeutig. Ich nehme ein {sign} als Dezimalzeichen an, {v} ist also {}. Stimmt das?",
+                plain_number(v.trim(), format.decimal).unwrap_or_default().replace('.', ",")));
+        } else if !ours && !values.is_empty() && number_type(&values, &swapped).is_some() {
+            questions.push(format!("In der Spalte \"{heading}\" ist das Dezimalzeichen anscheinend ein {thousands}, in der übrigen Datei ein {sign}. Eine Tabelle kennt nur eines, \
+                                    deshalb nehme ich die Spalte als Text, und im Bericht fehlt sie als Kennzahl. Kann die Datei einheitlich geschrieben werden?"));
+        }
     }
 
     let dates = |date| columns.iter().filter(|c| date_type(c, &Format { date, ..format }).is_some()).count();
@@ -540,8 +550,8 @@ pub fn suggest_from(p: &Project, (name, own): (&str, bool), file: &str, sheet: O
     }
     // The next delivery of a table that is there already needs no model of its own.
     if p.tables.contains_key(name) && cloud.is_none() {
-        let (_, _, records) = detect(file, sheet.clone(), look, &mut Vec::new())?;
-        if let Some((known, t)) = same_columns(p, &records[0]).filter(|(_, t)| t.file == file || fits(&t.file, file).is_some()) {
+        let (format, _, records) = detect(file, sheet.clone(), look, &mut Vec::new())?;
+        if let Some((known, t)) = same_columns(p, &records, &format).filter(|(_, t)| t.file == file || fits(&t.file, file).is_some()) {
             return Err(format!("die Datei ist eine weitere Lieferung der Tabelle '{known}'. Lege sie als {file} ab, falls sie dort noch nicht liegt, \
                                 und führe das Projekt aus. Für ein eigenes Modell gib mit --name einen anderen Namen an ({})", t.file));
         }
@@ -574,7 +584,7 @@ pub fn suggest_from(p: &Project, (name, own): (&str, bool), file: &str, sheet: O
                 }
             }
         }
-        if cloud.is_none() && let Some((known, t)) = same_columns(p, &records[0]) {
+        if cloud.is_none() && let Some((known, t)) = same_columns(p, &records, &format) {
             let then = if fits(&t.file, file).is_some() {
                 format!("Dann lösche die neuen Dateien des Modells wieder, aber nicht {file}, und führe das Projekt aus")
             } else if t.file.contains('*') {
@@ -589,7 +599,7 @@ pub fn suggest_from(p: &Project, (name, own): (&str, bool), file: &str, sheet: O
         let (stem, end) = last.rsplit_once('.').unwrap_or((last, ""));
         let series = series(stem);
         let year = series.map(|(_, s)| &s[..4]);
-        let turned = turn(&mut records, year, series.is_some_and(|(_, s)| s.len() == 4), questions);
+        let turned = turn(&mut records, &format, year, series.is_some_and(|(_, s)| s.len() == 4), questions);
         // Months that got their year from the name are right for this file only.
         let one_year = turned.as_ref().is_some_and(|t| t.this_year_only);
         let pattern = series.filter(|_| !one_year).map(|(start, _)| format!("{folder}{start}*.{end}"));
@@ -755,14 +765,18 @@ pub fn sap_part(file: &str, look: &Look) -> Option<sap::Part> {
     sap::part(&records[0].values)
 }
 
-/// The `Rohdaten` whose files have just these headings.
-fn same_columns<'a>(p: &'a Project, head: &Record) -> Option<(&'a String, &'a Table)> {
-    let there: HashSet<&str> = head.values.iter().map(|h| h.trim()).filter(|h| *h != SHEET).collect();
+/// The `Rohdaten` whose files have just these headings, perhaps besides the sum of the months, which a proposal leaves out.
+fn same_columns<'a>(p: &'a Project, records: &[Record], format: &Format) -> Option<(&'a String, &'a Table)> {
+    let names = |but: &[usize]| -> HashSet<&str> {
+        let all = records[0].values.iter().enumerate().filter(|(i, _)| !but.contains(i));
+        all.map(|(_, h)| h.trim()).filter(|h| *h != SHEET).collect()
+    };
+    let (there, without) = (names(&[]), names(&month_sums(records, format)));
     p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw && t.origin.is_none()).find(|(_, t)| {
         let turned = |name: &str| t.turn.as_ref().is_some_and(|turn| turn.field == name || turn.value == name);
         let fields = t.fields.iter().filter(|f| !f.from_name && f.heading != SHEET && !turned(&f.name)).map(|f| f.heading.trim());
         let wanted: HashSet<&str> = fields.chain(t.turn.iter().flat_map(|turn| turn.columns.iter().map(|c| c.0.trim()))).collect();
-        wanted == there
+        wanted == there || t.turn.is_some() && wanted == without
     })
 }
 
@@ -991,8 +1005,28 @@ fn month_of(heading: &str) -> Option<(u32, Option<u32>)> {
     }
 }
 
+/// The columns with the sum of the months beside them. In rows with one month each it would count as often.
+fn month_sums(records: &[Record], format: &Format) -> Vec<usize> {
+    let Some((head, rows)) = records.split_first() else { return Vec::new() };
+    let months: Vec<usize> = (0..head.values.len()).filter(|i| month_of(&head.values[*i]).is_some()).collect();
+    let number = |r: &Record, i: usize| match r.values[i].trim() {
+        "" => Some(0.0),
+        v => plain_number(v, format.decimal)?.parse::<f64>().ok(),
+    };
+    let is_sum = |i: &usize| {
+        let mut any = false;
+        rows.iter().all(|r| {
+            let (Some(sum), Some(all)) = (number(r, *i), months.iter().map(|m| number(r, *m)).sum::<Option<f64>>()) else { return false };
+            any |= sum != 0.0;
+            // Each month may be rounded.
+            (sum - all).abs() <= 0.005 * (months.len() + 1) as f64 + sum.abs() * 1e-9
+        }) && any
+    };
+    if months.len() < 3 { Vec::new() } else { (0..head.values.len()).filter(|i| !months.contains(i)).filter(is_sum).collect() }
+}
+
 /// Put months that stand side by side one below the other, if there are at least three of them.
-fn turn(records: &mut Vec<Record>, year: Option<&str>, only_year: bool, questions: &mut Vec<String>) -> Option<Turned> {
+fn turn(records: &mut Vec<Record>, format: &Format, year: Option<&str>, only_year: bool, questions: &mut Vec<String>) -> Option<Turned> {
     let head = records.first()?.values.clone();
     let months: Vec<(usize, u32, Option<u32>)> = head.iter().enumerate().filter_map(|(i, h)| month_of(h).map(|(m, y)| (i, m, y))).collect();
     let mut different: Vec<_> = months.iter().map(|m| (m.2, m.1)).collect();
@@ -1004,9 +1038,16 @@ fn turn(records: &mut Vec<Record>, year: Option<&str>, only_year: bool, question
         return None;
     }
     let is_month = |i: usize| months.iter().any(|m| m.0 == i);
-    let others: Vec<usize> = (0..head.len()).filter(|i| !is_month(*i)).collect();
+    let (sums, others): (Vec<usize>, Vec<usize>) = {
+        let sums = month_sums(records, format);
+        (0..head.len()).filter(|i| !is_month(*i)).partition(|i| sums.contains(i))
+    };
     if others.is_empty() {
         return None;
+    }
+    for i in sums {
+        questions.push(format!("Die Spalte \"{}\" ist die Summe der Monate. Ich lasse sie weg, denn sonst zählte sie in jedem Monat mit, und Berichte rechnen die Summe selbst. \
+                                Stimmt das?", head[i].trim()));
     }
     let named_year = year.and_then(|y| y.parse::<u32>().ok());
     // What the file says about each month, and which month it is altogether.
@@ -1405,7 +1446,14 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
         // What is measured again and again is rather a state, such as a pressure, than an amount.
         let mean = || (found.since.is_some() && m.ty == Type::FLOAT).then(|| "durchschnitt".to_string());
         let guessed = total_of(&m.name, over).is_none().then(mean).flatten();
-        let total = total_of(&m.name, over).or(guessed).or(over.filter(|_| counted).map(|o| format!("{{letzter: {o}}}"))).filter(|_| m.ty.is_number());
+        // What stood once beside all months is there in each of them now.
+        let beside = found.turned.is_some() && m.heading != VALUE;
+        let once = || traits.iter().find(|t| beside && t.heading == MONTH).map(|t| format!("{{letzter: {}}}", t.name));
+        if beside {
+            s.questions.push(format!("Die Spalte \"{}\" steht neben den Monaten und gilt für alle zusammen. Deshalb zählt '{}' über mehrere Monate nur einmal, und zwar die \
+                                      des letzten Monats. Stimmt das, oder soll die Spalte weg?", m.heading.trim(), m.name));
+        }
+        let total = once().or_else(|| total_of(&m.name, over)).or(guessed).or(over.filter(|_| counted).map(|o| format!("{{letzter: {o}}}"))).filter(|_| m.ty.is_number());
         folded.extend(total.iter().map(|t| (m.name.as_str(), t.clone())));
         let total = total.map_or(String::new(), |t| format!(", zusammenfassen: {t}"));
         let update = if kind == Kind::State { ", aktualisieren: ueberschreiben" } else { "" };

@@ -113,14 +113,14 @@ JSSDB zeigt dann einen Fehler statt falscher Zahlen. Liegt der Schaden in einer 
    |---|---|
    | ein Name mit `_journal` am Ende, `plattform_sperren`, `plattform_kommentare`, `plattform_freigaben` | Das sind Eingaben von Menschen. [Zurück zum neuesten Stand](#zurück-zu-einem-früheren-zeitpunkt) |
    | das Log, das Manifest, oder `check` bricht ab | Ebenso zurück zum neuesten Stand |
-   | nur andere Tabellen | Schritt 3. Es geht nichts verloren, außer bei `plattform_laeufe` die Liste der alten Läufe |
+   | nur andere Tabellen | Schritt 3. Er holt alles zurück, was noch in den Dateien und Quellen steht. Bei `plattform_laeufe` fehlt danach die Liste der alten Läufe |
 
 3. **Neu berechnen.** Lösche jede beschädigte Tabelle einzeln, hier `auftraege_roh`, und lass alles neu laden:
    ```sh
    jssdb-server drop auftraege_roh --salvage --data verkauf/datenbank
    jssdb-server app ausfuehren verkauf
    ```
-   Das klappt nur, wenn die Dateien und Datenbanken, aus denen sie kam, noch da sind. Scheitert es, geh zurück zum neuesten Stand.
+   Das klappt nur, wenn alle Dateien und Datenbanken, aus denen sie kam, noch da sind, auch die früheren Lieferungen unter demselben Dateinamen. Kämen weniger Zeilen zurück, bricht der Lauf ab und speichert nichts. Dann geh zurück zum neuesten Stand.
 4. **Prüfen und starten:**
    ```sh
    jssdb-server check --data verkauf/datenbank
