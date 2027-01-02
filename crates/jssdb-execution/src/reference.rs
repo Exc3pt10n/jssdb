@@ -206,6 +206,10 @@ fn eval(e: &Expr, row: &Row) -> Result<Value> {
             _ => Value::Null,
         },
         Expr::Text(f, a) => f.apply(&eval(a, row)?),
+        Expr::Zone(z, a) => match eval(a, row)? {
+            Value::Int64(t) => Value::Int64(z.of(t)),
+            _ => Value::Null,
+        },
         Expr::DatePart(p, a) => match eval(a, row)? {
             Value::Int64(d) => Value::Int64(p.of(d)),
             _ => Value::Null,

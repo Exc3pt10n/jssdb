@@ -454,6 +454,15 @@ impl<'a> Eval<'_, 'a> {
                 };
                 Vector { data, valid: a.valid }
             }
+            Expr::Zone(z, a) => {
+                let a = self.eval(a)?;
+                let data = match &a.data {
+                    Data::I64(d) => Data::I64(d.iter().map(|t| z.of(*t)).collect()),
+                    Data::ConstI64(c) => Data::ConstI64(z.of(*c)),
+                    _ => unreachable!("validated operand types"),
+                };
+                Vector { data, valid: a.valid }
+            }
             Expr::If(c, a, b) => {
                 let c = self.eval(c)?;
                 let yes = active(self.bools(&c), &c.valid);
@@ -1121,7 +1130,7 @@ fn infallible(e: &Expr) -> bool {
         Expr::Column(_) | Expr::Literal(..) => true,
         Expr::Arith(..) => false,
         Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => infallible(a) && infallible(b),
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => infallible(a),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) => infallible(a),
         Expr::FromText(r, a) => !r.strict && infallible(a),
         Expr::Round(r, a) => !r.can_fail() && infallible(a),
         Expr::If(c, a, b) => infallible(c) && infallible(a) && infallible(b),
@@ -1369,7 +1378,7 @@ fn mark(e: &Expr, used: &mut [bool]) {
             mark(a, used);
             mark(b, used);
         }
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => mark(a, used),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => mark(a, used),
         Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| mark(e, used)),
     }
 }

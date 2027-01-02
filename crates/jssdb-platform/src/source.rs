@@ -444,7 +444,12 @@ fn each_record_of(t: &Table, places: &[Range<usize>], each: &mut dyn FnMut(Recor
     const PIECE: usize = 1 << 13;
     let fields = &t.schema().fields;
     each(Record { line: 1, values: fields.iter().map(|f| f.name.clone()).collect() })?;
-    let text = |(f, v): (&jssdb_types::Field, Value)| if v == Value::Null { String::new() } else { f.show(&v) };
+    let text = |(f, v): (&jssdb_types::Field, Value)| match v {
+        Value::Null => String::new(),
+        // Models have no time zones, so such times arrive in UTC, like those of a database.
+        Value::Int64(t) if f.meaning == jssdb_types::Meaning::Instant => jssdb_types::time::format_timestamp(t),
+        v => f.show(&v),
+    };
     let all: Vec<usize> = (0..fields.len()).collect();
     let pieces = places.iter().flat_map(|p| p.clone().step_by(PIECE).map(|from| from..p.end.min(from + PIECE)));
     for rows in pieces {

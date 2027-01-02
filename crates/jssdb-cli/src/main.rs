@@ -76,7 +76,7 @@ TABLES: --table NAME=FILE (repeatable) [LOAD] or --data DIR, a database director
         a damaged one is kept until 'drop', 'import' or 'recover --replace' names it
 LOAD:   for Parquet files, whose columns are otherwise refused if JSSDB lacks their type
         --without COLUMN   leave a column out
-        --as COLUMN=TYPE   load binary or json as utf8, points in time as timestamp (then in UTC),
+        --as COLUMN=TYPE   load binary or json as utf8, points in time as timestamp (in UTC),
                            integers as date (days since 1970) or as timestamp_s, timestamp_ms
                            or timestamp_us (seconds, milli- or microseconds since 1970)
         --binary-as-utf8   load all columns without a declared type for their bytes as utf8

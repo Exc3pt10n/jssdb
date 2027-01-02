@@ -696,6 +696,7 @@ fn shape_expr(e: &Expr) -> u64 {
         Expr::ToText(..) => (22, false),
         Expr::FromText(..) => (23, false),
         Expr::Round(..) => (25, false),
+        Expr::Zone(z, _) => (hash(26, &[hash_text(z.zone.name()), z.to_utc.into()]), false),
         Expr::DatePart(p, _) => (hash(14, &[*p as u64]), false),
     };
     if commutes {

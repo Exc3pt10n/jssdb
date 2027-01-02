@@ -907,7 +907,7 @@ fn parquet_files_load_like_in_duckdb() {
     let (file, data) = (dir.join("t.parquet"), dir.join("db"));
     let (file, data) = (file.to_str().unwrap(), data.to_str().unwrap());
     let e = jssdb(&["import", "t", file, "--data", data]).unwrap_err();
-    assert!(e.contains("raw: binary") && e.contains("tz: points in time") && e.contains("--as"), "{e}");
+    assert!(e.contains("raw: binary") && !e.contains("tz:") && e.contains("--as"), "{e}");
     let import = |cmd| jssdb(&[cmd, "t", file, "--data", data, "--binary-as-utf8", "--without", "tz"]).unwrap();
     assert_eq!((import("import"), import("append")), ("t: 10000 rows\n".into(), "t: 20000 rows\n".into()));
 }

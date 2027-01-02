@@ -307,6 +307,8 @@ pub fn value(s: &str, ty: Type, format: &Format) -> Option<Value> {
             let (day, clock) = t.split_once([' ', 'T']).unwrap_or((t, "00:00"));
             Value::Int64(time::parse_timestamp(&format!("{} {clock}", time::format_date(format.date.parse(day)?)))?)
         }
+        // No model has such a column.
+        (DataType::Int64, Meaning::Instant) => Value::Int64(time::parse_instant(t)?),
         (DataType::Int64, Meaning::Decimal(scale)) => Value::Int64(decimal::parse(&plain_number(t, format.decimal)?, scale)?),
         (DataType::Int64, Meaning::Plain) => Value::Int64(plain_number(t, format.decimal)?.parse().ok()?),
     })

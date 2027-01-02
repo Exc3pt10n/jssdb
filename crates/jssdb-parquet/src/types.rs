@@ -68,7 +68,7 @@ pub(crate) fn of(ty: &Type, wanted: Option<ReadAs>, bytes_as_utf8: bool) -> Resu
             Content::Json => Err("json, can be read as utf8".into()),
             Content::Date => int(Meaning::Date, Values::Date),
             Content::Timestamp { unit, utc: false } => timestamp(unit),
-            Content::Timestamp { .. } => Err("points in time, can be read as timestamp, which is then in UTC".into()),
+            Content::Timestamp { unit, utc: true } => int(Meaning::Instant, Values::Timestamp(unit)),
             Content::OldTimestamp => {
                 Err("INT96, a timestamp in an unknown time zone, can be read as timestamp, which is then as stored".into())
             }

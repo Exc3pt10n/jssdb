@@ -6,6 +6,7 @@ mod cancel;
 pub mod decimal;
 mod exact_sum;
 pub mod time;
+pub mod zone;
 pub use cancel::Cancel;
 pub use exact_sum::{BinnedSum, ExactSum};
 
@@ -148,6 +149,8 @@ pub enum Meaning {
     Date,
     /// Microseconds since 1970-01-01 00:00:00, without a time zone.
     Timestamp,
+    /// Microseconds since 1970-01-01 00:00:00 UTC: a point in time, whatever clocks showed.
+    Instant,
     /// A decimal number times ten to the power of this scale, at most `decimal::MAX_SCALE`.
     Decimal(u8),
 }
@@ -159,6 +162,7 @@ impl Meaning {
             Meaning::Plain => ty.name().into(),
             Meaning::Date => "date".into(),
             Meaning::Timestamp => "timestamp".into(),
+            Meaning::Instant => "timestamptz".into(),
             Meaning::Decimal(scale) => format!("decimal({},{scale})", decimal::MAX_SCALE).into(),
         }
     }
@@ -173,6 +177,7 @@ impl Meaning {
         match s {
             "date" => Some((DataType::Int64, Meaning::Date)),
             "timestamp" => Some((DataType::Int64, Meaning::Timestamp)),
+            "timestamptz" => Some((DataType::Int64, Meaning::Instant)),
             s => DataType::parse(s).map(|t| (t, Meaning::Plain)),
         }
     }
@@ -186,6 +191,7 @@ impl Meaning {
             Meaning::Plain => s.parse().ok(),
             Meaning::Date => time::parse_date(s),
             Meaning::Timestamp => time::parse_timestamp(s),
+            Meaning::Instant => time::parse_instant(s),
             Meaning::Decimal(scale) => decimal::parse(s, scale),
         }
     }
@@ -197,6 +203,7 @@ pub fn to_text(meaning: Meaning, v: &Value) -> Value {
         (_, Value::Null) => return Value::Null,
         (Meaning::Date, Value::Int64(d)) => time::format_date(*d),
         (Meaning::Timestamp, Value::Int64(t)) => time::format_timestamp(*t),
+        (Meaning::Instant, Value::Int64(t)) => time::format_instant(*t),
         (Meaning::Decimal(scale), Value::Int64(v)) => decimal::format(*v, scale),
         (_, Value::Float64(x)) => f64_text(*x),
         (_, v) => v.to_string(),
@@ -326,6 +333,7 @@ impl Field {
         match (self.meaning, v) {
             (Meaning::Date, Value::Int64(d)) => time::format_date(*d),
             (Meaning::Timestamp, Value::Int64(t)) => time::format_timestamp(*t),
+            (Meaning::Instant, Value::Int64(t)) => time::format_instant(*t),
             (Meaning::Decimal(scale), Value::Int64(v)) => decimal::format(*v, scale),
             _ => v.to_string(),
         }

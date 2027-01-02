@@ -742,6 +742,22 @@ fn views() {
 }
 
 #[test]
+fn points_in_time_have_a_type_of_their_own() {
+    let s = start("zones", Options::default());
+    let mut c = Client::new(&s);
+    c.sql("SET TIME ZONE 'Europe/Berlin'");
+    assert_eq!(c.sql("CREATE TABLE z (at TIMESTAMPTZ, ts TIMESTAMP)")[0], "CREATE TABLE");
+    assert_eq!(c.sql("INSERT INTO z VALUES ('2027-07-01 12:00:00+02', '2027-07-01 12:00:00')")[0], "INSERT 0 1");
+    // UTC, whatever the client has set.
+    assert_eq!(c.sql("SELECT at, ts, at AT TIME ZONE 'Europe/Berlin' AS b FROM z")[..2],
+        ["columns at:1184 ts:1114 b:1114", "row 2027-07-01 10:00:00+00|2027-07-01 12:00:00|2027-07-01 12:00:00"]);
+    c.send(&whole("SELECT count(*) FROM z WHERE at = $1", &[Some("2027-07-01 06:30:00-03:30")]));
+    let r = c.sync();
+    assert!(r.contains(&"row 1".to_string()), "{r:?}");
+    assert_eq!(c.sql("SELECT data_type FROM information_schema.columns WHERE table_name = 'z' ORDER BY ordinal_position")[1..3], ["row timestamp with time zone", "row timestamp without time zone"]);
+}
+
+#[test]
 fn violations_have_the_codes_of_postgres() {
     let s = start("violations", Options::default());
     let mut c = Client::new(&s);

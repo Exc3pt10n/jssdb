@@ -7,6 +7,7 @@ use jssdb_jqir::{build::*, *};
 use jssdb_storage::{Column, Database, Dictionary, LoadError, Room, Source, Table, Zones};
 use std::ops::Range;
 use std::sync::Arc;
+use jssdb_types::zone::Zone;
 use jssdb_types::{Cancel, DataType, Error, Field, Meaning, Reading, Rounding, Schema, Value};
 
 struct Rng(u64);
@@ -77,6 +78,10 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
             _ => { let u = r.pick(&TYPES); cmp(r.pick(CmpOp::ALL), expr(r, s, u, d), expr(r, s, u, d)) }
         },
         DataType::Float64 if r.chance(20) => to_f64(expr(r, s, DataType::Int64, d)),
+        DataType::Int64 if r.chance(20) => {
+            let name = r.pick(&["Europe/Berlin", "America/St_Johns", "UTC", "Pacific/Apia"]);
+            zone(ZoneFn { zone: Zone::find(name).unwrap(), to_utc: r.chance(50) }, expr(r, s, DataType::Int64, d))
+        }
         DataType::Int64 if r.chance(10) => date_part(r.pick(DatePart::ALL), expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(15) => text_fn(TextFn::ByteLength, expr(r, s, DataType::Utf8, d)),
         DataType::Float64 if r.chance(8) => round(r.pick(&[Rounding::Places(0), Rounding::Places(1), Rounding::Places(2), Rounding::Root]), expr(r, s, t, d)),
@@ -97,7 +102,7 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
         DataType::Utf8 if r.chance(8) => text_fn(TextFn::Substring { skip: r.below(3) as u64, take: r.pick(&[0, 1, 2, u64::MAX]) }, expr(r, s, DataType::Utf8, d)),
         DataType::Utf8 if r.chance(12) => concat(expr(r, s, t, d), expr(r, s, t, d)),
         DataType::Utf8 if r.chance(8) => {
-            let m = r.pick(&[Meaning::Plain, Meaning::Date, Meaning::Timestamp, Meaning::Decimal(2)]);
+            let m = r.pick(&[Meaning::Plain, Meaning::Date, Meaning::Timestamp, Meaning::Instant, Meaning::Decimal(2)]);
             to_text(m, expr(r, s, DataType::Int64, d))
         }
         DataType::Utf8 if r.chance(8) => {

@@ -220,7 +220,7 @@ impl<'a> Sharer<'a> {
                 self.of(b, from);
                 Made::default()
             }
-            Expr::Not(a) | Expr::IsNull(a) | Expr::DatePart(_, a) => {
+            Expr::Not(a) | Expr::IsNull(a) | Expr::DatePart(_, a) | Expr::Zone(_, a) => {
                 self.of(a, from);
                 Made::default()
             }
@@ -355,7 +355,7 @@ impl<'a> Tracer<'a> {
                 let all = self.of(a, from);
                 self.looks.inside.extend(all);
             }
-            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => drop(self.of(a, from)),
+            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) => drop(self.of(a, from)),
             Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => [a, b].into_iter().for_each(|e| drop(self.of(e, from))),
             Expr::If(a, b, c) => [a, b, c].into_iter().for_each(|e| drop(self.of(e, from))),
         }
@@ -437,7 +437,7 @@ fn of(e: &Expr, from: &[Places]) -> Places {
     match e {
         Expr::Column(c) => from.get(*c).cloned().unwrap_or_default(),
         Expr::Literal(..) => Places::new(),
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => of(a, from),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => of(a, from),
         Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => &of(a, from) | &of(b, from),
         Expr::If(a, b, c) => &(&of(a, from) | &of(b, from)) | &of(c, from),
     }

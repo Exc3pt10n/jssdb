@@ -131,6 +131,39 @@ pub fn parse_timestamp(s: &str) -> Option<i64> {
     parts.next().is_none().then_some(days + ((h * 60 + m) * 60 + s) * MICROS_PER_SECOND + fraction)
 }
 
+/// A timestamp with what the clocks there were ahead of UTC, as `Z`, `+HH`, `+HHMM` or `+HH:MM`, also after a space.
+/// Without it, UTC is meant.
+pub fn parse_instant(s: &str) -> Option<i64> {
+    if !s.is_ascii() || s.len() < 10 {
+        return None;
+    }
+    let Some(at) = s[10..].find(['+', '-', 'Z', 'z']).map(|i| i + 10) else { return parse_timestamp(s) };
+    let (shown, zone) = (s[..at].strip_suffix(' ').unwrap_or(&s[..at]), &s[at..]);
+    let ahead = match zone.as_bytes() {
+        [b'Z' | b'z'] => 0,
+        [sign, rest @ ..] => {
+            let (h, m) = match rest {
+                [_, _] => (&zone[1..], "00"),
+                [_, _, b':', _, _] => (&zone[1..3], &zone[4..]),
+                [_, _, _, _] => zone[1..].split_at(2),
+                _ => return None,
+            };
+            let (h, m) = (digits(h)?, digits(m)?);
+            // No place was ever further away from UTC.
+            if h > 15 || m > 59 {
+                return None;
+            }
+            (h * 60 + m) * if *sign == b'-' { -1 } else { 1 }
+        }
+        [] => return None,
+    };
+    Some(parse_timestamp(shown)? - ahead * 60 * MICROS_PER_SECOND)
+}
+
+pub fn format_instant(micros: i64) -> String {
+    format_timestamp(micros) + "+00"
+}
+
 fn digits(s: &str) -> Option<i64> {
     // `parse` alone would accept a sign.
     if s.bytes().all(|b| b.is_ascii_digit()) { s.parse().ok() } else { None }
@@ -154,6 +187,20 @@ pub fn format_timestamp(micros: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instants() {
+        for (s, want) in [
+            ("2027-01-01 12:00:00.5", "2027-01-01 12:00:00.5+00"), ("2027-01-01T12:00Z", "2027-01-01 12:00:00+00"), ("2027-01-01 00:30 +01", "2026-12-31 23:30:00+00"),
+            ("2027-01-01 12:00:00-0330", "2027-01-01 15:30:00+00"), ("2027-01-01+05:45", "2026-12-31 18:15:00+00"),
+        ] {
+            let t = parse_instant(s).unwrap();
+            assert_eq!((format_instant(t).as_str(), parse_instant(want)), (want, Some(t)));
+        }
+        for bad in ["2027-01-01 12:00+1", "2027-01-01 12:00+16", "2027-01-01 12:00+01:60", "2027-01-01 12:00ZZ", "2027-01-01 12:00+", "2027-01-01 12:00 CET", "2027-01-01 12:00+01:", "-01"] {
+            assert_eq!(parse_instant(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn every_date_follows_the_one_before() {
