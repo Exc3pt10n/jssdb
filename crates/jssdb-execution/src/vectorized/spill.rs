@@ -374,7 +374,7 @@ impl<'a, 's> Scatter<'a, 's> {
         }
         let bytes = self.cols.iter().map(Gathered::bytes).sum::<usize>() + 2 * self.parts.capacity();
         // What goes to the file is put together in memory and takes less than this.
-        if bytes > self.share || self.held.set(2 * bytes).is_err() { self.flush() } else { Ok(()) }
+        if bytes > self.share / 3 * 2 || self.held.set(2 * bytes).is_err() { self.flush() } else { Ok(()) }
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -478,8 +478,7 @@ impl<'a> Partial<'a> for Grouping<'a, '_> {
 struct Tables<'a> {
     parts: Vec<Mutex<Table<'a>>>,
     shape: Arc<Shape<'a>>,
-    /// What all tables hold, and what they may.
-    used: AtomicUsize,
+    /// What these and all others of the query may hold together, see `Memory::kept`.
     room: usize,
     /// Whether no table takes any more rows.
     all_full: AtomicBool,
@@ -487,6 +486,8 @@ struct Tables<'a> {
 
 struct Table<'a> {
     groups: Option<Groups<'a>>,
+    /// Its bytes in `Memory::kept`.
+    kept: usize,
     /// Further rows go to the file.
     full: bool,
 }
@@ -501,10 +502,10 @@ impl<'a> Tables<'a> {
         if table.full {
             return Ok(false);
         }
-        let before = table.groups.as_ref().map_or(0, |g| g.held.bytes());
+        let before = table.kept;
         // Arrays grow to twice their size. If every table was about to do that, there must be room for it.
         let more = before + 2 * rows.len() * self.shape.width();
-        if self.used.load(Ordering::Relaxed) + more > self.room {
+        if self.shape.memory.kept().load(Ordering::Relaxed) + more > self.room {
             table.full = true;
             return Ok(false);
         }
@@ -516,10 +517,23 @@ impl<'a> Tables<'a> {
             let args = args.iter().zip(arg_types).map(|(v, t)| t.map(|t| gather(v, Some(t), rows))).collect();
             groups.update(rows.len(), &ones(rows.len()), &(keys, args))?;
         }
-        let now = groups.held.bytes();
-        self.used.fetch_add(now, Ordering::Relaxed);
-        self.used.fetch_sub(before, Ordering::Relaxed);
+        table.kept = groups.held.bytes();
+        self.shape.memory.kept().fetch_add(table.kept, Ordering::Relaxed);
+        self.shape.memory.kept().fetch_sub(before, Ordering::Relaxed);
         Ok(true)
+    }
+
+    /// The groups of a partition, which nobody needs here any more.
+    fn take(&self, part: usize) -> Option<Groups<'a>> {
+        let mut table = self.part(part);
+        self.shape.memory.kept().fetch_sub(std::mem::take(&mut table.kept), Ordering::Relaxed);
+        table.groups.take()
+    }
+}
+
+impl Drop for Tables<'_> {
+    fn drop(&mut self) {
+        (0..self.parts.len()).for_each(|p| drop(self.take(p)));
     }
 }
 
@@ -579,7 +593,7 @@ impl<'a> Parts<'a> for Regroup<'a> {
     fn run(&self, part: usize, o: VectorOptions, sink: Sink<'_, 'a>) -> Result<()> {
         let shape = &self.tables.shape;
         let (rows, bytes) = self.rows.size(part);
-        let table = self.tables.part(part).groups.take();
+        let table = self.tables.take(part);
         let known = self.first.iter().map(|f| f.2[part].len()).sum::<usize>() + table.as_ref().map_or(0, Groups::len);
         if rows + known == 0 {
             return Ok(());
@@ -728,7 +742,8 @@ impl<'a> Exec<'a> {
     }
 
     fn turns(&self) -> Turns {
-        Turns { budget: self.memory.limit() / 2, used: Mutex::new(0), freed: Condvar::new() }
+        let left = self.memory.limit().saturating_sub(self.memory.kept().load(Ordering::Relaxed));
+        Turns { budget: left / 2, used: Mutex::new(0), freed: Condvar::new() }
     }
 
     /// Enough that each worker can have one in memory, if `bytes` are divided.
@@ -757,11 +772,10 @@ impl<'a> Exec<'a> {
         let types: Vec<_> = shape.key_types.iter().chain(&shape.arg_types).copied().collect();
         let share = self.share();
         let tables = Tables {
-            parts: (0..parts).map(|_| Mutex::new(Table { groups: None, full: false })).collect(),
+            parts: (0..parts).map(|_| Mutex::new(Table { groups: None, kept: 0, full: false })).collect(),
             shape: Arc::new(shape),
-            used: AtomicUsize::new(0),
             all_full: AtomicBool::new(false),
-            room: self.opts.spill.unwrap_or(self.memory.limit() / 4),
+            room: if self.lean { 0 } else { self.opts.spill.unwrap_or(self.memory.limit() / 4) },
         };
         let new = || {
             let mut rows = Scatter::new(&rows, tables.shape.integers(), &types, self.memory.nothing(), share);
@@ -842,3 +856,62 @@ impl<'a> Exec<'a> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_come_back_from_the_file_as_they_were() {
+        const PARTS: usize = 20;
+        let rows: Vec<_> = (0..300).map(|i| vec![Value::Utf8(format!("w{}", i % 9))]).collect();
+        let mut words = jssdb_storage::Table::from_rows(vec![jssdb_types::Field::new("w", DataType::Utf8, false)], &rows).unwrap();
+        words.encode_text("words");
+        let ColumnData::Dictionary { codes, dictionary } = words.columns()[0].data() else { panic!("expected codes") };
+        // Numbers of every width, also those whose distance does not fit into an i64, and texts of different length.
+        let number = |width: u32| move |i: i64| match width {
+            0 => Value::Int64(-7),
+            64 => Value::Int64([i64::MIN, i64::MAX, 0][i as usize % 3]),
+            w => Value::Int64(i * 7919 % (1 << w) - 50),
+        };
+        let text = |i: i64| Value::Utf8("é".repeat((i * 31 % [3, 200, 9][i as usize / 400 % 3]) as usize));
+        let sometimes = |f: Box<dyn Fn(i64) -> Value>| move |i: i64| if i % 11 == 3 { Value::Null } else { f(i) };
+        let makers: Vec<(DataType, Box<dyn Fn(i64) -> Value>)> = vec![
+            (DataType::Int64, Box::new(number(0))),
+            (DataType::Int64, Box::new(number(7))),
+            (DataType::Int64, Box::new(sometimes(Box::new(number(13))))),
+            (DataType::Int64, Box::new(number(30))),
+            (DataType::Int64, Box::new(number(64))),
+            (DataType::Float64, Box::new(|i| Value::Float64([f64::NAN, -0.0, 0.1][i as usize % 3]))),
+            (DataType::Bool, Box::new(sometimes(Box::new(|i| Value::Bool(i % 3 == 0))))),
+            (DataType::Utf8, Box::new(text)),
+            (DataType::Utf8, Box::new(sometimes(Box::new(text)))),
+        ];
+        let spilled = Spilled::new(None, PARTS).unwrap();
+        let mut types: Vec<_> = makers.iter().map(|(t, _)| Some(*t)).collect();
+        types.extend([Some(DataType::Utf8), None]);
+        let memory = Memory::new(crate::Limits::default());
+        let mut want = vec![vec![]; PARTS];
+        let mut scatter = Scatter::new(&spilled, true, &types, memory.nothing(), 40_000);
+        for from in (0..12_000).step_by(300) {
+            let mut cols: Vec<_> = makers.iter().map(|(t, f)| from_values(*t, (from..from + 300).map(f)).unwrap()).collect();
+            cols.push(Vector { data: Data::Dict(codes[..].into(), dictionary), valid: None });
+            let key = from_values(DataType::Int64, (from..from + 300).map(Value::Int64)).unwrap();
+            let sel: Vec<u64> = ones(300).iter().map(|w| w & 0xfff7_7fff_0fff_ffff).collect();
+            k::for_each_set(&sel, |i| {
+                let part = scatter.router.int(Some(from + i as i64));
+                want[part].push(format!("{:?}", cols.iter().map(|c| c.value(i)).collect::<Vec<_>>()));
+            });
+            let all: Vec<_> = cols.iter().map(Some).chain([None]).collect();
+            scatter.add(std::slice::from_ref(&key), &all, 300, &sel).unwrap();
+        }
+        scatter.flush().unwrap();
+        assert!(spilled.blocks(0).len() > 10);
+        assert_eq!(spilled.rows(), want.iter().map(Vec::len).sum());
+        for (part, want) in want.iter().enumerate() {
+            let (cols, _held) = spilled.gather(part, want.len(), &types, &memory).unwrap();
+            let got: Vec<_> = (0..want.len()).map(|i| format!("{:?}", cols[..10].iter().map(|c| c.value(i)).collect::<Vec<_>>())).collect();
+            assert_eq!(&got, want);
+        }
+    }
+}

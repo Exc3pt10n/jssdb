@@ -16,11 +16,13 @@ pub struct Memory {
     refused: AtomicBool,
     /// Whether that was only expected, see `give_up`.
     gave_up: AtomicBool,
+    /// Part of `used`: groups that stay in memory although other rows of theirs may go to temporary files.
+    kept: AtomicUsize,
 }
 
 impl Memory {
     pub fn new(limits: Limits) -> Self {
-        Memory { limit: limits.max_bytes, used: AtomicUsize::new(0), refused: AtomicBool::new(false), gave_up: AtomicBool::new(false) }
+        Memory { limit: limits.max_bytes, used: AtomicUsize::new(0), refused: AtomicBool::new(false), gave_up: AtomicBool::new(false), kept: AtomicUsize::new(0) }
     }
 
     pub fn limit(&self) -> usize {
@@ -55,6 +57,11 @@ impl Memory {
 
     pub fn nothing(&self) -> Held<'_> {
         Held { memory: Some(self), bytes: 0 }
+    }
+
+    /// Nobody counts here what is kept: whoever changes that does.
+    pub fn kept(&self) -> &AtomicUsize {
+        &self.kept
     }
 
     /// Would `bytes` more leave half of the limit free?
