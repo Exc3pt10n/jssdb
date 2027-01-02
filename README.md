@@ -53,7 +53,8 @@ threads it is ahead in 14 and level in one, an exact float sum.
 
 Elsewhere it depends. 22 queries like those of TPC-H at scale 1 took 504 ms in total against 664 for DuckDB on a cloud machine with 4 threads.
 On 60M rows with only 1 GiB of memory DuckDB is 2 to 5 times as fast for scans with few groups once it has read the columns, while JSSDB is ahead
-with many groups. DuckDB also does far more than JSSDB. Read the [results](docs/performance-results.md) with their
+with many groups. In a [fixed set of 72 queries](docs/comparison-with-duckdb.md) for reports, planning, joins, little memory and changes, JSSDB takes 1.55 times as long as DuckDB on average, mostly because of
+statements that change tables. DuckDB also does far more than JSSDB. Read the [results](docs/performance-results.md) with their
 [biases](docs/benchmark-methodology.md#known-biases).
 
 ## Build and run

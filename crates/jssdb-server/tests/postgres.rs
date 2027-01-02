@@ -635,6 +635,9 @@ fn system_tables_know_the_present() {
     assert_eq!(c.sql(tables)[1..3], ["row Größe", "row t"]);
     assert_eq!(c.sql("SELECT '\"Größe\"'::regclass, to_regclass('nope'), has_table_privilege('t', 'INSERT, TRUNCATE')")[1], "row \"Größe\"|NULL|t");
     assert_eq!(c.sql("SELECT current_database(), current_user, current_setting('server_version_num') FROM pg_am LIMIT 1")[1], "row wh|me|150000");
+    // A column may be called like a function.
+    assert_eq!(c.sql("CREATE TABLE plan AS SELECT 'V1' AS version, k AS current_database FROM t")[0], "CREATE TABLE");
+    assert_eq!(c.sql("SELECT COUNT(*), MAX(current_database) FROM plan WHERE version = 'V1'")[1], c.sql("SELECT COUNT(*), MAX(k) FROM t")[1]);
     // Settings can be changed by a query.
     assert_eq!(c.sql("SELECT set_config('application_name', 'x', false) FROM pg_am LIMIT 1")[0], "application_name=x");
     assert_eq!(c.sql("SHOW application_name")[1], "row x");
