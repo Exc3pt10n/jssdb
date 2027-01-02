@@ -46,6 +46,42 @@ fn extend_zones<'a, T: Copy + 'a>(
     out.extend(zones(values, len, validity, full / ZONE_ROWS, cmp, whole));
 }
 
+/// Texts looked up lately in a dictionary. Columns with a dictionary have few values, which come back soon.
+struct Lately<'a> {
+    dictionary: &'a Dictionary,
+    /// What was found for the last text with each `place`.
+    found: Vec<(&'a str, (u32, bool))>,
+    shift: u32,
+}
+
+impl<'a> Lately<'a> {
+    /// For about `rows` texts.
+    fn new(dictionary: &'a Dictionary, rows: usize) -> Self {
+        let places = (4 * dictionary.len()).min(rows / 4).clamp(64, 1 << 17).next_power_of_two();
+        Lately { dictionary, found: vec![("", dictionary.lower_bound("")); places], shift: 64 - places.trailing_zeros() }
+    }
+
+    fn place(&self, s: &str) -> usize {
+        let b = s.as_bytes();
+        let word = |w: &[u8; 8]| u64::from_le_bytes(*w);
+        let ends = match (b.first_chunk(), b.last_chunk()) {
+            (Some(first), Some(last)) => word(first) ^ word(last).rotate_left(29),
+            _ => b.iter().fold(0, |all, x| all << 8 | u64::from(*x)),
+        };
+        ((ends ^ b.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize
+    }
+
+    /// Like `Dictionary::lower_bound`.
+    #[inline]
+    fn lower_bound(&mut self, s: &'a str) -> (u32, bool) {
+        let at = self.place(s);
+        if self.found[at].0 != s {
+            self.found[at] = (s, self.dictionary.lower_bound(s));
+        }
+        self.found[at].1
+    }
+}
+
 impl Values {
     /// The text of a utf8 column; `None` for NULL.
     pub fn text(&self, row: usize) -> Option<&str> {
@@ -81,15 +117,8 @@ impl Values {
             };
             return codes.iter().enumerate().map(|(r, c)| if self.is_live(r) { rank[*c as usize] } else { 0 }).collect();
         }
-        // The same text often follows itself.
-        let mut last = ("", dictionary.lower_bound("").0);
-        let mut code = |s| {
-            if s != last.0 {
-                last = (s, dictionary.lower_bound(s).0);
-            }
-            last.1
-        };
-        (0..self.len).map(|r| self.text(r).map_or(0, &mut code)).collect()
+        let mut lately = Lately::new(dictionary, self.len);
+        (0..self.len).map(|r| self.text(r).map_or(0, |s| lately.lower_bound(s).0)).collect()
     }
 
     /// This text column with a dictionary that also covers `more`. If that has
@@ -107,9 +136,15 @@ impl Values {
                 used.iter().zip(0..).filter(|(used, _)| **used).map(|(_, c)| d.get(c)).filter(is_new).collect()
             }
             None => {
+                let mut lately = Lately::new(dictionary, more.len);
+                let mut new = BTreeSet::new();
                 let mut last = None;
-                let texts = (0..more.len).filter_map(|r| more.text(r));
-                texts.filter(|s| last.replace(*s) != Some(*s)).filter(is_new).collect()
+                for s in (0..more.len).filter_map(|r| more.text(r)) {
+                    if last.replace(s) != Some(s) && (known == 0 || !lately.lower_bound(s).1) {
+                        new.insert(s);
+                    }
+                }
+                new
             }
         };
         if new.is_empty() {
@@ -253,6 +288,27 @@ mod tests {
     use super::*;
     use crate::{Column, Database};
     use jssdb_types::{DataType, Field};
+
+    #[test]
+    fn texts_looked_up_lately_are_found_again() {
+        let text = |i: usize| match i % 7 {
+            0 => "x".repeat(i % 40),
+            1 => format!("{:08}", i / 7 * 2),
+            2 => format!("a longer text with {}", i / 7),
+            // Alike in the first and the last 8 bytes.
+            3 => format!("same start {} same end", i / 7),
+            4 => String::new(),
+            _ => format!("{}", i / 7),
+        };
+        let all: BTreeSet<String> = (0..3000).filter(|i| i % 3 > 0).map(text).collect();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let d = Dictionary::from_sorted(all);
+        let asked: Vec<String> = (0..40_000).map(|i| text(i * 131 % 3100)).collect();
+        for rows in [1, 4_000, 1 << 20] {
+            let mut lately = Lately::new(&d, rows);
+            asked.iter().for_each(|s| assert_eq!(lately.lower_bound(s), d.lower_bound(s), "{s}"));
+        }
+    }
 
     fn next(seed: &mut u64) -> usize {
         *seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);

@@ -40,12 +40,23 @@ impl<'a> Filling<'a> {
         Ok(Filling { min, bits, alone, held })
     }
 
-    #[inline]
     fn insert(&self, key: i64) {
+        let (word, bit) = self.place(key);
+        self.insert_all(word, bit);
+    }
+
+    /// The word and the bit of a key.
+    #[inline]
+    fn place(&self, key: i64) -> (usize, u64) {
         let at = (key as u64).wrapping_sub(self.min as u64) as usize;
-        let (word, bit) = (&self.bits[at / 64], 1 << (at % 64));
+        (at / 64, 1 << (at % 64))
+    }
+
+    #[inline]
+    fn insert_all(&self, word: usize, bit: u64) {
+        let word = &self.bits[word];
         let old = word.load(Ordering::Relaxed);
-        if old & bit != 0 {
+        if old & bit == bit {
             return;
         }
         // Without other threads there is no need for the locked instruction.
@@ -74,7 +85,19 @@ impl<'a> Partial<'a> for Filler<'_, 'a> {
         let keys = b.cols[self.column].settle(b.len, Some(&b.sel), self.simd);
         let live = active(&b.sel, &keys.valid);
         match &keys.data {
-            Data::I64(d) => k::for_each_set(&live, |i| self.set.insert(d[i])),
+            Data::I64(d) => {
+                // Keys that rise with the rows share a word with the key before.
+                let (mut word, mut bits) = (0, 0);
+                k::for_each_set(&live, |i| {
+                    let (at, bit) = self.set.place(d[i]);
+                    if at != word {
+                        self.set.insert_all(word, bits);
+                        (word, bits) = (at, 0);
+                    }
+                    bits |= bit;
+                });
+                self.set.insert_all(word, bits);
+            }
             Data::ConstI64(c) => if live.iter().any(|w| *w != 0) { self.set.insert(*c) },
             _ => unreachable!("integer key"),
         }

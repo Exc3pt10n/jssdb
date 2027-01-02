@@ -9,6 +9,7 @@ mod csv;
 mod dictionary;
 mod gather;
 mod narrow;
+mod numbers;
 #[doc(hidden)]
 pub mod parallel;
 mod parts;
