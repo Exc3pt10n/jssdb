@@ -57,8 +57,11 @@ pub trait Source: Send + Sync {
     fn has_zones(&self, _column: usize) -> bool {
         false
     }
-    /// A query that read pieces has ended, so what was kept for the next piece can go.
-    fn rest(&self) {}
+    /// What was read may be kept for later pieces as long as all sources together keep at most `room` bytes of that,
+    /// besides what is needed to read from one piece to the next.
+    fn keep(&self, _room: usize) {}
+    /// A query that read pieces has ended, so that only `room` bytes remain, as in `keep`.
+    fn rest(&self, _room: usize) {}
 }
 
 /// What a column in memory consists of. Only the methods of `Column` show it.
@@ -351,10 +354,17 @@ impl Column {
         }
     }
 
-    /// See `Source::rest`.
-    pub fn rest(&self) {
+    /// See `Source::keep`.
+    pub(crate) fn keep(&self, room: usize) {
         if let Some(o) = self.origin() {
-            o.source.rest();
+            o.source.keep(room);
+        }
+    }
+
+    /// See `Source::rest`.
+    pub fn rest(&self, room: usize) {
+        if let Some(o) = self.origin() {
+            o.source.rest(room);
         }
     }
 
@@ -535,6 +545,8 @@ impl Table {
 pub struct Streamed {
     columns: Vec<usize>,
     sources: Vec<Arc<dyn Source>>,
+    /// What the loaded columns leave free.
+    room: usize,
 }
 
 impl Streamed {
@@ -553,7 +565,7 @@ impl Streamed {
 
 impl Drop for Streamed {
     fn drop(&mut self) {
-        self.sources.iter().for_each(|s| s.rest());
+        self.sources.iter().for_each(|s| s.rest(self.room));
     }
 }
 
@@ -593,16 +605,22 @@ impl Database {
         if self.room < usize::MAX && !missing.is_empty() {
             missing.sort_by_key(|c| c.heap_bytes());
             // Others may be given back after this query, but not before.
-            let mut room = self.room.saturating_sub(self.releasable_bytes()).max(self.room / 2);
-            for c in missing {
+            let held = self.releasable_bytes();
+            let (mut room, mut loading) = (self.room.saturating_sub(held).max(self.room / 2), 0);
+            for c in &missing {
                 match room.checked_sub(c.heap_bytes()) {
-                    Some(left) => room = left,
+                    Some(left) => {
+                        room = left;
+                        loading += c.heap_bytes();
+                    }
                     None => {
                         room = 0;
                         streamed.push(c);
                     }
                 }
             }
+            streamed.room = self.room.saturating_sub(held).saturating_sub(loading);
+            missing.iter().for_each(|c| c.keep(streamed.room));
         }
         load(wanted.into_iter().filter(|c| !streamed.contains(c)), cancel)?;
         Ok(streamed)

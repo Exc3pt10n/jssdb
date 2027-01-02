@@ -73,7 +73,7 @@ pub(super) struct IntSums {
 
 impl IntSums {
     #[inline]
-    fn add(&mut self, g: usize, x: i64) {
+    pub(super) fn add(&mut self, g: usize, x: i64) {
         let (sum, over) = self.low[g].overflowing_add(x);
         self.low[g] = sum;
         self.some[g] = true;
@@ -95,7 +95,7 @@ pub(super) struct FloatSums {
     /// The sum of the two is exact. The first is NaN if the group is in `large`.
     pairs: Vec<(f64, f64)>,
     /// Whether there was a value.
-    some: Vec<bool>,
+    pub(super) some: Vec<bool>,
     /// Sums with more digits than a pair holds, and those of NaN and infinity.
     large: HashMap<u32, Box<ExactSum>>,
     /// `PENDING` slots per group and how many are filled. Empty once unused.
@@ -145,7 +145,7 @@ impl FloatSums {
     }
 
     #[inline]
-    fn put(&mut self, g: usize, x: f64) {
+    pub(super) fn put(&mut self, g: usize, x: f64) {
         let pair = &mut self.pairs[g];
         let (high, lost) = two_sum(pair.0, x);
         let (low, lost) = two_sum(pair.1, lost);
