@@ -88,6 +88,7 @@ mod uses;
 mod visitors;
 mod watch;
 mod web;
+mod web_client;
 mod workbook;
 mod yaml;
 
