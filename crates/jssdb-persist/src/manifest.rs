@@ -147,7 +147,7 @@ impl Entry {
         for c in table.columns() {
             if !c.is_loaded() && c.heap_bytes() > room {
                 layouts.push(write_packed(c, &mut w)?);
-                c.rest();
+                c.rest(0);
             } else {
                 layouts.push(write_packed(&c.fetch()?, &mut w)?);
             }

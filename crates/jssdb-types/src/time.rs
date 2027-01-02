@@ -44,6 +44,7 @@ pub fn civil(days: i64) -> (i64, i64, i64) {
 }
 
 /// `pick` a number of each day from its year, month and day.
+#[inline(always)]
 pub fn civil_all(days: &[i64], pick: impl Fn(i64, i64, i64) -> i64) -> Vec<i64> {
     let (lo, hi) = days.iter().fold((0, 0), |(lo, hi), d| (lo.min(*d), hi.max(*d)));
     let one = |(y, m, d)| pick(y, m, d);

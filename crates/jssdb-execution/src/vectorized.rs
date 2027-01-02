@@ -6,9 +6,11 @@
 //! on rows that are selected and non-null, which matches row-at-a-time semantics.
 
 mod bestby;
+mod few;
 mod group;
 mod join;
 mod keyset;
+mod narrow;
 mod pack;
 mod sort;
 mod spill;
@@ -20,7 +22,7 @@ mod window;
 
 use crate::workers::spread;
 use crate::memory::{Held, Memory, heap, reserve, row_bytes};
-use crate::{kernels as k, sort_rows};
+use crate::{compare_by, kernels as k, sort_rows};
 use jssdb_jqir::{
     AggFunc, Aggregate, ArithOp, CmpOp, DatePart, Expr, JoinKind, LongFn, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
     node_width,
@@ -378,19 +380,16 @@ macro_rules! operands {
 }
 
 /// Compare against a string by finding its place in the dictionary once.
-fn compare_codes(op: CmpOp, codes: &[u32], d: &Dictionary, s: &str) -> Vec<u64> {
+fn compare_codes(op: CmpOp, codes: &[u32], d: &Dictionary, s: &str, simd: SimdLevel) -> Vec<u64> {
     let (at, found) = d.lower_bound(s);
     let after = at + u32::from(found);
     let n = codes.len();
     match op {
         CmpOp::Eq if !found => vec![0; n.div_ceil(64)],
         CmpOp::Ne if !found => ones(n),
-        CmpOp::Eq => k::pack(n, |i| codes[i] == at),
-        CmpOp::Ne => k::pack(n, |i| codes[i] != at),
-        CmpOp::Lt => k::pack(n, |i| codes[i] < at),
-        CmpOp::Ge => k::pack(n, |i| codes[i] >= at),
-        CmpOp::Le => k::pack(n, |i| codes[i] < after),
-        CmpOp::Gt => k::pack(n, |i| codes[i] >= after),
+        CmpOp::Le => k::cmp_u32_const(CmpOp::Lt, codes, after, simd),
+        CmpOp::Gt => k::cmp_u32_const(CmpOp::Ge, codes, after, simd),
+        _ => k::cmp_u32_const(op, codes, at, simd),
     }
 }
 
@@ -428,6 +427,16 @@ impl<'a> Eval<'_, 'a> {
                 self.arith(*op, a, b)?
             }
             Expr::Compare(op, a, b) => {
+                let narrow = match (&**a, &**b) {
+                    (Expr::Column(i), Expr::Literal(_, c)) => Some((*op, &self.batch.cols[*i], c)),
+                    (Expr::Literal(_, c), Expr::Column(i)) => Some((op.flip(), &self.batch.cols[*i], c)),
+                    _ => None,
+                };
+                if let Some((op, v, c)) = narrow.filter(|(.., c)| !c.is_null())
+                    && let Some(bits) = narrow::compare(op, v, c, n, self.simd)
+                {
+                    return Ok(Vector { data: Data::Bool(bits.into()), valid: v.valid.clone() });
+                }
                 let (a, b) = (self.eval(a)?, self.eval(b)?);
                 let bits = self.compare(*op, &a.data, &b.data);
                 Vector { data: Data::Bool(bits.into()), valid: both_valid(a.valid, b.valid) }
@@ -458,7 +467,7 @@ impl<'a> Eval<'_, 'a> {
             Expr::DatePart(p, a) => {
                 let a = self.eval(a)?;
                 let data = match &a.data {
-                    Data::I64(d) => Data::I64(p.of_all(d).into()),
+                    Data::I64(d) => Data::I64(k::date_parts(*p, d, self.simd).into()),
                     Data::ConstI64(c) => Data::ConstI64(p.of(*c)),
                     _ => unreachable!("validated operand types"),
                 };
@@ -747,8 +756,8 @@ impl<'a> Eval<'_, 'a> {
                 operands!(*a, *b, F64, ConstF64, |x, y| k::pack(n, |i| op
                     .matches(cmp_f64(x(i), y(i)))))
             }
-            (Data::Dict(c, d), Data::ConstStr(s)) => compare_codes(op, c, d, s),
-            (Data::ConstStr(s), Data::Dict(c, d)) => compare_codes(op.flip(), c, d, s),
+            (Data::Dict(c, d), Data::ConstStr(s)) => compare_codes(op, c, d, s, self.simd),
+            (Data::ConstStr(s), Data::Dict(c, d)) => compare_codes(op.flip(), c, d, s, self.simd),
             // One sorted dictionary: codes order exactly like their strings.
             (Data::Dict(x, d), Data::Dict(y, e)) if std::ptr::eq(*d, *e) => {
                 k::pack(n, |i| op.matches(x[i].cmp(&y[i])))
@@ -1290,10 +1299,24 @@ impl<'a> Pipeline<'a> {
                         return Ok(None);
                     }
                 }
-                if self.top.as_ref().is_some_and(|t| !t.keep(&mut b, o.simd)) {
-                    return Ok(None);
+                let mut late = early.iter().map(|e| !e).collect::<Vec<_>>();
+                if let Some(t) = &self.top {
+                    if !t.keep(&mut b, o.simd) {
+                        return Ok(None);
+                    }
+                    // Of the rows that are left, many may only be as good as the last one by the first key.
+                    if t.can_keep_exactly() {
+                        for (at, _) in &t.then {
+                            if std::mem::take(&mut late[*at]) {
+                                b.cols[*at] = read((*at, &cols[*at]))?;
+                            }
+                        }
+                        if !t.keep_exactly(&mut b) {
+                            return Ok(None);
+                        }
+                    }
                 }
-                for (at, c) in cols.iter().enumerate().filter(|(at, _)| !early[*at]) {
+                for (at, c) in cols.iter().enumerate().filter(|(at, _)| late[*at]) {
                     b.cols[at] = read((at, c))?;
                 }
                 return Ok(Some(b));

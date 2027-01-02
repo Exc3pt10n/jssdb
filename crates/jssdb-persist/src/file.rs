@@ -1,5 +1,6 @@
 //! Reading table files, whole or one column at a time.
 
+use crate::blocks::blocks;
 use crate::dir::{Dir, ReadAt};
 use crate::format::{BLOCK, Bytes, crc32c, damaged, read_array, read_column, read_text};
 use crate::manifest::{Entry, table_file};
@@ -8,11 +9,10 @@ use crate::piece::{self, Index, Pieces, index_size, pieces};
 use crate::{Error, Result, format, open_existing, within};
 use jssdb_storage::{Column, ColumnData, Dictionary, LoadError, Rows, Source, Table, ZONE_ROWS, Zones, parallel};
 use jssdb_types::DataType;
-use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Systems limit how many files a process may have open, often to 1024. Further tables are read at once.
 const MAX_OPEN: usize = 400;
@@ -29,7 +29,7 @@ pub(crate) struct TableFile {
     entry: Entry,
     /// Where each column starts, and the end of the last.
     places: Vec<u64>,
-    /// Names it in `RECENT`.
+    /// Names it in `blocks`.
     number: u64,
     /// Of the columns that were read in pieces, as soon as they are known.
     dictionaries: Vec<OnceLock<Option<Dictionary>>>,
@@ -37,8 +37,6 @@ pub(crate) struct TableFile {
     /// Of compressed columns.
     indexes: Vec<OnceLock<Arc<Index>>>,
 }
-
-type Recent = VecDeque<((u64, usize), Arc<Vec<u8>>)>;
 
 /// Some bytes of a file that were checked.
 enum Piece {
@@ -57,19 +55,10 @@ impl Deref for Piece {
     }
 }
 
-/// Blocks that were read and checked last, for all files. Pieces of a column are smaller than a block, and
-/// several columns are read in turn.
-static RECENT: Mutex<Recent> = Mutex::new(VecDeque::new());
-const MAX_RECENT: usize = 64;
-
-fn recent() -> MutexGuard<'static, Recent> {
-    RECENT.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl Drop for TableFile {
     fn drop(&mut self) {
         OPEN.fetch_sub(1, Ordering::Relaxed);
-        self.rest();
+        blocks().forget(self.number);
     }
 }
 
@@ -291,27 +280,16 @@ impl TableFile {
         Ok(Piece::Joined(out))
     }
 
-    /// A block that was checked, from those that were read last if it is there.
+    /// A block that was checked, from those that are kept if it is there.
     fn block(&self, i: usize) -> Result<Arc<Vec<u8>>> {
-        let mut all = recent();
-        if let Some(e) = all.iter().position(|(k, _)| *k == (self.number, i)).and_then(|p| all.remove(p)) {
-            let block = e.1.clone();
-            all.push_back(e);
-            return Ok(block);
-        }
-        // The new block takes the memory of the oldest, unless that is being read.
-        let oldest = if all.len() >= MAX_RECENT { all.pop_front() } else { None };
-        drop(all);
-        let mut b = oldest.and_then(|(_, b)| Arc::try_unwrap(b).ok()).unwrap_or_default();
-        self.read_block(i, &mut b)?;
-        let b = Arc::new(b);
-        let mut all = recent();
-        all.push_back(((self.number, i), b.clone()));
-        // Others may have added some meanwhile.
-        if all.len() > MAX_RECENT {
-            all.pop_front();
-        }
-        Ok(b)
+        let mut old = match blocks().find((self.number, i)) {
+            Ok(block) => return Ok(block),
+            Err(old) => old,
+        };
+        self.read_block(i, &mut old)?;
+        let block = Arc::new(old);
+        blocks().add((self.number, i), block.clone());
+        Ok(block)
     }
 
     /// Where the values of a column start, behind the validity.
@@ -456,8 +434,11 @@ impl Source for TableFile {
     fn has_zones(&self, column: usize) -> bool {
         self.entry.layouts[column].packed.is_some()
     }
-    fn rest(&self) {
-        recent().retain(|((n, _), _)| *n != self.number);
+    fn keep(&self, room: usize) {
+        blocks().keep(room / BLOCK);
+    }
+    fn rest(&self, room: usize) {
+        blocks().rest(room / BLOCK);
     }
     fn bytes(&self, column: usize) -> usize {
         // What it takes in memory counts.

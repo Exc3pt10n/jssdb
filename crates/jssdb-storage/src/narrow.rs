@@ -61,7 +61,7 @@ impl Codes {
         }
     }
     /// The largest code that fits.
-    fn max(&self) -> u32 {
+    pub fn max(&self) -> u32 {
         max_code(self.width())
     }
     pub(crate) fn has_room(&self, more: usize) -> bool {
@@ -124,6 +124,11 @@ impl Narrow {
         self.codes.is_empty()
     }
     #[inline]
+    /// What a code of this column stands for.
+    pub fn value(&self, code: u32) -> i64 {
+        self.base + i64::from(code)
+    }
+
     pub fn get(&self, row: usize) -> i64 {
         self.base + each_width!(&self.codes, d => i64::from(d[row]))
     }
@@ -234,6 +239,11 @@ impl Decimals {
         POWERS[self.places as usize]
     }
     #[inline]
+    /// What a code of this column stands for.
+    pub fn value(&self, code: u32) -> f64 {
+        self.numbers.value(code) as f64 / self.power()
+    }
+
     pub fn get(&self, row: usize) -> f64 {
         self.numbers.get(row) as f64 / self.power()
     }

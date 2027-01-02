@@ -4,6 +4,7 @@
 //! Workers group locally, or scatter rows by key if there are many groups. Then
 //! partitions of the keys are finished independently of each other.
 
+use super::few::Few;
 use super::join::{gather, same_cell};
 use super::pack::{Packing, Seen};
 use super::states::GroupState;
@@ -52,6 +53,7 @@ impl<'a> Exec<'a> {
             groups: new(local),
             full: vec![],
             shape: &shape,
+            few: packing.as_ref().filter(|_| local.is_some()).and_then(|p| Few::new(p.size, aggs, arg_types)),
             seen: 0,
             adaptive: threads > 1 && !small,
             scattering: matches!(router, Router::Range { .. }),
@@ -71,6 +73,12 @@ impl<'a> Exec<'a> {
             passed: 0,
             range,
         })?;
+        for p in &mut parts {
+            if let Some(mut few) = p.few.take() {
+                few.drain(&mut p.groups, 0);
+                p.groups.count()?;
+            }
+        }
         if parts.len() == 1 && parts[0].parts.is_empty() && parts[0].full.is_empty() {
             return Ok(vec![parts.remove(0).groups.finish(types)?]);
         }
@@ -469,11 +477,11 @@ pub(super) struct Groups<'a> {
     aggs: &'a [Aggregate],
     /// How the one key in `store` was made of `key_exprs`.
     packing: Option<Arc<Packing<'a>>>,
-    simd: SimdLevel,
+    pub(super) simd: SimdLevel,
     cancel: &'a Cancel,
     store: Store<'a>,
     pub(super) held: Held<'a>,
-    states: Vec<GroupState>,
+    pub(super) states: Vec<GroupState>,
     ids: Vec<u32>,
     seen: Vec<Seen<'a>>,
     /// Rows with the key of the row before. Only counted if keys are columns.
@@ -627,6 +635,23 @@ impl<'a> Groups<'a> {
         self.add_states(before);
     }
 
+    /// The group of a packed key.
+    pub(super) fn few_id(&mut self, key: usize) -> usize {
+        let before = self.len();
+        let id = self.locate_int(Some(key as i64));
+        self.add_states(before);
+        id as usize
+    }
+
+    /// Add rows with packed `keys` to one aggregate. `place` says where in `v` each is, if it has a value.
+    pub(super) fn add_few(&mut self, a: usize, v: &Vector<'a>, place: &dyn Fn(usize) -> Option<usize>, keys: &[u16]) {
+        let places: Vec<_> = keys.iter().enumerate().filter_map(|(at, key)| Some((place(at)?, *key))).collect();
+        let rows: Vec<u32> = places.iter().map(|(i, _)| *i as u32).collect();
+        let ids: Vec<u32> = places.iter().map(|(_, key)| self.few_id(usize::from(*key)) as u32).collect();
+        let ty = if matches!(self.states[a], GroupState::SumFloat(_)) { DataType::Float64 } else { DataType::Int64 };
+        self.states[a].update(&[Some(gather(v, Some(ty), &rows))], &ones(ids.len()), &ids).expect("only sums of long decimals can fail");
+    }
+
     fn add_states(&mut self, before: usize) {
         for _ in before..self.len() {
             self.states.iter_mut().for_each(GroupState::push);
@@ -730,6 +755,19 @@ impl<'a> Groups<'a> {
         }
         let args = args(self.aggs).map(|e| e.map(|e| ev.eval(e)).transpose());
         Ok((keys, args.collect::<Result<_>>()?))
+    }
+
+    /// The same for `Few`, where columns may stay narrow and the packed keys go to `out`.
+    fn few_inputs(&mut self, b: &Batch<'a>, out: &mut Vec<u16>) -> Result<Vec<Option<Vector<'a>>>> {
+        let ev = Eval { batch: b, sel: &b.sel, simd: self.simd };
+        let one = |e: &'a Expr| match e {
+            Expr::Column(c) if b.cols[*c].is_narrow() => Ok(b.cols[*c].clone()),
+            e => ev.eval(e),
+        };
+        let keys = self.key_exprs.iter().map(|(_, e)| one(e)).collect::<Result<Vec<_>>>()?;
+        out.clear();
+        self.packing.as_ref().expect("`Few` needs it").pack_into(&keys, &b.sel, b.len, &mut self.seen, out);
+        self.aggs.iter().map(|a| a.arg.as_ref().map(one).transpose()).collect()
     }
 
     pub(super) fn update(&mut self, len: usize, sel: &[u64], (kv, args): &Inputs<'a>) -> Result<()> {
@@ -847,6 +885,8 @@ struct Spread<'a, 's> {
     /// Tables that were put aside because rows of one group follow each other, see `consume`.
     full: Vec<Groups<'a>>,
     shape: &'s Shape<'a>,
+    /// Adds up in front of `groups`.
+    few: Option<Few>,
     seen: usize,
     adaptive: bool,
     scattering: bool,
@@ -922,6 +962,17 @@ impl Spread<'_, '_> {
 
 impl<'a> Partial<'a> for Spread<'a, '_> {
     fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
+        if let Some(few) = &mut self.few {
+            let mut keys = std::mem::take(&mut few.keys);
+            let args = self.groups.few_inputs(b, &mut keys)?;
+            few.add(&mut self.groups, &b.sel, &keys, &args);
+            few.keys = keys;
+            if few.is_unsuited() {
+                few.drain(&mut self.groups, 0);
+                self.few = None;
+            }
+            return self.groups.count();
+        }
         let inputs = self.groups.inputs(b)?;
         let n = k::count(&b.sel) as usize;
         self.seen += n;

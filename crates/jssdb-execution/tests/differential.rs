@@ -299,9 +299,11 @@ impl Source for Elsewhere {
         1
     }
     fn piece(&self, column: usize, rows: Range<usize>) -> Result<Column, LoadError> {
+        let wide = rows.start / 65_536 % 2 == 1;
         let c = self.0.columns()[column].slice(rows).unwrap();
-        // Files hold numbers in plain form.
-        Ok(c.widen().unwrap_or(c))
+        // Pieces of a file are narrow if that is possible, each in a way of its own.
+        let plain = c.widen().unwrap_or(c);
+        Ok(if wide { plain } else { plain.narrow().unwrap_or(plain) })
     }
     fn dictionary(&self, column: usize) -> Result<Option<Dictionary>, LoadError> {
         Ok(self.0.columns()[column].dictionary().cloned())
@@ -517,6 +519,74 @@ fn packed_keys_match_reference() {
         }
     }
     assert!(ok > 20 && failed > 0, "{ok} succeeded, {failed} raised errors");
+}
+
+/// Sums that are added up in lanes: small and large integers, floats of like and of very different sizes, with NULL and
+/// NaN, in few groups and in the most that take this way.
+#[test]
+fn sums_of_few_groups_match_reference() {
+    const ROWS: usize = 150_000;
+    let mut r = Rng(5);
+    let (int_type, float_type) = (DataType::Int64, DataType::Float64);
+    let fields = vec![
+        Field::new("one", int_type, false), Field::new("few", int_type, true), Field::new("many", int_type, false), Field::new("row", int_type, false),
+        Field::new("small", int_type, false), Field::new("large", int_type, true), Field::new("price", float_type, false), Field::new("maybe", float_type, true),
+        Field::new("any", float_type, false), Field::new("grows", float_type, true), Field::new("odd", float_type, true), Field::new("tiny", float_type, false),
+        Field::new("edge", int_type, false),
+    ];
+    let rows: Vec<Vec<Value>> = (0..ROWS).map(|i| {
+        let mut maybe = |v: Value| if r.chance(10) { Value::Null } else { v };
+        let few = maybe(Value::Int64(i as i64 % 7));
+        let gone = maybe(Value::Float64(0.0)).is_null();
+        // In one part of the table they do not fit the lanes.
+        let middle = (70_000..71_000).contains(&i);
+        let large = if middle { r.next() as i64 >> 4 } else { r.next() as i64 >> 17 };
+        let odd = if middle { r.pick(&[f64::NAN, f64::INFINITY, -0.0, 5e-324, 1e300]) } else { r.below(1000) as f64 / 8.0 };
+        let any = f64::from_bits((r.next() % (40 << 52) + (1000 << 52)) | (r.next() & 1 << 63));
+        vec![
+            Value::Int64(3), few, Value::Int64(r.below(4094) as i64), Value::Int64(i as i64),
+            Value::Int64(r.below(200) as i64 - 50), if gone { Value::Null } else { Value::Int64(large) },
+            Value::Float64(r.below(1_000_000) as f64 / 100.0), if gone { Value::Null } else { Value::Float64(r.below(90) as f64 / 10.0 - 4.0) },
+            Value::Float64(any), if gone { Value::Null } else { Value::Float64(1.1f64.powi((i / 1000) as i32) * 0.3) },
+            if gone { Value::Null } else { Value::Float64(odd) }, Value::Float64(-1e-300 * r.below(9) as f64),
+            Value::Int64(if i % 2 == 0 { (1 << 48) - 1 } else { -(1 << 48) }),
+        ]
+    }).collect();
+    let mut db = Database::default();
+    db.insert("t", Table::from_rows(fields, &rows).unwrap());
+    let all = || scan("t", &(0..13).collect::<Vec<_>>());
+    let sum = |c: usize| agg(&format!("s{c}"), AggFunc::Sum, Some(col(c)));
+    let count = |c: usize| agg(&format!("n{c}"), AggFunc::Count, Some(col(c)));
+    let mut every: Vec<_> = (4..13).map(sum).collect();
+    every.extend([count(7), count(4), agg("rows", AggFunc::Count, None), agg("c", AggFunc::Sum, Some(int(2)))]);
+    every.push(agg("none", AggFunc::Sum, Some(null(float_type))));
+    every.push(agg("e", AggFunc::Sum, Some(arith(ArithOp::Mul, col(6), float(-0.1)))));
+    every.push(agg("i", AggFunc::Sum, Some(arith(ArithOp::Add, col(5), col(4)))));
+    let mut sets = vec![every, vec![sum(6)], vec![sum(4), sum(6)], vec![sum(8)], vec![sum(9)], vec![sum(10)], vec![sum(12), sum(5)], vec![count(5)]];
+    // One more than what is known there.
+    sets.push(vec![sum(6), agg("lo", AggFunc::Min, Some(col(6)))]);
+    let parity = || cmp(CmpOp::Ne, arith(ArithOp::Mul, arith(ArithOp::Div, col(3), int(3)), int(3)), col(3));
+    let mut plans = vec![];
+    for aggs in sets {
+        for key in [0, 1, 2] {
+            plans.push(all().aggregate(vec![("k", col(key))], aggs.clone()));
+        }
+        plans.push(all().filter(parity()).aggregate(vec![("a", col(0)), ("b", col(1))], aggs.clone()));
+        plans.push(all().filter(cmp(CmpOp::Ge, col(3), int(149_000))).aggregate(vec![("k", col(1))], aggs));
+    }
+    let coded = encoded(&db);
+    let (plain, codes) = (streamed(&db, &mut Rng(3)), streamed(&coded, &mut Rng(4)));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || while let Some(p) = plans.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+        let v = validate(p.clone().into_plan(&db), &db).unwrap();
+        let want = execute(&v, &db, Backend::Reference, Limits::default());
+        for (db, threads, batch, portable) in [(&db, 1, 2048, false), (&coded, 4, 2048, false), (&plain, 2, 500, true), (&codes, 3, 100_000, false), (&codes, 1, 2048, true)] {
+            let o = if portable { VectorOptions::portable() } else { VectorOptions::default() };
+            let got = execute(&v, db, Backend::Vectorized(o.with_threads(threads).with_batch(batch)), Limits::default());
+            assert!(agree(&want, &got), "{threads} threads, batch {batch}:\n{}", print(v.plan()));
+        }
+    };
+    std::thread::scope(|s| (0..4).for_each(|_| drop(s.spawn(work))));
 }
 
 /// Large enough that several workers really claim morsels.

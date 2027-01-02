@@ -431,6 +431,7 @@ impl DatePart {
     }
 
     /// `of` for many days, which is faster together.
+    #[inline(always)]
     pub fn of_all(self, days: &[i64]) -> Vec<i64> {
         use jssdb_types::time::civil_all;
         match self {
