@@ -1,9 +1,9 @@
 use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
-use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, FrameFunc, FrameUnit, MAX_DEPTH, MAX_PAD, MAX_REGEXES, Share, TextFn, WindowFunc};
+use jssdb_jqir::{AggFunc, ArithOp, CallFn, CmpOp, DatePart, FrameFunc, FrameUnit, MAX_DEPTH, MAX_PAD, MAX_REGEXES, Share, TextFn, WindowFunc};
 use crate::types::{Step, Type, Unit};
 use jssdb_types::zone::Zone;
-use jssdb_types::{Meaning, Value, View, decimal, long};
+use jssdb_types::{Meaning, Value, View, decimal, long, time::MICROS_PER_DAY};
 use crate::params::{Inferred, Params};
 use crate::Environment;
 use std::rc::Rc;
@@ -30,18 +30,12 @@ fn instead_of(function: &str) -> Option<&'static str> {
         "approx_count_distinct" | "count_distinct" | "uniq" | "uniqexact" => "write COUNT(DISTINCT x)",
         "topk" | "approx_top_k" | "most_common" => "MODE(x) gives the most frequent value; for more of them, group by x and number the groups with ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC)",
         "array_agg" | "list" => "STRING_AGG(x, ', ' ORDER BY x) joins the values to a text",
-        "power" | "pow" => "write x * x, and SQRT(x) for the square root",
-        "ifnull" | "nvl" | "isnull" => "write COALESCE(x, y)",
-        "if" | "iif" | "decode" => "write CASE WHEN condition THEN x ELSE y END",
-        "greatest" | "least" => "write CASE WHEN a > b THEN a ELSE b END",
-        "abs" => "write CASE WHEN x < 0 THEN -x ELSE x END",
-        "mod" => "for integers write a - a / b * b",
-        "length" | "len" | "char_length" | "character_length" => "STRLEN(s) gives the length in bytes",
-        "left" | "mid" => "write SUBSTRING(s, 1, 3) with the first position and the length",
-        "concat_ws" => "write a || ', ' || b",
-        "replace" => "REGEXP_REPLACE(s, 'pattern', 'replacement') replaces the first match",
-        "contains" | "instr" | "position" | "strpos" | "starts_with" | "ends_with" | "regexp_matches" => "write s LIKE '%text%'",
-        "year" | "month" | "day" | "hour" | "minute" | "second" | "date_part" | "datepart" => "write EXTRACT(YEAR FROM t), with any unit from SECOND to YEAR",
+        "decode" => "write CASE x WHEN 1 THEN 'one' ELSE 'other' END",
+        "mid" => "write SUBSTRING(s, 1, 3) with the first position and the length",
+        "regexp_matches" | "regexp_like" => "write s LIKE '%text%', or CONTAINS(s, 'text')",
+        "dayofweek" | "weekday" | "dow" => "EXTRACT(ISODOW FROM t) is 1 on Mondays and 7 on Sundays, EXTRACT(DOW FROM t) 0 on Sundays",
+        "getdate" | "sysdate" | "curdate" | "systimestamp" | "getutcdate" => "CURRENT_DATE is today and NOW() the point in time, both in UTC",
+        "log2" => "write LN(x) / LN(2)",
         "strftime" | "to_char" | "date_format" | "format" => "write CAST(t AS VARCHAR), which gives 2027-01-31, and SUBSTRING of that",
         _ => return None,
     })
@@ -179,6 +173,59 @@ pub enum Func {
     Collect { distinct: bool, order: Directions },
 }
 
+/// A function that is no aggregate, apart from those with a kind of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Function {
+    /// With operands of the types in `CallFn::inputs`.
+    Call(CallFn),
+    Abs,
+    Sign,
+    /// The rest of a division, with the sign of the first operand.
+    Mod,
+    /// To an integer: down, up or towards 0.
+    Floor,
+    Ceil,
+    Trunc,
+    /// Of the values that are not NULL.
+    Greatest,
+    Least,
+    Contains,
+    StartsWith,
+    EndsWith,
+    AddMonths,
+    LastDay,
+    Calendar(Calendar),
+}
+
+/// Numbers that follow from the days on which years, months and weeks begin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Calendar {
+    Quarter,
+    /// The week with the first Thursday of a year is its first, and weeks begin on Mondays.
+    Week,
+    /// The year that this week belongs to.
+    WeekYear,
+    /// 1 to 7 from Monday on.
+    Weekday,
+    /// 0 to 6 from Sunday on.
+    FromSunday,
+    YearDay,
+}
+
+impl Calendar {
+    fn parse(s: &str) -> Option<Calendar> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "quarter" => Calendar::Quarter,
+            "week" | "weekofyear" => Calendar::Week,
+            "isoyear" => Calendar::WeekYear,
+            "isodow" => Calendar::Weekday,
+            "dow" => Calendar::FromSunday,
+            "doy" | "dayofyear" => Calendar::YearDay,
+            _ => return None,
+        })
+    }
+}
+
 /// Bit i is for the key i of an order.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Directions {
@@ -216,6 +263,9 @@ pub enum Kind {
     /// To so many decimal places.
     Round(Box<Ast>, u8),
     Sqrt(Box<Ast>),
+    Func(Function, Vec<Ast>),
+    /// The current time, or day: microseconds or days since 1970.
+    Now(i64, Type),
     /// The new value of a column of this type.
     Stored(Box<Ast>, Type),
     /// The operand, if any, pairs of condition and result, and the default.
@@ -227,8 +277,8 @@ pub enum Kind {
     /// NULL if both are equal, else the first.
     NullIf(Box<[Ast; 2]>),
     Text(TextFn, Box<Ast>),
-    /// A date or timestamp plus months and days.
-    Shift { from: Box<Ast>, months: i64, days: i64 },
+    /// A date or timestamp plus months, days and microseconds.
+    Shift { from: Box<Ast>, months: i64, days: i64, micros: i64 },
     Extract(Unit, Box<Ast>),
     DatePart(DatePart, Box<Ast>),
     /// `DATE_TRUNC` to a day or more.
@@ -308,12 +358,12 @@ impl Kind {
     /// Not those inside a subquery.
     pub fn children(&self) -> Vec<&Ast> {
         match self {
-            Kind::Column { .. } | Kind::Literal(_) | Kind::Value(..) | Kind::Default | Kind::Param(..) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
+            Kind::Column { .. } | Kind::Literal(_) | Kind::Value(..) | Kind::Now(..) | Kind::Default | Kind::Param(..) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
             Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Epoch(a) | Kind::Round(a, _) | Kind::Sqrt(a) | Kind::Text(_, a)
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Begin(_, a) | Kind::Zone(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
-            Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) | Kind::Concat(v, _) | Kind::Aggregate(_, v) => v.iter().collect(),
+            Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) | Kind::Concat(v, _) | Kind::Aggregate(_, v) | Kind::Func(_, v) => v.iter().collect(),
             Kind::Between(v) => v.iter().collect(),
             Kind::NullIf(v) | Kind::DateDiff(_, v) => v.iter().collect(),
             Kind::Case(x, whens, other) => {
@@ -1840,6 +1890,7 @@ impl Parser<'_> {
         let own = match &kind {
             Kind::Case(_, whens, _) => whens.len(),
             Kind::Coalesce(v) => v.len(),
+            Kind::Func(Function::Greatest | Function::Least, v) => v.len() + 1,
             _ => 1,
         };
         let height = own + children.iter().map(|c| c.height).max().unwrap_or(0);
@@ -2056,13 +2107,17 @@ impl Parser<'_> {
     fn interval(&mut self, pos: usize, from: Ast, sign: i64) -> Res<Ast> {
         let (at, n, unit) = self.time()?;
         let n = sign * i64::from(n);
-        let (months, days) = match unit.as_str() {
-            "YEAR" | "YEARS" => (12 * n, 0),
-            "MONTH" | "MONTHS" => (n, 0),
-            "DAY" | "DAYS" => (0, n),
-            _ => return unsupported(at, format!("INTERVAL in '{}'", clip(&unit))),
+        let (months, days, micros) = match Step::parse(&unit) {
+            Some(Step::Year) => (12 * n, 0, 0),
+            Some(Step::Quarter) => (3 * n, 0, 0),
+            Some(Step::Month) => (n, 0, 0),
+            Some(Step::Week) => (0, 7 * n, 0),
+            Some(Step::Time(Unit::Day)) => (0, n, 0),
+            // At most 2^31 hours, which are fewer than 2^63 microseconds.
+            Some(Step::Time(u)) => (0, 0, n * u.micros()),
+            None => return unsupported(at, format!("INTERVAL in '{}'", clip(&unit))),
         };
-        self.node(pos, Kind::Shift { from: from.into(), months, days })
+        self.node(pos, Kind::Shift { from: from.into(), months, days, micros })
     }
 
     /// The position of the unit, how many, and the unit in capitals.
@@ -2093,6 +2148,10 @@ impl Parser<'_> {
                 ArithOp::Mul
             } else if self.sym("/") {
                 ArithOp::Div
+            } else if self.sym("%") {
+                let b = self.unary()?;
+                a = self.node(pos, Kind::Func(Function::Mod, vec![a, b]))?;
+                continue;
             } else {
                 return Ok(a);
             };
@@ -2253,6 +2312,12 @@ impl Parser<'_> {
         if let Some(v) = self.constant() {
             return self.node(pos, Kind::Literal(v));
         }
+        for (w, ty) in [("CURRENT_DATE", Type::Date), ("CURRENT_TIMESTAMP", Type::Instant), ("LOCALTIMESTAMP", Type::Timestamp)] {
+            if self.is_word(w) && !self.next_is(&Tok::Sym(".")) && !self.next_is(&Tok::Sym("(")) {
+                self.advance();
+                return self.now(pos, ty);
+            }
+        }
         if matches!(self.tok(), Tok::Word(_)) && self.next_is(&Tok::Sym("(")) {
             // Before `ident`, so that e.g. LEFT(x, 1) is reported as a function.
             let Tok::Word(w) = self.tok().clone() else { unreachable!("matched above") };
@@ -2308,6 +2373,11 @@ impl Parser<'_> {
         Some(value)
     }
 
+    fn now(&self, pos: usize, ty: Type) -> Res<Ast> {
+        let micros = crate::clock::now();
+        self.node(pos, Kind::Now(if ty == Type::Date { micros.div_euclid(MICROS_PER_DAY) } else { micros }, ty))
+    }
+
     /// After `CASE`.
     fn case(&mut self, pos: usize) -> Res<Ast> {
         let operand = if self.is_word("WHEN") { None } else { Some(self.expr()?.into()) };
@@ -2347,12 +2417,178 @@ impl Parser<'_> {
         TextFn::replace(&pattern, &with).or_else(|e| semantic(at, e.to_string()))
     }
 
-    /// A position or number of characters.
-    fn character(&mut self) -> Res<u64> {
-        if !matches!(self.tok(), Tok::Number(_)) {
-            return unsupported(self.pos(), "SUBSTRING with a position or length that is no non-negative integer literal");
+    /// The operands of `name(`, up to the closing bracket.
+    fn operands(&mut self, name: &str, pos: usize, count: std::ops::RangeInclusive<usize>) -> Res<Vec<Ast>> {
+        let mut all = Vec::new();
+        if !self.is_sym(")") {
+            all.push(self.expr()?);
+            while self.sym(",") {
+                all.push(self.expr()?);
+            }
         }
-        self.count("SUBSTRING")
+        self.need_sym(")")?;
+        if !count.contains(&all.len()) {
+            let (least, most) = (*count.start(), *count.end());
+            let wanted = match most {
+                usize::MAX => format!("at least {least}"),
+                _ if least == most => least.to_string(),
+                _ => format!("{least} to {most}"),
+            };
+            return semantic(pos, format!("{} needs {wanted} operands, found {}", clip(name), all.len()));
+        }
+        Ok(all)
+    }
+
+    /// Functions of values that need no syntax of their own, once `name(` has been read.
+    fn plain_function(&mut self, pos: usize, name: &str, lower: &str) -> Res<Option<Ast>> {
+        use CallFn::{Exp, Left, Length, Ln, Log10, Position, Power, Replace, Right, Split};
+        use Function::{Call, Calendar as Part};
+        let (function, count) = match lower {
+            "abs" => (Function::Abs, 1..=1),
+            "sign" => (Function::Sign, 1..=1),
+            "mod" => (Function::Mod, 2..=2),
+            "floor" => (Function::Floor, 1..=1),
+            "ceil" | "ceiling" => (Function::Ceil, 1..=1),
+            "trunc" => (Function::Trunc, 1..=1),
+            "exp" => (Call(Exp), 1..=1),
+            "ln" => (Call(Ln), 1..=1),
+            "log" | "log10" => (Call(Log10), 1..=1),
+            "power" | "pow" => (Call(Power), 2..=2),
+            "greatest" => (Function::Greatest, 1..=usize::MAX),
+            "least" => (Function::Least, 1..=usize::MAX),
+            "length" | "len" | "char_length" | "character_length" => (Call(Length), 1..=1),
+            "left" => (Call(Left), 2..=2),
+            "right" => (Call(Right), 2..=2),
+            "replace" => (Call(Replace), 3..=3),
+            "split_part" => (Call(Split), 3..=3),
+            "strpos" | "instr" => (Call(Position), 2..=2),
+            "contains" => (Function::Contains, 2..=2),
+            "starts_with" => (Function::StartsWith, 2..=2),
+            "ends_with" => (Function::EndsWith, 2..=2),
+            "add_months" => (Function::AddMonths, 2..=2),
+            "last_day" => (Function::LastDay, 1..=1),
+            "quarter" | "week" | "weekofyear" | "isoyear" | "isodow" | "dayofyear" => (Part(Calendar::parse(lower).expect("listed there")), 1..=1),
+            // With the operands the other way round.
+            "charindex" | "locate" => {
+                let mut both = self.operands(name, pos, 2..=2)?;
+                both.reverse();
+                return self.node(pos, Kind::Func(Call(Position), both)).map(Some);
+            }
+            "ifnull" | "nvl" | "isnull" => {
+                let both = self.operands(name, pos, 2..=2)?;
+                return self.node(pos, Kind::Coalesce(both)).map(Some);
+            }
+            "if" | "iif" => {
+                let [condition, yes, no] = self.operands(name, pos, 3..=3)?.try_into().expect("three operands");
+                return self.node(pos, Kind::Case(None, vec![(condition, yes)], Some(no.into()))).map(Some);
+            }
+            "year" | "month" | "day" | "hour" | "minute" | "second" => {
+                let x = self.expr()?;
+                self.need_sym(")")?;
+                return self.time_part(pos, pos, lower, x).map(Some);
+            }
+            "now" | "today" => {
+                self.operands(name, pos, 0..=0)?;
+                return self.now(pos, if lower == "today" { Type::Date } else { Type::Instant }).map(Some);
+            }
+            "current_date" | "current_timestamp" => {
+                self.operands(name, pos, 0..=0)?;
+                return self.now(pos, if lower == "current_date" { Type::Date } else { Type::Instant }).map(Some);
+            }
+            _ => return Ok(None),
+        };
+        let operands = self.operands(name, pos, count)?;
+        self.node(pos, Kind::Func(function, operands)).map(Some)
+    }
+
+    /// `EXTRACT(unit FROM x)`.
+    fn time_part(&mut self, pos: usize, at: usize, unit: &str, x: Ast) -> Res<Ast> {
+        let part = match unit.to_ascii_lowercase().as_str() {
+            "year" => Some(DatePart::Year),
+            "month" => Some(DatePart::Month),
+            "day" => Some(DatePart::Day),
+            _ => None,
+        };
+        if let Some(p) = part {
+            return self.node(pos, Kind::DatePart(p, x.into()));
+        }
+        if unit.eq_ignore_ascii_case("epoch") {
+            return self.node(pos, Kind::Epoch(x.into()));
+        }
+        if let Some(c) = Calendar::parse(unit) {
+            return self.node(pos, Kind::Func(Function::Calendar(c), vec![x]));
+        }
+        match Unit::parse(unit) {
+            Some(u) => self.node(pos, Kind::Extract(u, x.into())),
+            _ => unsupported(at, format!("EXTRACT of '{}'", clip(unit))),
+        }
+    }
+
+    /// After `name(`: `TRIM(s)`, `TRIM(s, 'x')` and `TRIM(LEADING 'x' FROM s)`.
+    fn trim(&mut self, pos: usize, lower: &str) -> Res<Ast> {
+        let mut function = match lower {
+            "ltrim" => CallFn::TrimLeft,
+            "rtrim" => CallFn::TrimRight,
+            _ => CallFn::Trim,
+        };
+        let mut sides = false;
+        if lower == "trim" && !matches!(self.tokens.get(self.at + 1).map(|t| &t.tok), Some(Tok::Sym(")" | "," | "." | "||"))) {
+            for (w, f) in [("BOTH", CallFn::Trim), ("LEADING", CallFn::TrimLeft), ("TRAILING", CallFn::TrimRight)] {
+                if self.word(w) {
+                    (function, sides) = (f, true);
+                    break;
+                }
+            }
+        }
+        let blank = |p: &Self| p.node(pos, Kind::Literal(Value::Utf8(" ".into())));
+        let (text, chars) = if (sides || lower == "trim") && self.word("FROM") {
+            (self.expr()?, blank(self)?)
+        } else {
+            let first = self.expr()?;
+            if lower == "trim" && self.word("FROM") {
+                (self.expr()?, first)
+            } else if !sides && self.sym(",") {
+                (first, self.expr()?)
+            } else {
+                (first, blank(self)?)
+            }
+        };
+        self.need_sym(")")?;
+        self.node(pos, Kind::Func(Function::Call(function), vec![text, chars]))
+    }
+
+    /// After `CONCAT_WS(`: the texts that are not NULL, with the separator between them.
+    fn concat_ws(&mut self, pos: usize) -> Res<Ast> {
+        let separator = match self.expr()?.kind {
+            Kind::Literal(Value::Utf8(s)) => s,
+            _ => return unsupported(pos, "CONCAT_WS with a separator that is no string literal"),
+        };
+        let mut parts = Vec::new();
+        while self.sym(",") {
+            let x = self.expr()?;
+            let before = self.node(pos, Kind::Literal(Value::Utf8(separator.clone())))?;
+            parts.push(self.node(pos, Kind::Concat(vec![before, x], true))?);
+        }
+        self.need_sym(")")?;
+        if parts.is_empty() {
+            return semantic(pos, "CONCAT_WS needs a separator and at least one text");
+        }
+        let all = self.node(pos, Kind::Concat(parts, false))?;
+        let skip = separator.chars().count() as u64;
+        self.node(pos, Kind::Text(TextFn::Substring { skip, take: u64::MAX }, all.into()))
+    }
+
+    /// The unit of time that is an operand, with or without quotes.
+    fn unit(&mut self, name: &str) -> Res<String> {
+        let at = self.pos();
+        if let (Tok::Word(w), true) = (self.tok().clone(), self.next_is(&Tok::Sym(","))) {
+            self.at += 1;
+            return Ok(w);
+        }
+        match self.expr()?.kind {
+            Kind::Literal(Value::Utf8(s)) => Ok(s),
+            _ => unsupported(at, format!("{} with a unit that is no string literal", clip(name))),
+        }
     }
 
     /// After `name(`.
@@ -2375,15 +2611,21 @@ impl Parser<'_> {
             if !words {
                 self.need_sym(",")?;
             }
-            let at = self.pos();
-            let first = self.character()?;
+            let from = self.expr()?;
             let more = if words { self.word("FOR") } else { self.sym(",") };
-            let take = if more { self.character()? } else { u64::MAX };
+            let take = if more { self.expr()? } else { self.node(pos, Kind::Literal(Value::Int64(i64::MAX)))? };
             self.need_sym(")")?;
-            if first == 0 {
-                return unsupported(at, "SUBSTRING from before the first character");
-            }
-            return self.node(pos, Kind::Text(TextFn::Substring { skip: first - 1, take }, arg.into()));
+            let number = |a: &Ast| if let Kind::Literal(Value::Int64(n)) = a.kind { Some(n) } else { None };
+            return match (number(&from), number(&take)) {
+                // Some systems count from the end then, others from before the beginning.
+                (Some(..=0), _) => unsupported(from.pos, "SUBSTRING from before the first character; RIGHT(s, 3) gives the last three"),
+                (_, Some(..0)) => semantic(take.pos, "SUBSTRING with a negative length"),
+                (Some(from), Some(take)) => {
+                    let take = if more { take.unsigned_abs() } else { u64::MAX };
+                    self.node(pos, Kind::Text(TextFn::Substring { skip: from.unsigned_abs() - 1, take }, arg.into()))
+                }
+                _ => self.node(pos, Kind::Func(Function::Call(CallFn::Part), vec![arg, from, take])),
+            };
         }
         if let "coalesce" | "concat" = lower.as_str() {
             let mut values = vec![self.expr()?];
@@ -2392,6 +2634,41 @@ impl Parser<'_> {
             }
             self.need_sym(")")?;
             return self.node(pos, if lower == "concat" { Kind::Concat(values, false) } else { Kind::Coalesce(values) });
+        }
+        if let Some(f) = self.plain_function(pos, name, &lower)? {
+            return Ok(f);
+        }
+        if let "trim" | "ltrim" | "rtrim" | "btrim" = lower.as_str() {
+            return self.trim(pos, &lower);
+        }
+        if lower == "concat_ws" {
+            return self.concat_ws(pos);
+        }
+        if lower == "position" {
+            // IN belongs to the function here.
+            let find = self.joined()?;
+            self.need_word("IN")?;
+            let text = self.expr()?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::Func(Function::Call(CallFn::Position), vec![text, find]));
+        }
+        if let "date_part" | "datepart" = lower.as_str() {
+            let at = self.pos();
+            let unit = self.unit(name)?;
+            self.need_sym(",")?;
+            let x = self.expr()?;
+            self.need_sym(")")?;
+            return self.time_part(pos, at, &unit, x);
+        }
+        if let "date_add" | "date_sub" = lower.as_str() {
+            let from = self.expr()?;
+            self.need_sym(",")?;
+            if !self.is_word("INTERVAL") {
+                return unsupported(self.pos(), format!("{} without INTERVAL; write {name}(d, INTERVAL 3 MONTH), or DATE_DIFF('day', beginning, end) for the time between", clip(name)));
+            }
+            let moved = self.interval(pos, from, if lower == "date_add" { 1 } else { -1 })?;
+            self.need_sym(")")?;
+            return Ok(moved);
         }
         if lower == "nullif" {
             let a = self.expr()?;
@@ -2425,22 +2702,7 @@ impl Parser<'_> {
             self.need_word("FROM")?;
             let x = self.expr()?;
             self.need_sym(")")?;
-            let part = match unit.to_ascii_lowercase().as_str() {
-                "year" => Some(DatePart::Year),
-                "month" => Some(DatePart::Month),
-                "day" => Some(DatePart::Day),
-                _ => None,
-            };
-            if let Some(p) = part {
-                return self.node(pos, Kind::DatePart(p, x.into()));
-            }
-            if unit.eq_ignore_ascii_case("epoch") {
-                return self.node(pos, Kind::Epoch(x.into()));
-            }
-            return match Unit::parse(&unit) {
-                Some(u) => self.node(pos, Kind::Extract(u, x.into())),
-                _ => unsupported(at, format!("EXTRACT of '{}'", clip(&unit))),
-            };
+            return self.time_part(pos, at, &unit, x);
         }
         // What `AT TIME ZONE` is called inside PostgreSQL.
         if lower == "timezone" {
@@ -2501,7 +2763,7 @@ impl Parser<'_> {
             let text = self.node(pos, Kind::Cast(arg.into(), Type::Utf8))?;
             return self.node(pos, Kind::Text(TextFn::Pad { left: lower == "lpad", to, with: with.into() }, text.into()));
         }
-        if let "julianday" | "timestampdiff" | "age" | "date_sub" | "datesub" | "to_seconds" | "time_to_sec" | "seconds_between" | "hours_between" | "days_between" | "unix_timestamp" =
+        if let "julianday" | "timestampdiff" | "age" | "datesub" | "to_seconds" | "time_to_sec" | "seconds_between" | "hours_between" | "days_between" | "unix_timestamp" =
             lower.as_str()
         {
             return unsupported(pos, format!("function '{name}'; {BETWEEN_TIMES}"));

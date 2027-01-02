@@ -4,6 +4,7 @@
 
 mod alter;
 mod change;
+mod clock;
 mod compile;
 mod content;
 mod define;
@@ -93,6 +94,8 @@ pub struct Query {
     /// What the integers in the other output columns stand for. The plan does not know
     /// that, so `strip_hidden` adds it to the schema of the result.
     pub meanings: Vec<Meaning>,
+    /// Whether it asks for the current time, so that the same query has another result later without any change of the tables.
+    pub clock: bool,
 }
 
 impl Query {
@@ -192,6 +195,14 @@ pub fn describe(
 }
 
 fn translate(sql: &str, catalog: &dyn Catalog, env: &Environment, params: Params) -> Result<Statement, SqlError> {
+    let (mut done, clock) = clock::with_clock(|| translate_now(sql, catalog, env, params));
+    if let Ok(Statement::Query(q)) = &mut done {
+        q.clock = clock;
+    }
+    done
+}
+
+fn translate_now(sql: &str, catalog: &dyn Catalog, env: &Environment, params: Params) -> Result<Statement, SqlError> {
     let fail = |(offset, kind, message)| SqlError::new(sql, offset, kind, message);
     if sql.len() > MAX_SQL_BYTES {
         return Err(fail((0, ErrorKind::TooLarge, format!("more than {MAX_SQL_BYTES} bytes"))));

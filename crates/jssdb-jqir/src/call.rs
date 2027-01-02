@@ -38,6 +38,8 @@ pub enum CallFn {
     Ln,
     Log10,
     Power,
+    /// The rest of a division, with the sign of the first number. Of a division by 0 it is NaN.
+    Mod,
     /// A date so many months later. A day that the new month lacks becomes its last one. Fails outside the years 1 to 9999.
     AddMonths,
 }
@@ -61,9 +63,9 @@ pub enum CallResult {
 
 impl CallFn {
     /// The position of each is its tag in the binary form.
-    pub const ALL: [CallFn; 18] = {
+    pub const ALL: [CallFn; 19] = {
         use CallFn::*;
-        [Length, Position, Part, Left, Right, TrimLeft, TrimRight, Trim, Replace, Split, Floor, Ceil, Trunc, Exp, Ln, Log10, Power, AddMonths]
+        [Length, Position, Part, Left, Right, TrimLeft, TrimRight, Trim, Replace, Split, Floor, Ceil, Trunc, Exp, Ln, Log10, Power, Mod, AddMonths]
     };
 
     pub fn name(self) -> &'static str {
@@ -85,6 +87,7 @@ impl CallFn {
             CallFn::Ln => "ln",
             CallFn::Log10 => "log10",
             CallFn::Power => "power",
+            CallFn::Mod => "mod",
             CallFn::AddMonths => "add-months",
         }
     }
@@ -101,7 +104,7 @@ impl CallFn {
             CallFn::Replace => &[Utf8, Utf8, Utf8],
             CallFn::Split => &[Utf8, Utf8, Int64],
             CallFn::Floor | CallFn::Ceil | CallFn::Trunc | CallFn::Exp | CallFn::Ln | CallFn::Log10 => &[Float64],
-            CallFn::Power => &[Float64, Float64],
+            CallFn::Power | CallFn::Mod => &[Float64, Float64],
             CallFn::AddMonths => &[Int64, Int64],
         }
     }
@@ -195,6 +198,7 @@ impl CallFn {
             (CallFn::Ln, [F(x)]) => Float(x.ln()),
             (CallFn::Log10, [F(x)]) => Float(x.log10()),
             (CallFn::Power, [F(x), F(y)]) => Float(x.powf(*y)),
+            (CallFn::Mod, [F(x), F(y)]) => Float(x % y),
             (CallFn::AddMonths, [I(day), I(months)]) => Int(time::add_months(*day, *months).ok_or(Error::Overflow)?),
             _ => unreachable!("validated operand types"),
         })

@@ -1,6 +1,6 @@
-use crate::parser::{Ast, Directions, Distance, Edge, Func, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
+use crate::parser::{Ast, Calendar, Directions, Distance, Edge, Func, Function, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, LongFn, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, Share, SortKey, WindowFunc, Windowed, ZoneFn, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CallFn, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, LongFn, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, Share, SortKey, TextFn, WindowFunc, Windowed, ZoneFn, build};
 use crate::lexer::lex;
 use crate::params::Inferred;
 use crate::types::{Step, Type, Unit};
@@ -31,7 +31,7 @@ pub fn compile(select: &Select, catalog: &dyn Catalog) -> Res<Query> {
     let mut c = Compiler::new(catalog);
     let r = c.select(select, None)?;
     let meanings = r.columns.iter().map(|(_, t)| t.meaning()).collect();
-    Ok(Query { plan: c.plan(r.node), hidden: r.hidden, meanings })
+    Ok(Query { plan: c.plan(r.node), hidden: r.hidden, meanings, clock: false })
 }
 
 /// A query whose first columns have the given types, for a table that gets its rows. Its order stays.
@@ -2091,9 +2091,14 @@ impl Compiler<'_> {
                 };
                 new(f.output().into(), build::text_fn(f.clone(), e), &[&x])
             }
-            Kind::Shift { from, months, days } => {
+            Kind::Now(v, ty) => Bound { ty: Some(*ty), ..literal(Value::Int64(*v)) },
+            Kind::Func(f, args) => {
+                let args = args.iter().map(|x| self.bind(x, ctx)).collect::<Res<Vec<_>>>()?;
+                self.function(pos, *f, args)?
+            }
+            Kind::Shift { from, months, days, micros } => {
                 let x = self.bind(from, ctx)?;
-                shift(pos, x, *months, *days)?
+                self.shift(pos, x, *months, *days, *micros)?
             }
             Kind::DatePart(part, x) => {
                 let x = self.bind(x, ctx)?;
@@ -2284,6 +2289,251 @@ impl Compiler<'_> {
         };
         let ty = if matches!(part, DatePart::Year | DatePart::Month | DatePart::Day) { Type::Int64 } else { Type::Date };
         Ok(Bound { ty: Some(ty), expr: build::date_part(part, days.expr), fallible: days.fallible, size: days.size + 1, param: None })
+    }
+
+    fn function(&mut self, pos: usize, f: Function, args: Vec<Bound>) -> Res<Bound> {
+        use ArithOp::{Add, Div, Mul, Sub};
+        let only = |args: Vec<Bound>| args.into_iter().next().expect("counted by the parser");
+        let number = |x: Bound| match x.ty {
+            None => Ok(x.adopt(Type::Int64)),
+            _ if is_number(&x) => Ok(exact(x)),
+            Some(t) => semantic(pos, format!("expected a number, found {t}")),
+        };
+        let text = |x: Bound| match x.ty {
+            None => Ok(x.adopt(Type::Utf8)),
+            Some(Type::Utf8) => Ok(x),
+            Some(t) => semantic(pos, format!("expected a text, found {t}; write CAST(x AS VARCHAR)")),
+        };
+        let count = |x: Bound| match x.ty {
+            None => Ok(x.adopt(Type::Int64)),
+            Some(Type::Int64) => Ok(x),
+            Some(t) => semantic(pos, format!("expected an integer, found {t}")),
+        };
+        Ok(match f {
+            Function::Call(f) => {
+                let mut fitting = Vec::new();
+                for (x, ty) in args.into_iter().zip(f.inputs()) {
+                    fitting.push(match ty {
+                        DataType::Utf8 => text(x)?,
+                        DataType::Int64 => count(x)?,
+                        _ => {
+                            let x = number(x)?;
+                            self.cast(pos, x, Type::Float64)?
+                        }
+                    });
+                }
+                call(f, fitting, f.output().into())
+            }
+            Function::Abs => {
+                let x = number(only(args))?;
+                self.copies(pos, &x, 2)?;
+                if x.ty == Some(Type::Float64) {
+                    // Of both zeros it is the positive one.
+                    let zero = literal(Value::Float64(0.0));
+                    choose(pos, vec![compare(pos, CmpOp::Le, x.clone(), zero.clone())?], vec![arith(pos, Sub, zero, x.clone())?, x])?
+                } else {
+                    choose(pos, vec![compare(pos, CmpOp::Lt, x.clone(), int(0))?], vec![arith(pos, Sub, int(0), x.clone())?, x])?
+                }
+            }
+            Function::Sign => {
+                let x = number(only(args))?;
+                self.copies(pos, &x, 2)?;
+                let conditions = [CmpOp::Gt, CmpOp::Lt, CmpOp::Eq].map(|op| compare(pos, op, x.clone(), int(0)));
+                choose(pos, conditions.into_iter().collect::<Res<_>>()?, vec![int(1), int(-1), int(0), literal(Value::Null)])?
+            }
+            Function::Mod => {
+                let mut both = args.into_iter().map(number);
+                let (a, b) = (both.next().expect("counted by the parser")?, both.next().expect("counted by the parser")?);
+                let (a, b, ty) = unify(pos, a, b)?;
+                match ty {
+                    Type::Float64 => call(CallFn::Mod, vec![a, b], ty),
+                    Type::Long(_) => return unsupported(pos, "the rest of a division with more than 18 digits; CAST both operands to fewer"),
+                    _ => {
+                        self.copies(pos, &a, 1)?;
+                        self.copies(pos, &b, 1)?;
+                        let whole = |x: Bound| Bound { ty: Some(Type::Int64), ..x };
+                        let (a, b) = (whole(a), whole(b));
+                        let times = arith(pos, Mul, arith(pos, Div, a.clone(), b.clone())?, b)?;
+                        Bound { ty: Some(ty), ..arith(pos, Sub, a, times)? }
+                    }
+                }
+            }
+            Function::Floor | Function::Ceil | Function::Trunc => {
+                let x = number(only(args))?;
+                match x.ty {
+                    Some(Type::Float64) => {
+                        let f = if f == Function::Floor { CallFn::Floor } else if f == Function::Ceil { CallFn::Ceil } else { CallFn::Trunc };
+                        call(f, vec![x], Type::Float64)
+                    }
+                    Some(Type::Decimal(scale @ 1..)) => {
+                        self.copies(pos, &x, 3)?;
+                        let x = Bound { ty: Some(Type::Int64), ..x };
+                        let divided = |x| arith(pos, Div, x, int(decimal::power(scale)));
+                        let whole = divided(x.clone())?;
+                        // One towards 0 first, then the division, which also goes there, leaves out the integers.
+                        let (op, by) = if f == Function::Floor { (CmpOp::Lt, 1) } else { (CmpOp::Gt, -1) };
+                        let out = if f == Function::Trunc {
+                            whole
+                        } else {
+                            let beyond = compare(pos, op, x.clone(), int(0))?;
+                            let away = arith(pos, Sub, divided(arith(pos, Add, x, int(by))?)?, int(by))?;
+                            choose(pos, vec![beyond], vec![away, whole])?
+                        };
+                        Bound { ty: Some(Type::Decimal(0)), ..out }
+                    }
+                    Some(Type::Long(1..)) => {
+                        self.copies(pos, &x, 4)?;
+                        let near = self.cast(pos, x.clone(), Type::Long(0))?;
+                        self.copies(pos, &near, 4)?;
+                        let corrected = |op, by: i64| {
+                            let beyond = compare(pos, op, near.clone(), x.clone())?;
+                            choose(pos, vec![beyond], vec![arith(pos, Add, near.clone(), int(by))?, near.clone()])
+                        };
+                        match f {
+                            Function::Floor => corrected(CmpOp::Gt, -1)?,
+                            Function::Ceil => corrected(CmpOp::Lt, 1)?,
+                            _ => choose(pos, vec![compare(pos, CmpOp::Lt, x.clone(), int(0))?], vec![corrected(CmpOp::Lt, 1)?, corrected(CmpOp::Gt, -1)?])?,
+                        }
+                    }
+                    _ => x,
+                }
+            }
+            Function::Greatest | Function::Least => {
+                let common = common_type(pos, &args)?;
+                if common.ty.is_none() {
+                    return Ok(only(args));
+                }
+                let args = args.into_iter().map(|x| unify(pos, x, common.clone()).map(|(x, ..)| x)).collect::<Res<Vec<_>>>()?;
+                let op = if f == Function::Greatest { CmpOp::Ge } else { CmpOp::Le };
+                let missing = |x: &Bound| Bound { expr: build::is_null(x.expr.clone()), ty: Some(Type::Bool), size: x.size + 1, param: None, ..*x };
+                let mut conditions = Vec::new();
+                for (i, x) in args[..args.len() - 1].iter().enumerate() {
+                    let later = &args[i + 1..];
+                    // None of those before it has won, so one of these is beyond them.
+                    let mut parts = Vec::new();
+                    for y in later {
+                        self.copies(pos, x, 1)?;
+                        self.copies(pos, y, 2)?;
+                        parts.push(chain(vec![missing(y), compare(pos, op, x.clone(), y.clone())?], build::or));
+                    }
+                    if later.len() > 1 {
+                        let there = missing(x);
+                        parts.push(Bound { expr: build::not(there.expr), ..there });
+                    }
+                    conditions.push(chain(parts, build::and));
+                }
+                choose(pos, conditions, args)?
+            }
+            Function::Contains | Function::StartsWith | Function::EndsWith => {
+                let mut both = args.into_iter().map(text);
+                let (s, part) = (both.next().expect("counted by the parser")?, both.next().expect("counted by the parser")?);
+                if let Expr::Literal(_, Value::Utf8(p)) = &part.expr && !p.contains(['%', '_', '\\']) {
+                    let pattern = match f {
+                        Function::Contains => format!("%{p}%"),
+                        Function::StartsWith => format!("{p}%"),
+                        _ => format!("%{p}"),
+                    };
+                    return Ok(Bound { expr: build::text_fn(TextFn::like(&pattern), s.expr), ty: Some(Type::Bool), size: s.size + 1, ..s });
+                }
+                if f == Function::Contains {
+                    return compare(pos, CmpOp::Gt, call(CallFn::Position, vec![s, part], Type::Int64), int(0));
+                }
+                self.copies(pos, &part, 1)?;
+                let length = call(CallFn::Length, vec![part.clone()], Type::Int64);
+                let end = call(if f == Function::StartsWith { CallFn::Left } else { CallFn::Right }, vec![s, length], Type::Utf8);
+                compare(pos, CmpOp::Eq, end, part)?
+            }
+            Function::AddMonths => {
+                let mut both = args.into_iter();
+                let (x, by) = (both.next().expect("counted by the parser"), count(both.next().expect("counted by the parser"))?);
+                self.later(pos, x, by)?
+            }
+            Function::LastDay => {
+                let first = self.date_part(pos, DatePart::MonthStart, only(args))?;
+                let next = self.later(pos, first, int(1))?;
+                moved_by(pos, next, -1)?
+            }
+            Function::Calendar(part) => {
+                let x = only(args);
+                let x = match x.ty {
+                    Some(Type::Date) => x,
+                    _ => {
+                        let x = Bound { ty: Some(Type::Timestamp), ..micros(pos, x)? };
+                        self.cast(pos, x, Type::Date)?
+                    }
+                };
+                self.copies(pos, &x, 4)?;
+                let of = |part, x: &Bound| Bound { expr: build::date_part(part, x.expr.clone()), ty: Some(Type::Int64), size: x.size + 1, param: None, ..*x };
+                let days = Bound { ty: Some(Type::Int64), ..x };
+                let week = of(DatePart::WeekStart, &days);
+                let thursday = arith(pos, Add, week.clone(), int(3))?;
+                let since = |x: Bound, start: Bound| arith(pos, Sub, x, start);
+                match part {
+                    Calendar::Quarter => arith(pos, Div, arith(pos, Add, of(DatePart::Month, &days), int(2))?, int(3))?,
+                    Calendar::WeekYear => of(DatePart::Year, &thursday),
+                    Calendar::Week => {
+                        let start = of(DatePart::YearStart, &thursday);
+                        arith(pos, Add, arith(pos, Div, since(thursday, start)?, int(7))?, int(1))?
+                    }
+                    Calendar::Weekday => arith(pos, Add, since(days, week)?, int(1))?,
+                    // Sunday is the first day of a week that begins one day earlier.
+                    Calendar::FromSunday => {
+                        let next = arith(pos, Add, days, int(1))?;
+                        let start = of(DatePart::WeekStart, &next);
+                        since(next, start)?
+                    }
+                    Calendar::YearDay => {
+                        let start = of(DatePart::YearStart, &days);
+                        arith(pos, Add, since(days, start)?, int(1))?
+                    }
+                }
+            }
+        })
+    }
+
+    /// A date or timestamp so many months later.
+    fn later(&mut self, pos: usize, x: Bound, months: Bound) -> Res<Bound> {
+        let (x, ty) = match x.ty {
+            Some(t @ (Type::Date | Type::Timestamp | Type::Instant)) => (x, t),
+            None => (x.adopt(Type::Date), Type::Date),
+            Some(t) => return semantic(pos, format!("expected a date or timestamp, found {t}")),
+        };
+        if let (Expr::Literal(_, Value::Int64(v)), Expr::Literal(_, Value::Int64(by))) = (&x.expr, &months.expr) {
+            let day = if ty == Type::Date { 1 } else { time::MICROS_PER_DAY };
+            return match time::add_months(v.div_euclid(day), *by) {
+                Some(d) => Ok(Bound { ty: Some(ty), ..int(d * day + v.rem_euclid(day)) }),
+                None => semantic(pos, "the date leaves the years 0001 to 9999"),
+            };
+        }
+        if ty == Type::Date {
+            return Ok(call(CallFn::AddMonths, vec![x, months], ty));
+        }
+        self.copies(pos, &x, 6)?;
+        let day = int(time::MICROS_PER_DAY);
+        let days = whole_units(pos, x.clone(), Unit::Day)?;
+        let midnight = arith(pos, ArithOp::Mul, days.clone(), day.clone())?;
+        let rest = arith(pos, ArithOp::Sub, Bound { ty: Some(Type::Int64), ..x }, midnight)?;
+        let moved = arith(pos, ArithOp::Mul, call(CallFn::AddMonths, vec![days, months], Type::Int64), day)?;
+        Ok(Bound { ty: Some(ty), ..arith(pos, ArithOp::Add, moved, rest)? })
+    }
+
+    fn shift(&mut self, pos: usize, x: Bound, months: i64, days: i64, micros: i64) -> Res<Bound> {
+        let x = match x.ty {
+            None => x.adopt(if micros == 0 { Type::Date } else { Type::Timestamp }),
+            Some(Type::Date) if micros != 0 => to_timestamp(pos, x)?,
+            Some(Type::Date | Type::Timestamp | Type::Instant) => x,
+            Some(t) => return semantic(pos, format!("expected a date or timestamp before INTERVAL, found {t}")),
+        };
+        if matches!(x.expr, Expr::Literal(_, Value::Null)) {
+            return Ok(x);
+        }
+        let x = if months == 0 { x } else { self.later(pos, x, int(months))? };
+        // One of the two is 0.
+        let by = if x.ty == Some(Type::Date) { Some(days) } else { days.checked_mul(time::MICROS_PER_DAY).map(|d| d + micros) };
+        match by {
+            Some(by) => moved_by(pos, x, by),
+            None => semantic(pos, "the INTERVAL is too long"),
+        }
     }
 
     fn cast(&mut self, pos: usize, x: Bound, to: Type) -> Res<Bound> {
@@ -2652,37 +2902,46 @@ fn parse_time(at: usize, b: Bound, ty: Type) -> Res<Bound> {
     }
 }
 
-/// Months can only be added to constants: their length depends on the date.
-fn shift(at: usize, b: Bound, months: i64, days: i64) -> Res<Bound> {
-    let (ty, day) = match b.ty {
-        Some(t @ Type::Date) => (t, 1),
-        Some(t @ (Type::Timestamp | Type::Instant)) => (t, time::MICROS_PER_DAY),
-        None => return Ok(b.adopt(Type::Date)),
-        Some(t) => return semantic(at, format!("expected a date or timestamp before INTERVAL, found {t}")),
-    };
-    let x = match b.expr {
-        Expr::Literal(_, Value::Int64(v)) if months != 0 => {
-            let (date, rest) = (v.div_euclid(day), v.rem_euclid(day));
-            match time::add_months(date, months) {
-                Some(d) => literal(Value::Int64(d * day + rest)),
-                None => return semantic(at, "the date leaves the years 0001 to 9999"),
-            }
-        }
-        Expr::Literal(_, Value::Null) => return Ok(Bound { expr: null(ty), ty: Some(ty), ..b }),
-        _ if months != 0 => return unsupported(at, "adding months or years to anything but a constant date"),
-        expr => Bound { expr, ty: Some(Type::Int64), ..b },
-    };
-    if days == 0 {
-        return Ok(Bound { ty: Some(ty), ..x });
+/// The same with a fixed number of days or microseconds, whichever `b` counts.
+fn moved_by(at: usize, b: Bound, by: i64) -> Res<Bound> {
+    let ty = b.ty;
+    if by == 0 {
+        return Ok(b);
     }
-    // At most 2^31 days, which are fewer than 2^63 microseconds.
-    let by = days * day;
+    let x = Bound { ty: Some(Type::Int64), ..b };
     let moved = match x.expr {
         Expr::Literal(_, Value::Int64(v)) if v.checked_add(by).is_some() => literal(Value::Int64(v + by)),
         _ => arith(at, ArithOp::Add, x, literal(Value::Int64(by)))?,
     };
-    Ok(Bound { ty: Some(ty), ..moved })
+    Ok(Bound { ty, ..moved })
 }
+
+/// Computed at once if the operands are constants. What fails then fails only if a row needs it.
+fn call(f: CallFn, args: Vec<Bound>, ty: Type) -> Bound {
+    let known = args.iter().map(|a| if let Expr::Literal(_, v) = &a.expr { Some(v.clone()) } else { None }).collect::<Option<Vec<_>>>();
+    // Long results would be copied with the plan.
+    match known.map(|v| f.apply(&v)) {
+        Some(Ok(Value::Null)) => return Bound { expr: null(ty), ty: Some(ty), ..literal(Value::Null) },
+        Some(Ok(v)) if weight(&v) <= 1 + args.iter().map(|a| a.size).sum::<usize>() => return Bound { ty: Some(ty), size: weight(&v), ..literal(v) },
+        _ => {}
+    }
+    let size = 1 + args.iter().map(|a| a.size).sum::<usize>();
+    let fallible = f.can_fail() || args.iter().any(|a| a.fallible);
+    Bound { expr: build::call(f, args.into_iter().map(|a| a.expr).collect()), ty: Some(ty), fallible, size, param: None }
+}
+
+/// A literal such as 2.5 as the exact decimal it is.
+fn exact(b: Bound) -> Bound {
+    match b.ty {
+        Some(Type::Float64) => as_decimal(&b).map_or(b, |(x, _)| x),
+        _ => b,
+    }
+}
+
+fn int(v: i64) -> Bound {
+    literal(Value::Int64(v))
+}
+
 
 fn to_timestamp(at: usize, b: Bound) -> Res<Bound> {
     let days = Bound { ty: Some(Type::Int64), ..b };
