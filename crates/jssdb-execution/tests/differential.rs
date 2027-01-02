@@ -1033,7 +1033,7 @@ fn rows_of_documents_match_reference() {
     assert_eq!(fitted, 4);
     // From the second of these queries on, zones are skipped by their least and greatest text.
     for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge, CmpOp::Eq] {
-        let text = lit(Value::Utf8(format!("D{:09}", r.next() % 320_000)));
+        let text = Expr::Literal(DataType::Utf8, Value::Utf8(format!("D{:09}", r.next() % 320_000)));
         let p = all().filter(cmp(op, col(0), text)).aggregate(vec![], vec![agg("n", AggFunc::Count, None), agg("x", AggFunc::Sum, Some(col(1)))]);
         let v = validate(p.into_plan(&db), &db).unwrap();
         let want = execute(&v, &db, Backend::Reference, Limits::default());
