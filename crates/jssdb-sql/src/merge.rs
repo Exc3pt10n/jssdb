@@ -4,7 +4,6 @@
 use crate::change::{Change, ChangeKind, Target, check_value, select};
 use crate::insert::named_columns;
 use crate::parser::{Ast, Kind, Matched, Merge, Source, Then, When, clip};
-use crate::rules::default_value;
 use crate::{Res, semantic, unsupported};
 use jssdb_jqir::Catalog;
 use jssdb_types::Value;
@@ -57,7 +56,7 @@ pub(crate) fn compile_merge(sql: &str, merge: Merge, catalog: &dyn Catalog) -> R
                 Then::Update(set) => set.iter().find(|s| s.1 == *name).map_or_else(|| t.column(name), |s| s.2.clone()),
                 _ => literal(w.pos, Value::Null),
             };
-            choose(whens, |w| value(w).stored(t.type_of(*c)), None)
+            choose(whens, |w| t.stored(*c, value(w)), None)
         });
         std::iter::once(stays).chain(new).collect::<Vec<_>>()
     };
@@ -86,17 +85,11 @@ pub(crate) fn compile_merge(sql: &str, merge: Merge, catalog: &dyn Catalog) -> R
             let value = |w: &When| match &w.then {
                 Then::Insert(names, values) => {
                     let place = names.as_ref().map_or(Some(*c), |n| n.iter().position(|n| n.1 == t.schema.fields[*c].name));
-                    match place.map(|i| &values[i]) {
-                        Some(v) if !matches!(v.kind, Kind::Default) => v.clone(),
-                        _ => {
-                            let default = default_value(catalog, &t.table, &t.schema.fields[*c].name);
-                            Ast::leaf(w.pos, Kind::Value(default, t.type_of(*c)))
-                        }
-                    }
+                    place.map_or_else(|| Ast::leaf(w.pos, Kind::Default), |i| values[i].clone())
                 }
                 _ => literal(w.pos, Value::Null),
             };
-            choose(&new, |w| value(w).stored(t.type_of(*c)), None)
+            choose(&new, |w| t.stored(*c, value(w)), None)
         });
         let query = select(values.collect(), vec![source.clone()], all([Some(without(t.source(true))), acting(&new)]));
         adds = Some(t.add(&query, inserted)?);

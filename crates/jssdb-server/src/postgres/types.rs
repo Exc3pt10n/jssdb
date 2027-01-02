@@ -3,6 +3,7 @@
 use super::wire::{Problem, Res, fail};
 use jssdb_sql::ParamType;
 use jssdb_types::{DataType, Field, Meaning, Value, decimal, long, time};
+use std::borrow::Cow;
 
 pub const BOOL: u32 = 16;
 pub const INT8: u32 = 20;
@@ -227,6 +228,30 @@ fn number(s: &str) -> Option<(ParamType, Value)> {
     })
 }
 
+/// A decimal written as `-6.5E-8`, as Python does for small ones and for 0 with places, without the exponent.
+fn without_exponent(s: &str) -> Option<Cow<'_, str>> {
+    let Some((number, exponent)) = s.split_once(['e', 'E']) else { return Some(s.into()) };
+    // Further than that no number fits, and a few bytes must not become a long text.
+    let exponent = exponent.parse::<i32>().ok().filter(|e| (-100..=100).contains(e))?;
+    let unsigned = number.trim_start_matches(['-', '+']);
+    let sign = &number[..number.len() - unsigned.len()];
+    let (whole, places) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let mut digits = format!("{whole}{places}");
+    if sign.len() > 1 || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let point = whole.len() as i32 + exponent;
+    if point < 1 {
+        digits.insert_str(0, &"0".repeat((1 - point) as usize));
+    }
+    let point = point.max(1) as usize;
+    if point >= digits.len() {
+        digits.extend(std::iter::repeat_n('0', point - digits.len()));
+        return Some(format!("{sign}{digits}").into());
+    }
+    Some(format!("{sign}{}.{}", &digits[..point], &digits[point..]).into())
+}
+
 /// The time zone behind a date or time, which PostgreSQL ignores for types without one.
 fn without_zone(s: &str) -> &str {
     let Some(clock) = s.get(10..) else { return s };
@@ -271,7 +296,7 @@ pub fn read(b: &[u8], ty: ParamType, oid: u32, binary: bool) -> Res<(ParamType, 
             },
             (DataType::Float64, _) => s.parse().ok().map(|v| (ty, Value::Float64(v))),
             (_, Meaning::Plain) => s.parse().ok().map(int),
-            (_, Meaning::Decimal(_) | Meaning::Long(_)) => number(s),
+            (_, Meaning::Decimal(_) | Meaning::Long(_)) => without_exponent(s).and_then(|s| number(&s)),
             (_, Meaning::Date) => s.get(..10).filter(|_| s.len() == 10 || time::parse_timestamp(without_zone(s)).is_some())
                 .and_then(time::parse_date).map(int),
             (_, Meaning::Timestamp | Meaning::Instant) => {
@@ -351,6 +376,15 @@ mod tests {
         assert_eq!(show(read(b"1234567890.0000000000", DEC, NUMERIC, false).unwrap()), "1234567890.000000000");
         assert_eq!(show(read(b"1234567890.0000000001", DEC, NUMERIC, false).unwrap()), "1234567890.0000000001");
         assert!(read(&[b'9'; 39], DEC, NUMERIC, false).is_err());
+        for (s, want) in [
+            ("6E-8", "0.00000006"), ("0E-10", "0.0000000000"), ("-1.25e-3", "-0.00125"), ("1.5E+3", "1500"), ("+12.345E1", "123.45"), ("1E20", "100000000000000000000"),
+            ("1E-38", "0.00000000000000000000000000000000000001"),
+        ] {
+            assert_eq!(show(read(s.as_bytes(), DEC, NUMERIC, false).unwrap()), want, "{s}");
+        }
+        for bad in ["E5", "1E", "--1E2", "1E-2147483648", "1E999999999", "1E38", "1.2.3E1", ".E1", "1E1E1", "1E 1", "üE1"] {
+            assert!(read(bad.as_bytes(), DEC, NUMERIC, false).is_err(), "{bad}");
+        }
     }
 
     #[test]

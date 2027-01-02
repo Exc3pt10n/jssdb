@@ -235,6 +235,19 @@ fn merge_and_other_tables() {
     let all = |d: &Database| rows(d, "SELECT k, r, n, d * 100, CASE WHEN c = DATE '2027-01-01' THEN 'new' ELSE 'old' END FROM x ORDER BY k");
     let want = ["1 1 1 0 old", "2 1 20 0 old", "3 2 5 12500 new", "4 NULL 40 12500 new"];
     assert_eq!(all(&d), want);
+    // In SET it is the default of the column, too, or NULL.
+    let mut set = d.clone();
+    sql(&mut set, "UPDATE x SET d = DEFAULT, n = DEFAULT WHERE k = 2").unwrap();
+    sql(&mut set, "UPDATE x SET r = DEFAULT, c = default FROM s WHERE s.k = x.k AND s.k = 3").unwrap();
+    sql(&mut set, "MERGE INTO x USING s ON x.k = s.k WHEN MATCHED AND s.k = 4 THEN UPDATE SET n = DEFAULT WHEN NOT MATCHED BY SOURCE THEN UPDATE SET c = DEFAULT").unwrap();
+    assert_eq!(all(&set), ["1 1 1 0 new", "2 1 5 12500 old", "3 NULL 5 12500 new", "4 NULL 5 12500 new"]);
+    sql(&mut set, "UPDATE x SET n = DEFAULT").unwrap();
+    let before = all(&set);
+    // `k` has none and cannot be NULL.
+    fails(&mut set, "UPDATE x SET k = DEFAULT WHERE k = 1", "NULL");
+    fails(&mut set, "MERGE INTO x USING s ON x.k = s.k WHEN MATCHED AND s.k = 4 THEN UPDATE SET k = DEFAULT", "NULL");
+    assert_eq!(all(&set), before);
+    fails(&mut set, "UPDATE x SET n = DEFAULT + 1", "");
     let mut all_columns = with(&["CREATE TABLE y (a BIGINT, b DECIMAL(9,2) DEFAULT 0.5)", "MERGE INTO y USING (SELECT 1 AS a) s ON y.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (DEFAULT, DEFAULT)"]);
     assert_eq!(rows(&all_columns, "SELECT a, b * 100 FROM y"), ["NULL 5000"]);
     fails(&mut all_columns, "MERGE INTO y USING (SELECT 1 AS a) s ON y.a = s.a WHEN NOT MATCHED THEN INSERT (a) VALUES (DEFAULT + 1)", "");

@@ -202,7 +202,7 @@ pub enum Kind {
     Literal(Value),
     /// A value as it is stored, of this type.
     Value(Value, Type),
-    /// What a column gets by itself. Only as a whole value in `VALUES`.
+    /// What a column gets by itself. Only as a whole value in `VALUES` or `SET`.
     Default,
     /// A parameter without a value, whose type is to be found out.
     Param(usize, Inferred),
@@ -868,7 +868,7 @@ impl Parser<'_> {
             }
             let name = self.ident("a column name")?;
             self.need_sym("=")?;
-            set.push((at, name, self.expr()?));
+            set.push((at, name, self.value()?));
             if !self.sym(",") {
                 return Ok(set);
             }
@@ -1409,18 +1409,28 @@ impl Parser<'_> {
         Ok(AlterStep::Type(name, ty, using))
     }
 
+    /// `DEFAULT` or an expression.
+    fn value(&mut self) -> Res<Ast> {
+        let ends = match self.tokens.get(self.at + 1).map(|t| &t.tok) {
+            Some(Tok::Word(w)) => ["FROM", "WHERE", "WHEN", "RETURNING"].iter().any(|e| w.eq_ignore_ascii_case(e)),
+            Some(Tok::Sym(s)) => [",", ")", ";"].contains(s),
+            next => next.is_none_or(|t| *t == Tok::End),
+        };
+        if !ends || !self.is_word("DEFAULT") {
+            return self.expr();
+        }
+        let value = Ast::leaf(self.pos(), Kind::Default);
+        self.advance();
+        Ok(value)
+    }
+
     /// `(value, ...)`.
     fn row(&mut self) -> Res<(usize, Vec<Ast>)> {
         let pos = self.pos();
         self.need_sym("(")?;
         let mut values = Vec::new();
         loop {
-            if self.is_word("DEFAULT") && (self.next_is(&Tok::Sym(",")) || self.next_is(&Tok::Sym(")"))) {
-                values.push(Ast::leaf(self.pos(), Kind::Default));
-                self.advance();
-            } else {
-                values.push(self.expr()?);
-            }
+            values.push(self.value()?);
             if !self.sym(",") {
                 break;
             }

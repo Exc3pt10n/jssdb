@@ -47,7 +47,7 @@ were not tried, only the drivers that they use.
 | bool, utf8, date | `bool`, `text`, `date` | also `varchar`, `bpchar`, `name` |
 | timestamp | `timestamp` | |
 | timestamptz | `timestamptz` | always shown in UTC, whatever `TimeZone` the client sets |
-| decimal | `numeric` | up to 38 digits. A parameter with more is an error |
+| decimal | `numeric` | up to 38 digits. A parameter with more is an error. One may have an exponent, such as `6E-8` |
 
 Text and binary form are both supported, for parameters and results.
 
