@@ -380,7 +380,7 @@ fn only_new_rows_are_loaded_and_each_once() {
     p.fails(&["ausfuehren", "PROJEKT", "--neu"], "reicht nur noch bis 2027-01-05 10:51:00 zurück");
     assert_eq!(p.query("SELECT COUNT(*) FROM buchung_roh"), ["6"]);
     p.fails(&["ausfuehren", "PROJEKT", "--neu", "--verwerfen"], "gehört nur zu --tabelle");
-    p.fails(&["ausfuehren", "PROJEKT", "--tabelle", "buchung", "--verwerfen"], "nur bei Tabellen mit 'neu_ab'");
+    p.fails(&["ausfuehren", "PROJEKT", "--tabelle", "konten", "--verwerfen"], "nur bei Tabellen mit 'neu_ab'");
     p.ok(&["vorschau", "PROJEKT", "--tabelle", "buchung_roh", "--verwerfen"]);
     assert_eq!(p.query("SELECT COUNT(*) FROM buchung_roh"), ["6"]);
     assert!(p.ok(&["ausfuehren", "PROJEKT", "--tabelle", "buchung_roh", "--verwerfen"]).contains("(vorher 6)"));

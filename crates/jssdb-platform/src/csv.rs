@@ -14,12 +14,17 @@ pub enum DateFormat {
     GermanMonth,
     SlashMonth,
     IsoMonth,
+    /// With years of two digits: 70 to 99 are in the last century.
+    GermanShort,
+    DayFirstShort,
+    MonthFirstShort,
+    Dashes,
 }
 
 impl DateFormat {
-    pub const ALL: [DateFormat; 7] = [
+    pub const ALL: [DateFormat; 11] = [
         DateFormat::Iso, DateFormat::German, DateFormat::DayFirst, DateFormat::MonthFirst, DateFormat::GermanMonth, DateFormat::SlashMonth,
-        DateFormat::IsoMonth,
+        DateFormat::IsoMonth, DateFormat::GermanShort, DateFormat::DayFirstShort, DateFormat::MonthFirstShort, DateFormat::Dashes,
     ];
 
     pub fn name(self) -> &'static str {
@@ -31,7 +36,16 @@ impl DateFormat {
             DateFormat::GermanMonth => "MM.JJJJ",
             DateFormat::SlashMonth => "MM/JJJJ",
             DateFormat::IsoMonth => "JJJJ-MM",
+            DateFormat::GermanShort => "TT.MM.JJ",
+            DateFormat::DayFirstShort => "TT/MM/JJ",
+            DateFormat::MonthFirstShort => "MM/TT/JJ",
+            DateFormat::Dashes => "TT-MM-JJJJ",
         }
+    }
+
+    /// Whether its years have two digits.
+    pub fn is_short(self) -> bool {
+        matches!(self, DateFormat::GermanShort | DateFormat::DayFirstShort | DateFormat::MonthFirstShort)
     }
 
     /// Whether there are no days in it.
@@ -57,14 +71,23 @@ impl DateFormat {
             let digits = |p: &str, len| p.len() == len && p.bytes().all(|b| b.is_ascii_digit());
             return (digits(month, 2) && digits(year, 4)).then(|| time::parse_date(&format!("{year}-{month}-01")))?;
         }
-        let mut parts = s.split(if self == DateFormat::German { '.' } else { '/' });
+        let mut parts = s.split(match self {
+            DateFormat::German | DateFormat::GermanShort => '.',
+            DateFormat::Dashes => '-',
+            _ => '/',
+        });
         let (a, b, year) = (parts.next()?, parts.next()?, parts.next()?);
         let digits = |p: &str, max| p.len() <= max && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-        if parts.next().is_some() || !digits(a, 2) || !digits(b, 2) || year.len() != 4 || !digits(year, 4) {
+        if parts.next().is_some() || !digits(a, 2) || !digits(b, 2) || year.len() != if self.is_short() { 2 } else { 4 } || !digits(year, 4) {
             return None;
         }
-        let (day, month) = if self == DateFormat::MonthFirst { (b, a) } else { (a, b) };
-        time::parse_date(&format!("{year}-{month:0>2}-{day:0>2}"))
+        let century = match self.is_short() {
+            true if *year >= *"70" => "19",
+            true => "20",
+            false => "",
+        };
+        let (day, month) = if matches!(self, DateFormat::MonthFirst | DateFormat::MonthFirstShort) { (b, a) } else { (a, b) };
+        time::parse_date(&format!("{century}{year}-{month:0>2}-{day:0>2}"))
     }
 }
 
@@ -261,12 +284,17 @@ impl Splitter {
     }
 }
 
-/// A number with `.` as decimal point and without separators of thousands.
+/// A number with `.` as decimal point and without separators of thousands. The minus may stand behind it, as SAP
+/// writes it, and thousands may also be separated by spaces or apostrophes.
 pub fn plain_number(s: &str, decimal: char) -> Option<String> {
     let group = if decimal == ',' { '.' } else { ',' };
-    let (sign, digits) = s.strip_prefix('-').map_or(("", s), |d| ("-", d));
+    let (sign, digits) = match s.strip_prefix(['-', '\u{2212}']).or_else(|| s.strip_suffix('-')) {
+        Some(d) => ("-", d),
+        None => ("", s.strip_prefix('+').unwrap_or(s)),
+    };
     let (whole, part) = digits.split_once(decimal).map_or((digits, None), |(w, p)| (w, Some(p)));
     let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let group = [' ', '\u{a0}', '\u{202f}', '\'', '\u{2019}'].into_iter().find(|g| whole.contains(*g)).unwrap_or(group);
     let mut groups = whole.split(group);
     let first = groups.next()?;
     let rest: Vec<&str> = groups.collect();

@@ -191,7 +191,7 @@ art: rohdaten
 datei: daten/absatz.csv
 trennzeichen: ";"            # default ","
 dezimalzeichen: ","          # default "."
-datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT, which also reads 20270131; also TT/MM/JJJJ, MM/TT/JJJJ; months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
+datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT, which also reads 20270131; also TT/MM/JJJJ, MM/TT/JJJJ, TT-MM-JJJJ; with years of two digits: TT.MM.JJ, TT/MM/JJ, MM/TT/JJ (70 to 99 are 1970 to 1999); months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
 zeichensatz: windows-1252    # default utf-8
 falsche_zeilen: aussortieren # default abbrechen
 hoechstens_alt: 26 Stunden    # tell people if it stays unchanged for longer, see below

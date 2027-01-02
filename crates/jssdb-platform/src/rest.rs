@@ -395,6 +395,7 @@ impl Rest {
                 200..=299 if body.trim().is_empty() && (status == 204 || r.since.is_some()) => return Ok(Answer { head, body: Json::Null }),
                 200..=299 if body.trim().is_empty() => format!("{place}: die Antwort ist leer (Status {status}), ohne eine Liste"),
                 200..=299 => {
+                    exact::fits(&body).map_err(|e| format!("{place}: {e}. Hol mit 'seiten' und einem Parameter für die Größe kleinere Teile"))?;
                     let v = exact::json(body.trim_start_matches('\u{feff}')).map_err(|e| format!("{place}: die Antwort ist kein JSON: {e}"))?;
                     if r.graphql && v.get("errors").is_some_and(|e| !e.is_null() && e.as_array().is_none_or(|a| !a.is_empty())) {
                         return Err(self.hidden(format!("der Dienst meldet Fehler{}", why(&body))));

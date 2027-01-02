@@ -73,6 +73,11 @@ Noch in Arbeit.
 - **Mit Komma als Dezimalzeichen wurde `0.750` als 750 gelesen**, in Dateien und im Planungsformular. Jetzt ist es ein falscher Wert und wird gemeldet. Ob das in euren Daten vorkam, zeigen zu große Werte in Spalten, deren Datei einen Punkt als Dezimalzeichen hat. Berichtigt werden sie mit einer richtigen Lieferung.
 - `vorschlag` fragt bei jeder Spalte nach, deren Zahlen sich auf zwei Arten lesen lassen, und nennt Spalten mit dem anderen Dezimalzeichen.
 - `vorschlag` bei Monaten nebeneinander: Eine Spalte mit deren Summe zählte in jedem Monat mit. Sie bleibt jetzt weg. Andere Zahlen daneben, etwa ein Budget, zählen über die Monate nur einmal. Bestehende Modelle ändern sich nicht: Seht nach, ob dort eine solche Spalte summiert wird.
+- `vorschlag` und Lieferungen verstehen Beträge wie `100,00-` aus SAP, `+1,5`, `1 000,50` und `1'000.50` und Daten wie `01.02.26` und `01-02-2026`. Bisher wurden solche Spalten ohne Hinweis Text.
+- `vorschlag` lässt eine letzte Zeile „Summe“ oder „Gesamt“ weg, die sonst alles doppelt zählte. Es fragt nach bei Spalten, die nur fast aus Zahlen oder Daten bestehen, bei Überschriften in mehreren Zeilen und bei verbundenen Zellen.
+- Zeitangaben wie `20261231120000` aus OData, Kafka und MQTT wurden zum Jahr 2612.
+- `--neu` wurde bei Tabellen mit `neu_ab` abgelehnt, wenn die Quelle alte Zeilen gelöscht hat. Dürfen sie auch hier weg, geht jetzt `--tabelle NAME --verwerfen`.
+- Fehlt in der Datenbank, bis wohin ein Strom gelesen ist, bricht der Lauf ab, statt alles doppelt zu laden.
 - Fehlt eine Tabelle mit Rohdaten, etwa nach einem Schaden, und die früheren Lieferungen sind nicht mehr da, bricht der Lauf ab. Vorher wurden die Berichte ohne Meldung kleiner.
 - Kopien aus Datenbanken mit mehr als 4 Millionen Zeilen: Tauschten zwei Zeilen dort ihre Werte, konnte der Lauf „unverändert“ melden. Solche Kopien werden nach dem Update einmal neu geschrieben.
 - Zahlen mit mehr als 15 Ziffern aus OData, REST, Kafka und MQTT verloren die letzten Stellen. Schon geladene berichtigt `--tabelle NAME`, wo die Quelle alles noch einmal liefert.

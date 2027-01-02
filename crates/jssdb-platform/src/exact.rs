@@ -1,6 +1,9 @@
 //! Numbers in JSON that are longer than what a computer calculates with.
 
 use serde_json::{Number, Value as Json};
+use std::cell::Cell;
+use std::io::{self, Read};
+use std::rc::Rc;
 
 /// The digits of a number without zeros at its ends, and where its decimal point is: 1.50 is 15 and 1.
 fn parts(number: &str) -> Option<(bool, &str, String, i64)> {
@@ -54,6 +57,39 @@ fn is_lost(number: &str) -> bool {
     behind < 6 || !is(format!("{float:.*e}", written.saturating_sub(1)))
 }
 
+/// About how much memory an answer may take once it is read.
+const MOST: u64 = 2 << 30;
+const TOO_MUCH: &str = "eine Antwort ist so groß, dass sie nicht in den Speicher passt";
+
+/// About how much memory a byte of JSON leads to. Small values and objects take many times as much as their text.
+fn cost(byte: u8) -> u64 {
+    match byte {
+        b'{' => 700,
+        b',' | b'[' => 32,
+        _ => 1,
+    }
+}
+
+/// Whether this fits into the memory as JSON.
+pub fn fits(text: &str) -> Result<(), String> {
+    let all: u64 = text.bytes().map(cost).sum();
+    if all > MOST { Err(TOO_MUCH.into()) } else { Ok(()) }
+}
+
+/// Stops reading when a single value becomes too large. Whoever reads sets the sum back after each value.
+pub struct Meter<R> {
+    pub inner: R,
+    pub sum: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Meter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.sum.set(self.sum.get() + buf[..n].iter().map(|b| cost(*b)).sum::<u64>());
+        if self.sum.get() > MOST { Err(io::Error::other(TOO_MUCH)) } else { Ok(n) }
+    }
+}
+
 /// Read JSON. Numbers with more digits than a float holds become texts, so that none is lost.
 pub fn json(text: &str) -> serde_json::Result<Json> {
     let bytes = text.as_bytes();
@@ -105,6 +141,19 @@ mod tests {
             assert_eq!(plain(from).as_deref(), Some(to), "{from}");
         }
         assert_eq!([plain("x"), plain(""), plain("1e999999999999"), plain("1e99999999999999999999")], [None, None, None, None]);
+    }
+
+    #[test]
+    fn what_has_no_room_is_refused() {
+        assert!(fits("[{\"a\":1}]").is_ok());
+        assert!(fits(&"0,".repeat(1 << 20)).is_ok());
+        // 20 MB of small objects.
+        assert!(fits(&"{},".repeat(7 << 20)).is_err());
+        let sum = Rc::new(Cell::new(0));
+        let mut all = Meter { inner: io::repeat(b'{').take(16 << 20), sum: sum.clone() };
+        assert!(io::copy(&mut all, &mut io::sink()).is_err());
+        sum.set(0);
+        assert_eq!(all.read(&mut [0; 10]).unwrap(), 10);
     }
 
     #[test]

@@ -166,6 +166,7 @@ impl OData {
 
     fn json(&self, path: &str, link: &str, prefer: &str) -> Result<Json, String> {
         let body = self.get(path, link, true, prefer)?;
+        exact::fits(&body)?;
         exact::json(&body).map_err(|e| format!("der Dienst antwortet nicht in JSON: {e}"))
     }
 }

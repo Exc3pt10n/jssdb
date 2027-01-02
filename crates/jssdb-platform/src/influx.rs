@@ -2,13 +2,16 @@
 //! InfluxQL, version 3 in SQL. Both only ever read.
 
 use crate::connect::{Access, Connection, Described, Texts};
+use crate::exact::Meter;
 use crate::model::Type;
 use crate::web_client::{self, Address, Way, basic, harmless, patiently, unreachable, way};
 use jssdb_types::Meaning;
 use jssdb_types::time::{format_timestamp, parse_timestamp};
 use serde_json::{Map, Value as Json};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::io::BufReader;
+use std::rc::Rc;
 use std::time::Duration;
 use ureq::Agent;
 
@@ -90,7 +93,19 @@ pub struct Influx {
 }
 
 /// What comes back, one after the other.
-type Answers = serde_json::StreamDeserializer<'static, serde_json::de::IoRead<BufReader<ureq::BodyReader<'static>>>, Json>;
+struct Answers {
+    all: serde_json::StreamDeserializer<'static, serde_json::de::IoRead<BufReader<Meter<ureq::BodyReader<'static>>>>, Json>,
+    sum: Rc<Cell<u64>>,
+}
+
+impl Iterator for Answers {
+    type Item = serde_json::Result<Json>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.sum.set(0);
+        self.all.next()
+    }
+}
 
 /// Takes a piece of a series: its columns, its tags and its rows.
 type Piece<'a> = &'a mut dyn FnMut(&[String], &Map<String, Json>, Vec<Vec<Json>>) -> Result<(), String>;
@@ -171,7 +186,9 @@ impl Influx {
         let body = self.call(path, query, packed)?.into_body();
         // What was asked for can be large, and only a piece of it is in memory at any time.
         let body = body.into_with_config().limit(u64::MAX).reader();
-        Ok(serde_json::Deserializer::from_reader(BufReader::with_capacity(1 << 16, body)).into_iter())
+        let sum = Rc::new(Cell::new(0));
+        let body = BufReader::with_capacity(1 << 16, Meter { inner: body, sum: sum.clone() });
+        Ok(Answers { all: serde_json::Deserializer::from_reader(body).into_iter(), sum })
     }
 
     /// Ask in InfluxQL.
