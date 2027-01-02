@@ -638,20 +638,26 @@ impl<'a> Exec<'a> {
             let cols: Vec<Option<&'a Column>> = cols.iter().map(|c| c.map(|c| c.column)).collect();
             let listed = 2 * rows <= probe_rows;
             let unused = || Vector { data: Data::Unused, valid: None };
-            let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| {
+            let read = |c: &Option<&'a Column>| {
+                let Some(c) = c else { return Ok(unused()) };
                 let v = read_column(c, 0, *rows);
-                match v.data {
-                    Data::Texts(..) if listed => Vector { data: Data::Str((0..*rows).map(|i| v.data.shared(i)).collect()), valid: v.valid },
-                    _ if v.is_narrow() => v.settle(*rows, None, self.opts.simd),
+                Ok(match v.data {
+                    Data::Texts(..) if listed => {
+                        let some = self.opts.batch * MORSEL_BATCHES;
+                        let list = |from: usize| (from..(from + some).min(*rows)).map(|i| v.data.shared(i));
+                        let texts = self.one_after_another((0..*rows).step_by(some).map(list).collect());
+                        Vector { data: Data::Str(texts), valid: v.valid }
+                    }
+                    _ if v.is_narrow() => self.spell_out(c, *rows)?,
                     _ => v,
-                }
-            });
+                })
+            };
             // Except for narrow numbers, and texts of which most are likely read more than once:
             // finding them through a list of references is faster.
             let texts = cols.iter().flatten().filter(|c| listed && matches!(c.data(), ColumnData::Utf8 { .. })).count();
             let narrow = cols.iter().flatten().filter(|c| read_column(c, 0, 0).is_narrow()).count();
             let held = self.memory.hold(texts * rows * size_of::<Cow<str>>() + narrow * rows * 8)?;
-            return Ok((cols.iter().map(read).collect(), held, *rows));
+            return Ok((cols.iter().map(read).collect::<Result<_>>()?, held, *rows));
         }
         let parts = self.fold(&all, || self.collector(types))?;
         let count = parts.iter().map(|p| p.len).sum();
@@ -673,6 +679,33 @@ impl<'a> Exec<'a> {
             held.sub(copied);
         }
         Ok((cols, held, count))
+    }
+
+    /// A whole column of narrow numbers with 8 bytes for each.
+    fn spell_out(&self, c: &'a Column, rows: usize) -> Result<Vector<'a>> {
+        let whole = read_column(c, 0, rows);
+        macro_rules! decode {
+            ($kind:ident, $zero:expr) => {{
+                let mut out = vec![$zero; rows];
+                let some = self.opts.batch * MORSEL_BATCHES;
+                let job = |(i, to): (usize, &'_ mut [_])| {
+                    for (j, to) in to.chunks_mut(self.opts.batch).enumerate() {
+                        let v = read_column(c, i * some + j * self.opts.batch, to.len()).settle(to.len(), None, self.opts.simd);
+                        let Data::$kind(from) = &v.data else { unreachable!("a column has one type") };
+                        to.copy_from_slice(from);
+                    }
+                };
+                let job = &job;
+                self.run_all(out.chunks_mut(some).enumerate().map(|x| Box::new(move || job(x)) as Job).collect())?;
+                Data::$kind(out.into())
+            }};
+        }
+        let data = match whole.data {
+            Data::NarrowI64(..) => decode!(I64, 0i64),
+            Data::NarrowF64(..) => decode!(F64, 0f64),
+            data => data,
+        };
+        Ok(Vector { data, valid: whole.valid })
     }
 
     /// Join the pieces of one column that the workers gathered.
@@ -709,8 +742,17 @@ impl<'a> Exec<'a> {
             _ => p.len == 0,
         }));
         if let Some(d) = codes {
-            let of = |p: &Gathered| if let Data::Dict(c, _) = &p.data { c.to_vec() } else { vec![] };
-            let all: Vec<u32> = pieces.iter().flat_map(of).collect();
+            pieces.retain(|p| p.len > 0);
+            let mut all = vec![0u32; count];
+            let mut rest = &mut all[..];
+            let mut jobs: Vec<Job> = vec![];
+            for p in &pieces {
+                let Data::Dict(from, _) = &p.data else { unreachable!("looked at all pieces") };
+                let (to, more) = rest.split_at_mut(from.len());
+                rest = more;
+                jobs.push(Box::new(move || to.copy_from_slice(from)));
+            }
+            self.run_all(jobs)?;
             return Ok(Gathered { data: Data::Dict(all.into(), d), len: count, valid, text });
         }
         pieces.iter_mut().for_each(Gathered::spell_out);
@@ -728,12 +770,41 @@ impl<'a> Exec<'a> {
             Data::I64(_) => copy!(I64, 0i64),
             Data::F64(_) => copy!(F64, 0f64),
             Data::Str(_) => {
-                let text = |p: Gathered<'a>| match p.data { Data::Str(s) => s, _ => unreachable!("workers share one plan") };
-                Data::Str(pieces.into_iter().flat_map(text).collect())
+                let text = |p: Gathered<'a>| match p.data { Data::Str(s) => s.into_iter(), _ => unreachable!("workers share one plan") };
+                Data::Str(self.one_after_another(pieces.into_iter().map(text).collect()))
             }
             _ => Data::Unused,
         };
         Ok(Gathered { data, len: count, valid, text })
+    }
+
+    /// Put the values of lists into one. Several threads do it, since the memory is touched for the first time here.
+    fn one_after_another<T: Send>(&self, lists: Vec<impl ExactSizeIterator<Item = T> + Send>) -> Vec<T> {
+        let count = lists.iter().map(ExactSizeIterator::len).sum();
+        let mut all = Vec::with_capacity(count);
+        let mut rest = &mut all.spare_capacity_mut()[..count];
+        let mut jobs = vec![];
+        for from in lists {
+            let (to, more) = rest.split_at_mut(from.len());
+            rest = more;
+            jobs.push((to, from));
+        }
+        let (jobs, written) = (Mutex::new(jobs), AtomicUsize::new(0));
+        let left = || jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        // Nobody can cancel this, so all places get a value.
+        let work = || {
+            loop {
+                let Some((to, from)) = left().pop() else { return };
+                let done = to.iter_mut().zip(from).map(|(to, x)| _ = to.write(x)).count();
+                written.fetch_add(done, Ordering::Relaxed);
+            }
+        };
+        spread(self.workers(count), &|| !left().is_empty(), &work);
+        assert_eq!(written.into_inner(), count, "a list was shorter than it said");
+        // SAFETY: there is room for `count` values. Each of the first `count` places belongs to one list only, and so many
+        // values were written in total, so each place has one. After a panic the values are merely not dropped.
+        unsafe { all.set_len(count) };
+        all
     }
 
     fn run_all(&self, jobs: Vec<Job>) -> Result<()> {
