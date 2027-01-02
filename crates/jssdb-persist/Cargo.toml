@@ -10,6 +10,7 @@ license.workspace = true
 jssdb-hardware.workspace = true
 jssdb-types.workspace = true
 jssdb-storage.workspace = true
+jssdb-unpack.workspace = true
 # Uses the instructions of the CPU. It is in the tree for Kafka anyway.
 crc32c = "0.6"
 # In the format of blocks. Its safe variant, which jssdb-parquet uses, too.

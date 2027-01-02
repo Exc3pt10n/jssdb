@@ -25,7 +25,7 @@ pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as, read_csv_in};
 pub use dictionary::{Dictionary, EncodingReport};
 pub use narrow::{Codes, Decimals, Narrow, NarrowReport};
 #[doc(hidden)]
-pub use reuse::{Reuse, spare_codes, spare_floats, spare_integers};
+pub use reuse::{Reuse, spare_bytes, spare_codes, spare_floats, spare_integers, spare_shorts};
 pub use scratch::Scratch;
 pub use spool::{Coder, Part, Room, Spool};
 pub use stored::{LoadError, Rows, Source, Streamed, remove_more};

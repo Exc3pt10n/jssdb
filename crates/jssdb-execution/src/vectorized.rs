@@ -52,7 +52,7 @@ pub enum SimdLevel {
 impl SimdLevel {
     pub fn detect() -> Self {
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") && std::is_x86_feature_detected!("fma") {
             return SimdLevel::Avx2;
         }
         SimdLevel::Portable
@@ -116,10 +116,10 @@ enum Data<'a> {
     Flat(Arc<Flat>, usize),
     /// Text as codes into a sorted dictionary.
     Dict(Cow<'a, [u32]>, &'a Dictionary),
-    /// Rows of a narrow table column from the given one on. Only in the columns of a `Batch`:
+    /// Rows of a narrow table column, or of a piece of one, from the given one on. Only in the columns of a `Batch`:
     /// `Vector::settle` decodes them, and what reads few rows takes them from here.
-    NarrowI64(&'a Narrow, usize),
-    NarrowF64(&'a Decimals, usize),
+    NarrowI64(Cow<'a, Narrow>, usize),
+    NarrowF64(Cow<'a, Decimals>, usize),
     ConstI64(i64),
     ConstF64(f64),
     ConstStr(&'a str),
@@ -264,8 +264,8 @@ fn read_column(c: &Column, start: usize, len: usize) -> Vector<'_> {
     let data = match c.data() {
         ColumnData::Int64(d) => Data::I64(d[start..start + len].into()),
         ColumnData::Float64(d) => Data::F64(d[start..start + len].into()),
-        ColumnData::NarrowInt64(n) => Data::NarrowI64(n, start),
-        ColumnData::NarrowFloat64(d) => Data::NarrowF64(d, start),
+        ColumnData::NarrowInt64(n) => Data::NarrowI64(Cow::Borrowed(n), start),
+        ColumnData::NarrowFloat64(d) => Data::NarrowF64(Cow::Borrowed(d), start),
         ColumnData::Bool(b) => Data::Bool(b[words.clone()].into()),
         ColumnData::Utf8 { offsets, bytes } => Data::Texts(&offsets[start..=start + len], bytes),
         ColumnData::Dictionary { codes, dictionary } => {

@@ -271,8 +271,7 @@ impl Pieces {
             }
             Data::Text(offsets, bytes) => pack::texts(b, rows, offsets, bytes)?,
             Data::Codes(v) => {
-                // What is no u32 is no code of any dictionary.
-                pack::integers(b, rows, v, |x| u32::try_from(x).unwrap_or(u32::MAX))?;
+                pack::codes(b, rows, v)?;
                 clear(&mut v[start..], nulls, null);
             }
         }

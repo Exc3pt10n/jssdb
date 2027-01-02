@@ -78,7 +78,7 @@ pub fn integers(n: &Narrow, rows: Range<usize>, simd: SimdLevel) -> Vec<i64> {
 pub fn floats(d: &Decimals, rows: Range<usize>, simd: SimdLevel) -> Vec<f64> {
     #[cfg(target_arch = "x86_64")]
     if simd == SimdLevel::Avx2 {
-        // SAFETY: AVX2 support was detected at runtime.
+        // SAFETY: support for AVX2 and FMA was detected at runtime.
         return unsafe { avx2::floats(d, rows) };
     }
     let _ = simd;
@@ -209,9 +209,9 @@ mod avx2 {
         n.integers(rows)
     }
 
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,fma")]
     pub fn floats(d: &Decimals, rows: Range<usize>) -> Vec<f64> {
-        d.floats(rows)
+        d.floats_fused(rows)
     }
 
     /// Fill one mask word per 64 rows from a 4-lane comparison and a scalar tail.
