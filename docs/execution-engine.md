@@ -15,6 +15,8 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
 - Batches hold 2048 rows. Filters mark rows in a bitmap instead of copying them.
 - Integer arithmetic runs on whole batches and tracks overflow. Only if a batch overflows
   are the live rows re-checked, so filtered-out and NULL rows never raise errors.
+- What is not a pipeline uses the workers, too, if it is large: joining the pieces of a build side, widening narrow numbers of a table that is used as
+  a whole, and keeping a part of a plan that is used twice, which goes into a table column by column (`shared.rs`).
 - Workers claim 32 batches at a time from a shared counter. The worker count is capped by
   the work left after zone-map pruning.
 - Joins and groupings on dense integer keys index an array directly; others are hashed. If a join looks up at least eight
