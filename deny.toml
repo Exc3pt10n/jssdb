@@ -1,7 +1,6 @@
-# JSSDB is offered under commercial licenses besides the AGPL (README.md, "License"), so every library has to allow that.
-# These licenses ask for no more than a notice, which packaging/windows/lizenzen.py puts into each package. A library with
-# another one fails the workflow "Libraries". Licenses such as GPL, LGPL, AGPL, MPL and "non-commercial" do not belong here
-# without a decision of the owner.
+# The licenses that libraries may have. All of them fit the AGPL-3.0 of JSSDB and ask for no more than a notice, which
+# packaging/windows/lizenzen.py puts into each package. A library with another one fails the workflow "Libraries". Some
+# others would fit, too, such as LGPL-3.0 and MPL-2.0, but ask for more than that: the owner decides about them.
 [licenses]
 version = 2
 confidence-threshold = 0.9

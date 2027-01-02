@@ -1,6 +1,6 @@
 # Compares the libraries in Cargo.lock with the known vulnerabilities of https://rustsec.org, every day, because new ones
 # are found in libraries that have not changed. What happens then is in SECURITY.md. Also checks that the license of each
-# library allows to sell JSSDB; see deny.toml.
+# library is one of those in deny.toml.
 name: Libraries
 
 on:
