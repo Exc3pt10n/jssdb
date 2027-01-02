@@ -33,6 +33,16 @@ impl Project {
     pub fn hides_plan(&self, r: &Role, planning: &str) -> bool {
         self.plannings.get(planning).is_some_and(|plan| r.hides(&plan.measure.0))
     }
+
+    /// Whether a role alone lets people see something of a planning.
+    pub fn role_sees(&self, r: &Role, planning: &str) -> bool {
+        (r.plannings.has(planning) || r.views.has(planning)) && !self.hides_plan(r, planning)
+    }
+
+    /// Whether a role alone lets people change something in a planning.
+    pub fn role_changes(&self, r: &Role, planning: &str) -> bool {
+        r.plannings.has(planning) && !self.hides_plan(r, planning)
+    }
 }
 
 /// The rows somebody may see: those that meet all conditions of at least one role.
@@ -53,7 +63,7 @@ pub enum Rights<'a> {
 }
 
 /// `Merkmale` with the values that are allowed.
-type Limits = Vec<(String, Vec<Value>)>;
+pub type Limits = Vec<(String, Vec<Value>)>;
 
 impl<'a> Rights<'a> {
     /// Of a user with these roles. One that the model does not have grants nothing. Hierarchies and
@@ -125,7 +135,7 @@ impl<'a> Rights<'a> {
 
     /// The `Kennzahlen` that are hidden in a report. The rows of all roles are in one sum, so a
     /// role shows one that another role hides only if it shows all the rows of that one, too.
-    fn hidden(&self, p: &Project, report: &Report, name: &str) -> Vec<String> {
+    pub fn hidden(&self, p: &Project, report: &Report, name: &str) -> Vec<String> {
         let Rights::Roles(roles) = self else { return Vec::new() };
         // What a role hides includes what is computed from it, so no other role hides that in vain.
         let roles: Vec<_> = roles.iter().filter(|r| r.0.reports.has(name)).map(|(r, limits)| {
@@ -142,7 +152,7 @@ impl<'a> Rights<'a> {
         if p.plannings.get(name).is_some_and(|plan| plan.off) {
             return Reach::Nothing;
         }
-        self.reach(|r| (r.plannings.has(name) || r.views.has(name)) && !p.hides_plan(r, name))
+        self.reach(|r| p.role_sees(r, name))
     }
 
     /// What they may change in a planning. They see at least that.
@@ -150,7 +160,7 @@ impl<'a> Rights<'a> {
         if p.plannings.get(name).is_some_and(|plan| plan.off) {
             return Reach::Nothing;
         }
-        self.reach(|r| r.plannings.has(name) && !p.hides_plan(r, name))
+        self.reach(|r| p.role_changes(r, name))
     }
 
     fn reach(&self, grants: impl Fn(&Role) -> bool) -> Reach {
@@ -227,7 +237,7 @@ fn limits(p: &Project, r: &Role, user: &str, db: &Database) -> Limits {
 }
 
 /// What stands beside the name of a user in a table today.
-fn assigned(p: &Project, table: &str, of: &str, user: &str, db: &Database) -> Result<Vec<String>, String> {
+pub fn assigned(p: &Project, table: &str, of: &str, user: &str, db: &Database) -> Result<Vec<String>, String> {
     let rows = match p.tables.get(table) {
         // With a day as the rest of the key a row holds until the next one, as in `Stammdaten`.
         Some(t) => match &t.key[..] {

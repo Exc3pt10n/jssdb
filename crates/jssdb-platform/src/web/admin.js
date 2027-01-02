@@ -28,8 +28,8 @@ const standing = (fine, text) => el("span", { className: `stand ${fine === null 
 const quiet = (text) => el("p", { className: "leise", textContent: text });
 const sized = (bytes) => `${(bytes / 2 ** 30).toLocaleString("de-DE", { maximumFractionDigits: bytes < 10 * 2 ** 30 ? 1 : 0 })} GB`;
 
-/** One of the pages in `ADMIN`. */
-async function showAdmin(name, mine) {
+/** One of the pages in `ADMIN`. Behind that of the users, what `person` may see and do. */
+async function showAdmin(name, mine, person) {
   const show = { zustand: adminState, nutzer: adminUsers, quellen: adminSources, nachrichten: adminMessages, sicherungen: adminBackups, staende: adminShipped }[name];
   if (!show) throw new Error(`Die Seite '${name}' gibt es in der Verwaltung nicht.`);
   $("aktionen").replaceChildren(el("div", { className: "reiter" }, ...ADMIN.map(([n, label]) => {
@@ -38,6 +38,11 @@ async function showAdmin(name, mine) {
     return link;
   })));
   const box = el("div", { className: "laeufe verwaltung" });
+  if (name === "nutzer" && person) {
+    const r = await ask("/api/verwaltung/rechte", { name: person });
+    if (mine === turn) $("inhalt").replaceChildren(el("div", { className: "laeufe verwaltung" }, ...adminRights(r)));
+    return;
+  }
   const part = { kind: "verwaltung", name, box };
   part.refresh = async () => {
     const r = await ask(`/api/verwaltung/${name}`);
@@ -242,6 +247,50 @@ async function showPassword({ name, passwort }) {
   await modal(form, "verwalten_titel", copy);
 }
 
+const personLink = (name) => el("a", { href: address("verwaltung", "nutzer", name), textContent: name, title: `Was ${name} sehen und ändern darf` });
+
+/** What one person may see and do, and through which role. */
+function adminRights(r) {
+  const rows = new Map(r.rollen.map((role) => [role.name, role.zeilen]));
+  const notes = (...all) => el("td", { className: "links text", textContent: all.join("\n") || "–" });
+  const named = (title, name) => el("th", { scope: "row" }, title, ...(title === name ? [] : [quiet(name)]));
+  /** Which rows, one line for each role that gives them. */
+  const reach = ({ zeilen, durch }) => el("td", { className: "links text" }, ...(zeilen === "keine" ? ["nein"] : [
+    el("b", { textContent: { alle: "alle Zeilen", teil: "nur ein Teil der Zeilen", leer: "keine Zeile" }[zeilen] }),
+    ...durch.map((role) => quiet(`${rows.get(role).join(" und ") || "alle Zeilen"} (Rolle ${role})`))]));
+  const extra = (role) => r.alles && role.name !== "alles" && !role.fehlt;
+  const roles = r.rollen.map((role) => el("tr", {}, el("th", { scope: "row", textContent: role.name }),
+    ...(r.firma ? [plainCell(role.gruppen.join(" oder ") || "keiner mehr", "links text")] : []),
+    el("td", { className: "links text" }, role.fehlt ? el("span", { className: "fehler", textContent: "Steht nicht im Modell und erlaubt deshalb nichts" }) : role.name === "alles" ? "alles" : extra(role) ? "ändert nichts, weil die Rolle alles schon alles erlaubt" : role.zeilen.join("\n") || "alle Zeilen"),
+    plainCell(role.verborgen ?? "–", "links text")));
+  const out = [
+    el("p", {}, el("a", { href: address("verwaltung", "nutzer"), textContent: "Zurück zu allen Nutzern" })),
+    el("h3", { textContent: `Was ${r.name} darf` }),
+    ...(r.firma ? [quiet("Meldet sich mit dem Firmenkonto an. Gezeigt sind die Rollen von der letzten Anmeldung. Hat sich an den Gruppen seitdem etwas geändert, gilt das.")] : []),
+    r.rollen.length ? gridOf(["Rolle", ...(r.firma ? ["Aus der Gruppe"] : []), "Zeigt diese Zeilen", "Verbirgt"], roles) : quiet("Hat keine Rolle und darf deshalb nichts."),
+  ];
+  if (r.alles) {
+    return [...out, el("p", { textContent: "Die Rolle alles erlaubt alles: jeden Bericht und jede Planung mit allen Zeilen und Kennzahlen, Daten laden und die Verwaltung sehen." }),
+      el("p", { textContent: r.aber ? `${r.aber}.` : "Auch Nutzer verwalten und Modelle ausliefern." }),
+      ...(r.abgeschaltet.length ? [el("p", { textContent: `Im Modell abgeschaltet und für niemanden zu sehen: ${r.abgeschaltet.join(", ")}.` })] : []),
+      ...(r.gibt_frei ? [el("p", { textContent: "Darf außerdem Stände freigeben." })] : [])];
+  }
+  return [...out,
+    ...(r.rollen.length > 1 ? [quiet("Mehrere Rollen ergänzen sich: Eine Zeile ist zu sehen, sobald eine der Rollen sie erlaubt.")] : []),
+    el("h3", { textContent: "Berichte" }),
+    r.berichte.length ? gridOf(["Bericht", "Sieht", "Verborgene Kennzahlen"], r.berichte.map((b) => el("tr", {}, named(b.titel, b.name), reach(b.sehen), notes(...b.verborgen)))) : quiet("Keine."),
+    el("h3", { textContent: "Planungen" }),
+    r.planungen.length ? gridOf(["Planung", "Sieht", "Ändert", "Außerdem"], r.planungen.map((p) => el("tr", {}, named(p.titel, p.name), reach(p.sehen), reach(p.aendern), notes(...p.mehr)))) : quiet("Keine."),
+    ...(r.uebersichten.length ? [el("h3", { textContent: "Übersichten" }), quiet("Eine Kachel ist zu sehen, wenn ihr Bericht zu sehen ist."),
+      gridOf(["Übersicht", "Sieht"], r.uebersichten.map(([name, title, seen, all]) => el("tr", {}, named(title, name), plainCell(seen === "0" ? "nichts" : seen === all ? "alle Kacheln" : `${seen} von ${all} Kacheln`))))] : []),
+    el("h3", { textContent: "Was sonst noch geht" }),
+    gridOf(["Was", "Darf", "Warum"], r.sonst.map(([what, may, why]) => el("tr", {}, el("th", { scope: "row", textContent: what }), plainCell(may ? "ja" : "nein"), notes(why)))),
+    ...(r.nicht.length ? [el("h3", { textContent: "Nicht zu sehen" }),
+      gridOf(["Was", "Warum nicht"], r.nicht.map(([kind, title, name, why]) => el("tr", {}, named(`${kind} ${title}`, name), notes(why))))] : []),
+    quiet("Es gilt das Modell, das gerade läuft, mit den Daten von heute. Rollen änderst du mit AICA auf dem PC und lieferst sie aus."),
+  ];
+}
+
 function adminUsers(r, part) {
   const join = (roles) => roles.join(", ") || "keine";
   const send = (values) => async (typed) => ask("/api/verwaltung/nutzer", [...values, ["passwort", typed.get("passwort")], ...typed.getAll("rolle").map((v) => ["rolle", v]), ...(typed.has("name") ? [["name", typed.get("name")]] : [])], true);
@@ -283,7 +332,7 @@ function adminUsers(r, part) {
         const done = await confirmed(`${u.name} löschen?`, "Löschen", [quiet("Die Person kommt sofort nicht mehr hinein. Ihre Planwerte und ihre Zeilen im Protokoll bleiben. Gib den Namen später niemand anderem.")], null, send([...at, ["aktion", "loeschen"]]));
         return done && { says: `'${u.name}' ist gelöscht.` };
       })];
-    return el("tr", {}, el("th", { scope: "row", textContent: u.name }),
+    return el("tr", {}, el("th", { scope: "row" }, personLink(u.name)),
       el("td", { className: "links text" }, join(u.rollen), ...(unknown.length ? [el("p", { className: "fehler", textContent: `nicht im Modell: ${unknown.join(", ")}` })] : []), ...(u.gibt_frei ? [quiet("Darf Stände freigeben. Ein neues Passwort gibt es deshalb nur auf dem Server.")] : [])),
       el("td", { className: "links" }, el("div", { className: "knopfreihe" }, ...buttons)));
   };
@@ -292,11 +341,12 @@ function adminUsers(r, part) {
     quiet("Wer sich so anmeldet, bekommt seine Rollen aus den Gruppen der Firma. Ändere sie dort. Welche Gruppe welche Rollen bekommt, steht auf dem Server in zugang/anmeldung.yaml."),
     gridOf(["Gruppe", "Rollen hier"], f.gruppen.map(([name, roles]) => el("tr", {}, el("th", { scope: "row", textContent: name }), plainCell(join(roles))))),
     el("h3", { textContent: "Wer sich schon mit dem Firmenkonto angemeldet hat" }),
-    f.personen.length ? gridOf(["Name", "Rollen zuletzt"], f.personen.map(([name, roles]) => el("tr", {}, el("th", { scope: "row", textContent: name }), plainCell(join(roles))))) : quiet("Noch niemand."),
+    f.personen.length ? gridOf(["Name", "Rollen zuletzt"], f.personen.map(([name, roles]) => el("tr", {}, el("th", { scope: "row" }, personLink(name)), plainCell(join(roles))))) : quiet("Noch niemand."),
   ];
   return [
     ...(r.gesperrt ? [el("p", { textContent: `${r.gesperrt}.` })] : []),
     el("h3", { textContent: r.firma ? "Nutzer mit eigenem Passwort" : "Nutzer" }),
+    quiet("Ein Klick auf einen Namen zeigt, was die Person sehen und ändern darf und durch welche Rolle."),
     gridOf(["Name", "Rollen", ""], r.nutzer.map(row)),
     el("p", {}, create),
     ...(r.firma ? company(r.firma) : []),
