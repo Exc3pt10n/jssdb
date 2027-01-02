@@ -854,7 +854,7 @@ After `odbc:` stands what the driver expects; its documentation lists the keywor
 | SQL Server 2022, driver 18 | by hand | only if the database allows `SNAPSHOT` isolation |
 | SQLite | by hand, two rows | no |
 | SAP HANA | **no**, prepared from public sources | meant to be |
-| MySQL 8.0, 8.4 and 9.7, with the driver of MySQL (9.7) and that of MariaDB (3.1) | by hand, and the MySQL of the GitHub runners in the automatic tests | yes |
+| MySQL 8.0, 8.4 and 9.7, with the driver of MySQL (9.7) and that of MariaDB (3.1) | by hand, and 8.4 with the driver of MariaDB in the automatic tests on Linux | yes |
 | Oracle | **no**, prepared from public sources | meant to be |
 | Db2 | **no**, prepared from public sources | no |
 | others | **no** | no |
