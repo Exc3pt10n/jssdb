@@ -1006,7 +1006,6 @@ pub fn show(changes: &[Change], out: &mut dyn Write) -> Done {
 /// How many runs and set-aside rows are shown.
 const SHOWN: usize = 20;
 
-/// The last runs with what they did to each table, or to one, and how fresh the tables are.
 /// What starts runs by itself. Nobody else has the database now, so the platform is not running.
 fn show_control(p: &Project, db: &Database, out: &mut dyn Write) -> Done {
     let (log, tried, files) = (past(db).collect::<Vec<_>>(), std::collections::HashMap::new(), crate::start::Arrivals::default());
@@ -1018,6 +1017,7 @@ fn show_control(p: &Project, db: &Database, out: &mut dyn Write) -> Done {
     lines.iter().try_for_each(|l| say(out, &format!("  {}: {}. Als Nächstes: {}", l.title, l.rule, l.next)))
 }
 
+/// The last runs with what they did to each table, or to one, and how fresh the tables are.
 fn show_runs(p: &Project, db: &Database, only: Option<&str>, out: &mut dyn Write) -> Done {
     crate::build::load_own(db)?;
     if let Some(n) = only.filter(|n| !p.tables.contains_key(*n)) {
