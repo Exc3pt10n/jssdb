@@ -10,7 +10,7 @@ use super::pack::{Packing, Seen};
 use super::states::GroupState;
 use super::*;
 use std::hash::BuildHasher;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 impl<'a> Exec<'a> {
     pub(super) fn aggregate(
@@ -51,6 +51,8 @@ impl<'a> Exec<'a> {
         let too_many = matches!(router, Router::Hash { .. }) && input_rows.saturating_mul(width) > self.memory.limit() / 2;
         let mut parts = self.fold(&p, || Spread {
             groups: new(local),
+            full: vec![],
+            shape: &shape,
             few: packing.as_ref().filter(|_| local.is_some()).and_then(|p| Few::new(p.size, aggs, arg_types)),
             seen: 0,
             adaptive: threads > 1 && !small,
@@ -67,6 +69,8 @@ impl<'a> Exec<'a> {
             judged: self.persist,
             // Each worker may find every group, and arrays are up to twice as large as needed.
             most_groups: self.memory.limit() / (shape.width() * threads * 3 / 2),
+            input_rows,
+            passed: 0,
             range,
         })?;
         for p in &mut parts {
@@ -75,13 +79,18 @@ impl<'a> Exec<'a> {
                 p.groups.count()?;
             }
         }
-        if parts.len() == 1 && parts[0].parts.is_empty() {
+        if parts.len() == 1 && parts[0].parts.is_empty() && parts[0].full.is_empty() {
             return Ok(vec![parts.remove(0).groups.finish(types)?]);
         }
-        let merging = parts.iter_mut().map(|p| &mut p.groups);
-        let parts_keys: Vec<Vec<Vector>> = merging.map(|g| g.take_cells(key_types)).collect();
+        let in_runs = parts.iter().any(|p| !p.full.is_empty());
+        let mut tables = vec![];
+        for p in &mut parts {
+            tables.append(&mut p.full);
+            tables.push(std::mem::replace(&mut p.groups, new(None)));
+        }
+        let parts_keys: Vec<Vec<Vector>> = tables.iter_mut().map(|g| g.take_cells(key_types)).collect();
         if shape.keeps_values() {
-            let (next, ready) = (AtomicUsize::new(0), parts.iter_mut().map(|p| Mutex::new(&mut p.groups)).collect::<Vec<_>>());
+            let (next, ready) = (AtomicUsize::new(0), tables.iter_mut().map(Mutex::new).collect::<Vec<_>>());
             parallel(ready.len().min(threads), |_| {
                 while let Some(g) = ready.get(next.fetch_add(1, Ordering::Relaxed)) {
                     g.lock().unwrap_or_else(PoisonError::into_inner).settle()?;
@@ -89,10 +98,10 @@ impl<'a> Exec<'a> {
                 Ok(())
             })?;
         } else {
-            parts.iter_mut().try_for_each(|p| p.groups.settle())?;
+            tables.iter_mut().try_for_each(Groups::settle)?;
         }
         // Merge by key partition, so that workers never touch the same group.
-        let found: usize = parts.iter().map(|p| p.groups.len()).sum();
+        let found: usize = tables.iter().map(Groups::len).sum();
         let scattered = parts.iter().any(|p| !p.parts.is_empty());
         let router = if scattered || found >= MIN_PARALLEL_MERGE || shape.keeps_values() {
             router
@@ -111,8 +120,7 @@ impl<'a> Exec<'a> {
         let workers = threads.min(n);
         let _routes = self.memory.hold(found * 4)?;
         let routes = parallel(workers, |w| {
-            let mine = parts.iter().zip(&parts_keys).skip(w).step_by(workers);
-            mine.map(|(p, k)| p.groups.route(k, router)).collect::<Result<Vec<_>>>()
+            tables.iter().skip(w).step_by(workers).map(|t| t.route(router)).collect::<Result<Vec<_>>>()
         })?;
         let next = AtomicUsize::new(0);
         let work = || {
@@ -123,8 +131,12 @@ impl<'a> Exec<'a> {
                     return Ok(out);
                 }
                 let mut g = new(router.bounds(part));
-                for (i, (p, k)) in parts.iter().zip(&parts_keys).enumerate() {
-                    g.merge(&p.groups, k, &routes[i % workers][i / workers][part])?;
+                if in_runs {
+                    // Hardly any group is in two tables.
+                    g.expect(routes.iter().flatten().map(|r| r[part].len()).sum());
+                }
+                for (i, (t, k)) in tables.iter().zip(&parts_keys).enumerate() {
+                    g.merge(t, k, &routes[i % workers][i / workers][part])?;
                 }
                 let mine = std::mem::take(&mut *rows[part].lock().expect("no worker panicked"));
                 g.expect(mine.iter().map(|(cols, _)| cols[0].len).sum());
@@ -190,12 +202,12 @@ impl<'a> Shape<'a> {
         let store = match dense {
             Some((min, max)) => Store::dense(min, max),
             None if self.integers() => Store::Ints { index: Slots::new(), keys: Ints::default() },
-            None => Store::Cells { index: Slots::new(), keys: self.key_types.iter().map(|t| Gathered::new(*t)).collect() },
+            None => Store::Cells { index: Slots::new(), hashes: vec![], keys: self.key_types.iter().map(|t| Gathered::new(*t)).collect() },
         };
         let states = self.states().map(|(a, t)| GroupState::new(a, t, self.simd)).collect();
         Groups {
             key_exprs: self.keys, aggs: self.aggs, packing: self.packing.clone(), simd: self.simd, cancel: self.cancel, store,
-            held: self.memory.nothing(), states, ids: vec![], seen: vec![],
+            held: self.memory.nothing(), states, ids: vec![], seen: vec![], repeated: 0, in_runs: false, hashes: vec![],
         }
     }
 
@@ -204,7 +216,7 @@ impl<'a> Shape<'a> {
         let keys: usize = self.key_types.iter().map(|t| Gathered::width(*t)).sum();
         let states = self.states().map(|(a, t)| GroupState::width(a, t));
         // The index is between a third and two thirds full.
-        keys + 16 + states.sum::<usize>()
+        keys + 24 + states.sum::<usize>()
     }
 }
 
@@ -234,6 +246,8 @@ const MAX_PARTITIONS: usize = 128;
 
 /// The same on every worker, unlike the hashes of their tables.
 pub(super) const SHARED: IntHash = IntHash(0x2545_f491_4f6c_dd1d);
+/// For keys that are columns, the same for all tables of this process. Nobody can choose keys that all collide.
+pub(super) static CELLS: LazyLock<IntHash> = LazyLock::new(IntHash::new);
 
 /// Finds a group by the hash of its key. Open addressing; a slot holds the high half of
 /// the hash, which also decides where to look first, and the group id plus one.
@@ -328,7 +342,8 @@ enum Store<'a> {
     /// Slot `key - min` holds the group id plus one; 0 is empty.
     Dense { min: i64, slots: Vec<u32>, keys: Ints },
     Ints { index: Slots, keys: Ints },
-    Cells { index: Slots, keys: Vec<Gathered<'a>> },
+    /// With the hash of each key by `CELLS`, so that groups can be merged without reading their keys again.
+    Cells { index: Slots, hashes: Vec<u64>, keys: Vec<Gathered<'a>> },
 }
 
 impl Store<'_> {
@@ -399,6 +414,43 @@ fn same_key(a: &[Vector], i: usize, b: &[Vector], j: usize) -> bool {
     })
 }
 
+/// The live rows whose key differs from that of the live row before.
+fn heads(keys: &[Vector], len: usize, live: &[u64]) -> Vec<u64> {
+    let mut out = vec![0; len.div_ceil(64)];
+    let mut last = usize::MAX;
+    k::for_each_set(live, |i| {
+        let same = last != usize::MAX
+            && match keys {
+                [Vector { data: Data::Texts(at, text), valid: None }] => {
+                    let bytes = |i: usize| &text.as_bytes()[at[i]..at[i + 1]];
+                    same_bytes(bytes(last), bytes(i))
+                }
+                _ => same_key(keys, i, keys, last),
+            };
+        out[i / 64] |= u64::from(!same) << (i % 64);
+        last = i;
+    });
+    out
+}
+
+/// Equality without a call for texts of 8 to 16 bytes, such as most numbers of documents.
+#[inline]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    match (a.first_chunk::<8>(), a.last_chunk::<8>(), b.first_chunk::<8>(), b.last_chunk::<8>()) {
+        (Some(a0), Some(a1), Some(b0), Some(b1)) if a.len() <= 16 => a.len() == b.len() && a0 == b0 && a1 == b1,
+        _ => a == b,
+    }
+}
+
+/// The hash for one table of a hash that is the same for all.
+#[inline]
+fn mixed(own: u64, hash: u64) -> u64 {
+    use std::hash::Hasher;
+    let mut h = IntHasher(own);
+    h.write_u64(hash);
+    h.finish()
+}
+
 impl Gathered<'_> {
     /// Whether the key cell in row `g` equals that in row `i` of `v`.
     #[inline]
@@ -432,6 +484,11 @@ pub(super) struct Groups<'a> {
     pub(super) states: Vec<GroupState>,
     ids: Vec<u32>,
     seen: Vec<Seen<'a>>,
+    /// Rows with the key of the row before. Only counted if keys are columns.
+    repeated: usize,
+    /// Whether many rows had the key of the row before lately.
+    in_runs: bool,
+    hashes: Vec<u64>,
 }
 
 impl<'a> Groups<'a> {
@@ -464,7 +521,10 @@ impl<'a> Groups<'a> {
         }
         match &mut self.store {
             Store::Dense { keys, .. } | Store::Ints { keys, .. } => reserve(&mut keys.keys, more, &mut self.held)?,
-            Store::Cells { keys, .. } => keys.iter_mut().try_for_each(|k| k.reserve(more, &mut self.held))?,
+            Store::Cells { keys, hashes, .. } => {
+                reserve(hashes, more, &mut self.held)?;
+                keys.iter_mut().try_for_each(|k| k.reserve(more, &mut self.held))?;
+            }
         }
         self.states.iter_mut().try_for_each(|s| s.reserve(more, &mut self.held))
     }
@@ -474,7 +534,7 @@ impl<'a> Groups<'a> {
         let store = match &self.store {
             Store::Dense { slots, keys, .. } => 4 * slots.capacity() + 8 * keys.keys.capacity(),
             Store::Ints { index, keys } => 8 * index.slots.capacity() + 8 * keys.keys.capacity(),
-            Store::Cells { index, keys } => 8 * index.slots.capacity() + keys.iter().map(Gathered::bytes).sum::<usize>(),
+            Store::Cells { index, hashes, keys } => 8 * (index.slots.capacity() + hashes.capacity()) + keys.iter().map(Gathered::bytes).sum::<usize>(),
         };
         let states: usize = self.states.iter().map(GroupState::bytes).sum();
         self.held.set(store + states)
@@ -513,17 +573,39 @@ impl<'a> Groups<'a> {
         id
     }
 
-    /// Set the group of each live row in `ids`, which has room for all rows.
-    fn locate(&mut self, kv: &[Vector<'a>], live: &[u64], ids: &mut [u32]) {
+    /// Set the group of each live row in `ids`, which has room for all rows. `known` are the hashes of cells, if there are any.
+    fn locate(&mut self, kv: &[Vector<'a>], live: &[u64], known: Option<&[u64]>, ids: &mut [u32]) {
         let before = self.len();
-        if let Store::Cells { index, keys } = &mut self.store {
-            let mut hashes = vec![];
-            hash_cells(kv, ids.len(), live, &index.hash, &mut hashes);
+        if let Store::Cells { index, hashes: kept, keys } = &mut self.store {
+            // Comparing with the row before takes less than a hash.
+            let heads = if self.in_runs && known.is_none() { Some(heads(kv, ids.len(), live)) } else { None };
+            let hashes = match known {
+                Some(h) => h,
+                None => {
+                    hash_cells(kv, ids.len(), heads.as_deref().unwrap_or(live), &CELLS, &mut self.hashes);
+                    &self.hashes
+                }
+            };
+            // Another one in each table, because keys of one partition have similar hashes.
+            let own = index.hash.0;
             // Keys of new groups are stored at the end, all at once.
             let mut fresh: Vec<u32> = vec![];
+            // Rows of one group often follow each other, as those of a document do.
+            let (mut last, mut repeated) = (usize::MAX, 0);
             k::for_each_set(live, |i| {
+                let same = match &heads {
+                    Some(heads) => !get_bit(heads, i),
+                    None => last != usize::MAX && hashes[last] == hashes[i] && same_key(kv, i, kv, last),
+                };
+                if same {
+                    ids[i] = ids[last];
+                    repeated += 1;
+                    last = i;
+                    return;
+                }
+                last = i;
                 let next = (before + fresh.len()) as u32;
-                ids[i] = index.locate(hashes[i], next, |id| match (id as usize).checked_sub(before) {
+                ids[i] = index.locate(mixed(own, hashes[i]), next, |id| match (id as usize).checked_sub(before) {
                     None => keys.iter().zip(kv).all(|(k, v)| k.holds(id as usize, v, i)),
                     Some(new) => same_key(kv, i, kv, fresh[new] as usize),
                 });
@@ -531,7 +613,10 @@ impl<'a> Groups<'a> {
                     fresh.push(i as u32);
                 }
             });
+            self.repeated += repeated;
+            self.in_runs = known.is_none() && repeated * 4 > ids.len();
             if !fresh.is_empty() {
+                kept.extend(fresh.iter().map(|i| hashes[*i as usize]));
                 keys.iter_mut().zip(kv).for_each(|(k, v)| k.append(v, &fresh));
             }
         } else if let (Store::Dense { min, slots, keys }, Vector { data: Data::I64(d), valid: None }) = (&mut self.store, &kv[0]) {
@@ -585,19 +670,14 @@ impl<'a> Groups<'a> {
         keys.iter_mut().zip(types).map(one).collect()
     }
 
-    /// Group ids by partition. Equal keys land in equal partitions everywhere. `cells`
-    /// are the keys if they were taken out.
-    pub(super) fn route(&self, cells: &[Vector], router: Router) -> Result<Vec<Vec<u32>>> {
+    /// Group ids by partition. Equal keys land in equal partitions everywhere.
+    pub(super) fn route(&self, router: Router) -> Result<Vec<Vec<u32>>> {
         let mut out = vec![Vec::new(); router.partitions()];
-        let mut hashes = vec![];
-        if !cells.is_empty() && router.partitions() > 1 {
-            hash_cells(cells, self.len(), &ones(self.len()), &SHARED, &mut hashes);
-        }
         for g in 0..self.len() {
             self.cancel.check_at(g)?;
             let part = match &self.store {
                 Store::Dense { keys, .. } | Store::Ints { keys, .. } => router.int(keys.get(g)),
-                Store::Cells { .. } => hashes.get(g).map_or(0, |h| router.hashed(*h)),
+                Store::Cells { hashes, .. } => router.hashed(hashes[g]),
             };
             out[part].push(g as u32);
         }
@@ -619,10 +699,11 @@ impl<'a> Groups<'a> {
                     ids.extend(some.iter().map(|g| self.locate_int(keys.get(*g as usize))));
                     self.add_states(before);
                 }
-                Store::Cells { .. } => {
+                Store::Cells { hashes, .. } => {
                     ids.resize(some.len(), 0);
+                    let hashes: Vec<_> = some.iter().map(|g| hashes[*g as usize]).collect();
                     let part: Vec<_> = cells.iter().map(|v| pick(v, some)).collect();
-                    self.locate(&part, &ones(some.len()), &mut ids);
+                    self.locate(&part, &ones(some.len()), Some(&hashes), &mut ids);
                 }
             }
             for (s, o) in self.states.iter_mut().zip(&other.states) {
@@ -696,7 +777,7 @@ impl<'a> Groups<'a> {
         let rows = k::count(sel) as usize;
         self.reserve(rows)?;
         self.states.iter_mut().try_for_each(|s| s.reserve_rows(rows, &mut self.held))?;
-        self.locate(kv, sel, &mut ids);
+        self.locate(kv, sel, None, &mut ids);
         let mut left = &args[..];
         for (state, a) in self.states.iter_mut().zip(self.aggs) {
             let (own, rest) = left.split_at(places(a));
@@ -799,8 +880,11 @@ impl Router {
 /// Grouping state of one worker. It aggregates locally while that reduces the
 /// data. With about as many groups as rows it does not; rows are then only
 /// scattered by key partition, and each partition is aggregated once.
-struct Spread<'a> {
+struct Spread<'a, 's> {
     groups: Groups<'a>,
+    /// Tables that were put aside because rows of one group follow each other, see `consume`.
+    full: Vec<Groups<'a>>,
+    shape: &'s Shape<'a>,
     /// Adds up in front of `groups`.
     few: Option<Few>,
     seen: usize,
@@ -825,6 +909,10 @@ struct Spread<'a> {
     most_groups: usize,
     /// There cannot be more different keys.
     range: u64,
+    /// Of all workers, before filters.
+    input_rows: usize,
+    /// Rows before filters in which the groups of `groups` were found.
+    passed: usize,
 }
 
 /// Rows after which a worker estimates how many groups there will be.
@@ -842,7 +930,11 @@ fn keys_from(seen: usize, found: usize) -> usize {
 /// Local groups must at least outgrow the cache before scattering is considered.
 const MIN_SCATTER_GROUPS: usize = 32_768;
 
-impl Spread<'_> {
+/// Rows per group below which a worker scatters them. Grouping them first costs a place in a large table for each row, and the groups
+/// of all workers still have to be merged.
+const SCATTER_BELOW: usize = 5;
+
+impl Spread<'_, '_> {
     /// How many different keys there are per row that was scattered, by looking at one partition.
     fn share_of_new(&self) -> f64 {
         let part = &self.parts[0];
@@ -868,7 +960,7 @@ impl Spread<'_> {
     }
 }
 
-impl<'a> Partial<'a> for Spread<'a> {
+impl<'a> Partial<'a> for Spread<'a, '_> {
     fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
         if let Some(few) = &mut self.few {
             let mut keys = std::mem::take(&mut few.keys);
@@ -884,10 +976,11 @@ impl<'a> Partial<'a> for Spread<'a> {
         let inputs = self.groups.inputs(b)?;
         let n = k::count(&b.sel) as usize;
         self.seen += n;
+        self.passed += b.len;
         // Leave half of the memory for the groups. Beyond that, group locally, which
         // needs less if there are few groups after all.
         let width: usize = self.types.iter().map(|t| Gathered::width(*t)).sum();
-        let first = if self.parts.is_empty() { self.router.partitions() * self.expected * width } else { 0 };
+        let first = if self.scattering && self.parts.is_empty() { self.router.partitions() * self.expected * width } else { 0 };
         let room = self.memory.has_plenty(first) && (first == 0 || self.held.set(first).is_ok());
         if self.seen >= self.check_at && !self.parts.is_empty() {
             self.check_at = usize::MAX;
@@ -908,8 +1001,28 @@ impl<'a> Partial<'a> for Spread<'a> {
         if !self.scattering || !room {
             self.groups.update(b.len, &b.sel, &inputs)?;
             let groups = self.groups.len();
-            self.scattering |=
-                self.adaptive && groups > MIN_SCATTER_GROUPS && groups * 2 > self.seen;
+            // Before the arrays double.
+            if !self.adaptive || self.scattering || groups + b.len <= MIN_SCATTER_GROUPS {
+                return Ok(());
+            }
+            if room && 2 * self.groups.repeated >= self.seen {
+                // The rows of a group follow each other, as those of a document do, and hardly any group comes back. A table that
+                // fits into the cache then holds them at less cost than rows that are scattered.
+                let expected = (groups as f64 * self.input_rows as f64 / self.passed as f64) as usize;
+                // Once in these tables and once in the result.
+                if !std::mem::replace(&mut self.judged, true) && expected.saturating_mul(2 * self.shape.width()) > self.memory.limit() {
+                    return Err(self.memory.give_up());
+                }
+                let mut full = std::mem::replace(&mut self.groups, self.shape.groups(None));
+                if let Store::Cells { index, .. } = &mut full.store {
+                    *index = Slots::new();
+                }
+                full.count()?;
+                self.full.push(full);
+                (self.seen, self.passed) = (0, 0);
+            } else {
+                self.scattering = groups > MIN_SCATTER_GROUPS && groups * SCATTER_BELOW > self.seen;
+            }
             return Ok(());
         }
         if self.parts.is_empty() {
@@ -920,7 +1033,7 @@ impl<'a> Partial<'a> for Spread<'a> {
         let (kv, args) = &inputs;
         let (router, lists) = (self.router, &mut self.lists);
         if matches!(self.groups.store, Store::Cells { .. }) {
-            hash_cells(kv, b.len, &b.sel, &SHARED, &mut self.hashes);
+            hash_cells(kv, b.len, &b.sel, &CELLS, &mut self.hashes);
             let hashes = &self.hashes;
             k::for_each_set(&b.sel, |i| lists[router.hashed(hashes[i])].push(i as u32));
         } else {
@@ -976,7 +1089,7 @@ mod tests {
         let groups = |cancel| {
             let simd = SimdLevel::Portable;
             let (store, states) = (Store::Ints { index: Slots::new(), keys: Ints::default() }, vec![GroupState::new(&aggs[0], &arg[..1], simd)]);
-            Groups { key_exprs: &keys, aggs: &aggs, packing: None, simd, cancel, store, held: memory.nothing(), states, ids: vec![], seen: vec![] }
+            Groups { key_exprs: &keys, aggs: &aggs, packing: None, simd, cancel, store, held: memory.nothing(), states, ids: vec![], seen: vec![], repeated: 0, in_runs: false, hashes: vec![] }
         };
         for (cancel, want) in [(&live, None), (&fired, Some(Error::Cancelled))] {
             let mut full = groups(&live);
@@ -986,7 +1099,7 @@ mod tests {
             assert_eq!(other.absorb(vec![column(), column()], &key, &arg, BATCH).err(), want);
             assert_eq!(other.merge(&full, &[], &[0, 1]).err(), want);
             full.cancel = cancel;
-            assert_eq!(full.route(&[], Router::Hash { partitions: 2 }).err(), want);
+            assert_eq!(full.route(Router::Hash { partitions: 2 }).err(), want);
             assert_eq!(full.finish(&types).err(), want);
         }
     }
@@ -1007,6 +1120,39 @@ mod tests {
         assert_eq!((keys_from(0, 0), keys_from(10, 10), keys_from(10, 1)), (usize::MAX, usize::MAX, 5));
     }
 
+    /// Runs are found in three ways: by hash, by the row before, and not at all behind a break in them.
+    #[test]
+    fn rows_that_follow_each_other_are_grouped_once() {
+        let (cancel, memory) = (Cancel::new(), Memory::new(crate::Limits::default()));
+        let keys = [("t".to_string(), Expr::Column(0))];
+        let aggs = [Aggregate { name: "n".into(), func: AggFunc::Count, arg: None, by: None }];
+        // Texts that differ in length, at the start, in the middle and at the end, some of them NULL.
+        let text = |i: i64| match i / 4 % 50 {
+            n if n % 9 == 8 => Value::Null,
+            n if n % 9 == 7 => Value::Utf8("x".repeat(n as usize)),
+            n if n % 2 == 0 => Value::Utf8(format!("{n:03}-document")),
+            n => Value::Utf8(format!("document {n:09}")),
+        };
+        let mut g = Groups {
+            key_exprs: &keys, aggs: &aggs, packing: None, simd: SimdLevel::Portable, cancel: &cancel,
+            store: Store::Cells { index: Slots::new(), hashes: vec![], keys: vec![Gathered::new(Some(DataType::Utf8))] },
+            held: memory.nothing(), states: vec![GroupState::new(&aggs[0], &[None], SimdLevel::Portable)], ids: vec![], seen: vec![], repeated: 0, in_runs: false, hashes: vec![],
+        };
+        let live: Vec<u64> = (0..8).map(|w| if w % 2 == 0 { u64::MAX } else { 0x0f0f_77ff_0001_8000 }).collect();
+        let mut want = std::collections::BTreeMap::new();
+        for from in [0, 512, 1024, 7] {
+            let step = if from == 1024 { 5 } else { 1 };
+            let column = from_values(DataType::Utf8, (0..512).map(|i| text(from + i * step))).unwrap();
+            k::for_each_set(&live, |i| *want.entry(format!("{:?}", text(from + i as i64 * step))).or_insert(0) += 1);
+            g.update(512, &live, &(vec![column], vec![None])).unwrap();
+            assert_eq!(g.in_runs, step == 1);
+        }
+        let chunk = g.finish(&[DataType::Utf8, DataType::Int64]).unwrap();
+        let count = |i: usize| if let Value::Int64(n) = chunk.cols[1].value(i) { n } else { 0 };
+        let got: std::collections::BTreeMap<_, _> = (0..chunk.len).map(|i| (format!("{:?}", chunk.cols[0].value(i)), count(i))).collect();
+        assert_eq!((chunk.len, got), (want.len(), want));
+    }
+
     /// Most of a hash is dropped here, so nearly all keys look alike at first.
     #[test]
     fn keys_with_equal_half_hashes_are_told_apart() {
@@ -1019,8 +1165,8 @@ mod tests {
         let aggs = [Aggregate { name: "n".into(), func: AggFunc::Count, arg: None, by: None }];
         let new = || Groups {
             key_exprs: &keys, aggs: &aggs, packing: None, simd: SimdLevel::Portable, cancel: &cancel,
-            store: Store::Cells { index: Slots::new(), keys: vec![Gathered::new(Some(DataType::Utf8)), Gathered::new(Some(DataType::Float64))] },
-            held: memory.nothing(), states: vec![GroupState::new(&aggs[0], &[None], SimdLevel::Portable)], ids: vec![], seen: vec![],
+            store: Store::Cells { index: Slots::new(), hashes: vec![], keys: vec![Gathered::new(Some(DataType::Utf8)), Gathered::new(Some(DataType::Float64))] },
+            held: memory.nothing(), states: vec![GroupState::new(&aggs[0], &[None], SimdLevel::Portable)], ids: vec![], seen: vec![], repeated: 0, in_runs: false, hashes: vec![],
         };
         // The floats repeat with the texts, except that 3 rows with NULL become 2 groups.
         let groups = 297 + 2;

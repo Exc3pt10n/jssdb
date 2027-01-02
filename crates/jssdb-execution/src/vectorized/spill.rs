@@ -5,7 +5,7 @@
 //! so partitions are finished one by one, each as if it was all there is. That happens when the operators above
 //! ask for rows, so the results need not fit into memory together either.
 
-use super::group::{Router, SHARED, each_key, hash_cells};
+use super::group::{CELLS, Router, each_key, hash_cells};
 use super::*;
 use jssdb_jqir::Windowed;
 use std::io;
@@ -207,7 +207,7 @@ impl<'a, 's> Scatter<'a, 's> {
         if self.integers {
             each_key(&keys[0], sel, |i, key| lists[router.int(key)].push(i as u32));
         } else {
-            hash_cells(keys, len, sel, &SHARED, &mut self.hashes);
+            hash_cells(keys, len, sel, &CELLS, &mut self.hashes);
             let hashes = &self.hashes;
             k::for_each_set(sel, |i| lists[router.hashed(hashes[i])].push(i as u32));
         }
@@ -498,7 +498,7 @@ impl<'a> Exec<'a> {
         let one = |mut g: Groups<'a>| {
             let keys = g.take_cells(&shape.key_types);
             g.settle()?;
-            let routes = g.route(&keys, Router::Hash { partitions: parts })?;
+            let routes = g.route(Router::Hash { partitions: parts })?;
             Ok((g, keys, routes))
         };
         let first = first.into_iter().map(one).collect::<Result<_>>()?;

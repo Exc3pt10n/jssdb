@@ -9,6 +9,7 @@ mod csv;
 mod dictionary;
 mod gather;
 mod narrow;
+mod numbers;
 #[doc(hidden)]
 pub mod parallel;
 mod parts;
@@ -18,6 +19,7 @@ mod reuse;
 mod select;
 mod spool;
 mod stored;
+mod textzones;
 pub use chunks::{Chunk, Plain};
 pub use coded::Making;
 pub use jssdb_buffer::{Buffer, Text};

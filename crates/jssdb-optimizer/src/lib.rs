@@ -6,6 +6,7 @@
 
 mod advisor;
 mod cost;
+mod early;
 mod environment;
 mod estimate;
 mod expr;

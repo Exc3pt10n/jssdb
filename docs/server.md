@@ -119,6 +119,10 @@ Larger changes of a table with 5M rows and 11 columns, beside DuckDB 2.0.1 on th
 | `merge_large`: 1M rows, half of them new | 1,901 ms | 502 ms | 427 ms |
 | `merge_small` | 149 ms | 54 ms | 18 ms |
 
+Since then `merge_large` takes 227 and `merge_small` 16 ms (medians of five runs, DuckDB 371 and 12 that day). The numbers of the rows are made as
+4 bytes each instead of 8, new rows are told from old ones by a set that takes rising keys 64 at a time, and a text that comes back is looked up in
+the dictionary of its column once.
+
 The first query on two or three columns after that takes 10 to 19 ms instead of 3. In `update_a_month`, about 20 of the 65 ms are for writing and syncing the log, which gets
 all columns of changed rows.
 

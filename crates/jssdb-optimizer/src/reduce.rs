@@ -319,7 +319,7 @@ impl<'a, 's> Reducer<'a, 's> {
     }
 
     /// A sum over i64 can overflow, unless even all rows of the table together cannot.
-    fn never_fails(&self, a: &Aggregate, input: &Node, s: &Schema) -> bool {
+    pub fn never_fails(&self, a: &Aggregate, input: &Node, s: &Schema) -> bool {
         let Some(e) = &a.arg else { return true };
         let whole = |e: &Expr| matches!(jssdb_jqir::expr_field(e, s), Ok((DataType::Int64, _)));
         let bounded = |e: &Expr| match e {

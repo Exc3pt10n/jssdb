@@ -1053,3 +1053,60 @@ fn few_scattered_keys_match_reference() {
         }
     }
 }
+
+/// Workers put tables aside that are full of groups whose rows follow each other.
+#[test]
+fn rows_of_documents_match_reference() {
+    let mut r = Rng(11);
+    let fields = vec![
+        Field::new("d", DataType::Utf8, true), Field::new("n", DataType::Int64, true), Field::new("x", DataType::Float64, false),
+        Field::new("s", DataType::Utf8, false),
+    ];
+    let (mut rows, mut document) = (vec![], 0u64);
+    while rows.len() < 1_000_000 {
+        // Some documents come back much later, the last third comes in any order.
+        document = if rows.len() > 800_000 || r.chance(1) { r.next() % 300_000 } else { document + 1 };
+        let d = if document % 30_000 == 7 { Value::Null } else { Value::Utf8(format!("D{document:09}")) };
+        for _ in 0..1 + r.below(6) {
+            let n = if r.chance(5) { Value::Null } else { Value::Int64(r.below(1000) as i64) };
+            rows.push(vec![d.clone(), n, Value::Float64(r.below(64) as f64), Value::Utf8(format!("s{}", r.below(50)))]);
+        }
+    }
+    let mut db = Database::default();
+    db.insert("t", Table::from_rows(fields, &rows).unwrap());
+    let all = || scan("t", &[0, 1, 2, 3]);
+    // Reading the documents in another way than grouping by them keeps queries from using codes for them.
+    let few = vec![agg("n", AggFunc::Count, None), agg("sum", AggFunc::Sum, Some(col(1))), agg("d2", AggFunc::Max, Some(col(0)))];
+    let many = vec![
+        agg("c", AggFunc::Count, Some(col(0))), agg("x", AggFunc::Sum, Some(col(2))), agg("low", AggFunc::Min, Some(col(3))),
+        agg("high", AggFunc::Max, Some(col(1))), agg("half", AggFunc::Quantile(Share { part: 1, whole: 2, between: false }), Some(col(1))),
+    ];
+    let over = all().filter(cmp(CmpOp::Gt, col(1), int(300)));
+    // The groups of the last plan do not fit.
+    let mut fitted = 0;
+    for p in [
+        all().aggregate(vec![("d", col(0))], few),
+        all().aggregate(vec![("d", col(0))], many.clone()),
+        over.aggregate(vec![("d", col(0)), ("s", col(3))], many),
+    ] {
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        let want = execute(&v, &db, Backend::Reference, Limits::default());
+        for (threads, bytes) in [(1, usize::MAX), (4, usize::MAX), (2, 60 << 20), (4, 60 << 20)] {
+            let o = VectorOptions::default().with_threads(threads);
+            let got = execute(&v, &db, Backend::Vectorized(o), Limits { max_bytes: bytes });
+            if bytes == usize::MAX || got.is_ok() {
+                fitted += usize::from(bytes < usize::MAX);
+                assert!(agree(&want, &got), "{threads} threads, {bytes} bytes: {:?}", got.map(|g| g.rows.len()));
+            }
+        }
+    }
+    assert_eq!(fitted, 4);
+    // From the second of these queries on, zones are skipped by their least and greatest text.
+    for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge, CmpOp::Eq] {
+        let text = Expr::Literal(DataType::Utf8, Value::Utf8(format!("D{:09}", r.next() % 320_000)));
+        let p = all().filter(cmp(op, col(0), text)).aggregate(vec![], vec![agg("n", AggFunc::Count, None), agg("x", AggFunc::Sum, Some(col(1)))]);
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        let want = execute(&v, &db, Backend::Reference, Limits::default());
+        assert!(agree(&want, &execute(&v, &db, Backend::Vectorized(VectorOptions::default().with_threads(2)), Limits::default())), "{op:?}");
+    }
+}

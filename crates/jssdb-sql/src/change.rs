@@ -7,7 +7,7 @@ use crate::rules::default_value;
 use crate::types::Type;
 use crate::{Content, ONE_ROW, Res, one_row, schema_of, semantic};
 use jssdb_jqir::{Catalog, Node, Plan, ValidatedPlan, validate};
-use jssdb_storage::{Column, ColumnData, Database, Part, Room, Spool, Table, each_column};
+use jssdb_storage::{Column, Database, Part, Room, Spool, Table, each_column};
 use jssdb_types::{DataType, Error, Field, Schema, Value, View};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -320,8 +320,7 @@ impl Change {
         let spool = Spool::new(Room { bytes: 0, ..room });
         let mut parts: Vec<Vec<Part>> = table.columns().iter().map(|_| vec![]).collect();
         // Counted from the start of a piece, so that all pieces share them.
-        let numbers = (0..table.rows().min(size) as i64).collect();
-        let numbers = Column::from_parts(ColumnData::Int64(numbers), None, table.rows().min(size))?;
+        let numbers = Column::numbers(table.rows().min(size))?;
         for from in (0..if self.finds.is_empty() { 0 } else { table.rows() }).step_by(size) {
             let piece = from..table.rows().min(from + size);
             let mut fields = Vec::new();

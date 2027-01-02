@@ -6,6 +6,8 @@ and offsets plus bytes for text. A validity bitmap exists only if a column has N
 Each column records its NULL count, minimum and maximum. Integer and float columns also
 have a zone map: the minimum and maximum of every 65,536 rows. Zone maps skip data for
 `column op literal` conjuncts. They help only when values are clustered in row order.
+Plain text gets such bounds only in memory, with the second query that compares the column with a literal (`textzones.rs`). They are not
+in files and are gone with the next change of the column.
 
 ## Dictionary-encoded text
 

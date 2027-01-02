@@ -627,6 +627,25 @@ Before, both were a grouping by key and value, a sort of these groups and a filt
 | Of a text by a double, 5M rows, 1,000 groups | 2246 | 47 | 326 |
 | Of an integer by a text, the same rows | 2956 | 67 | 289 |
 
+## Documents and customers
+
+Three reports of the [fixed comparison](comparison-with-duckdb.md): 10M sales in 2.5M documents of 200,000 customers, 4 threads on the cloud
+machine. Medians in ms, one after the other on the same machine.
+
+| Query | Before | Now | DuckDB 2.0.1 |
+|---|--:|--:|--:|
+| Ten largest customers with their names | 308 | 62 | 135 |
+| The rows of one document, from the third query on | 22 | 1.1 | 3 |
+| Documents above a sum, text as it is | 310 | 170 | 93 |
+| Documents above a sum, once the text has codes | 50 | 38 | 93 |
+
+- The customers are grouped before their names are looked up.
+- Zones without the document are skipped. This helps because the numbers rise with the rows.
+- The rows of a document follow each other. Workers fill small tables of groups instead of scattering all rows, so the third query also
+  needs 240 instead of more than 500 MiB and stays in memory with a limit of 300 MiB.
+- With fewer than five rows per group, and not just two, workers now scatter rows that are in no order: the sum by 1M keys of 3M rows takes 22 instead
+  of 42 ms, the deviation 56 instead of 99.
+
 ## Codes for text with many different values
 
 31 December 2026, a cloud machine with 4 threads, 10M made-up page views in memory: addresses (3.9M different ones, 802 MiB) and search texts (0.7M different ones,

@@ -51,6 +51,8 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
 - Probes look up a whole batch at a time without branches on hits, so that cache misses overlap.
 - With many groups, workers first scatter rows by key, and then each key range is grouped by
   one worker alone.
+- If the rows of a group follow each other, as those of a document do, workers instead fill one small table of groups after the other, and
+  the tables are merged by key range. Each group keeps the hash of its key, so merging reads the keys of equal groups only.
 - Exact float sums split each value into two parts that add up without rounding error (after
   [Rump, Ogita and Oishi](https://www.tuhh.de/ti3/paper/rump/RuOgOi07I.pdf)). Batches whose values
   span too many magnitudes, or contain NaN or infinity, go to the exact accumulator instead.
