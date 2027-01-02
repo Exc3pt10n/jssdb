@@ -20,7 +20,7 @@ need one dictionary lookup and then only integer comparisons. Grouping by severa
 `encode_text` applies it to columns with at least 16 rows per distinct value and at most
 65,536 distinct values, if memory shrinks. It reports size before and after and build time.
 This is a static rule based on the data. It does not look at the workload, and nothing is
-converted back.
+converted back. Of a long column, one thread encodes the first 131,072 rows, which shows whether it pays, and all threads the rest.
 
 ## Narrow numbers
 
@@ -120,7 +120,8 @@ leaves older clones as they are.
 Codes of a dictionary-encoded column follow the sorted order, so a string that is not in the
 dictionary means renumbering the whole column. If the column would then break the rule of
 `encode_text` and plain text takes no more memory, it becomes plain instead. Appending never
-turns a plain column into an encoded one.
+turns a plain column into an encoded one, except in a table without rows: it takes over 65,536 rows and more as they are, and then gets
+the forms that a new table has.
 
 ## Removing rows
 
@@ -359,7 +360,8 @@ well, but panics if that fails.
   piece by piece, reading text and columns with NULLs several times. The file has the same bytes as without a limit.
 - **Too much for the log.** If such a table is added to another one, `commit` and `append` do not write its rows to the log, but both
   tables to a new file, which takes time for the old rows, too. The same goes for every change that takes more than a quarter of the room (and 16 MiB), because
-  opening keeps all rows of the log in memory. When the log has a quarter of that size (and 16 MiB), `Store::is_log_too_large` asks for a checkpoint, which
+  opening keeps all rows of the log in memory. It also goes for changes of 64 MiB and more whose new rows are at least as many as the others of the table. The log has
+  rows as they are, and a checkpoint would soon write them once more, so this writes much less. When the log has a quarter of that size (and 16 MiB), `Store::is_log_too_large` asks for a checkpoint, which
   the command line and the server then make. Whoever uses the store directly has to do that, too.
 - **`UPDATE` and `DELETE`** load those columns they need that fit into the room (`Database::load_some`) and read the others in pieces of 2^20 rows. The new versions
   of rows go to a temporary file when they take a quarter of what a loader may keep. The columns of a table share the list of removed rows.

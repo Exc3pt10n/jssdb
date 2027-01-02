@@ -6,6 +6,7 @@ use crate::{Buffer, Text, Column, ColumnData, Database, Table, ZONE_ROWS, get_bi
 use jssdb_types::DataType;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Distinct strings in ascending byte order, so codes compare like the strings.
@@ -66,6 +67,9 @@ impl Dictionary {
     }
 }
 
+/// Rows that one thread encodes before others help.
+const FIRST: usize = 2 * ZONE_ROWS;
+
 /// What one encoding decision cost and saved.
 #[derive(Clone, Debug)]
 pub struct EncodingReport {
@@ -81,18 +85,66 @@ impl Column {
     /// Encode a plain utf8 column. `None` if it is not one, or if it has more
     /// than `max_distinct` values; the scan stops as soon as that is known.
     pub fn dictionary_encode(&self, max_distinct: usize) -> Option<Column> {
+        self.encode_on(max_distinct, parallel::available())
+    }
+
+    /// `dictionary_encode` on up to `threads` threads, which do not affect the result.
+    fn encode_on(&self, max_distinct: usize, threads: usize) -> Option<Column> {
         let ColumnData::Utf8 { offsets, bytes } = &self.data else { return None };
-        let live = |r: usize| self.validity.as_ref().is_none_or(|v| get_bit(v, r));
+        let most = max_distinct.min(u32::MAX as usize);
+        let text = |r: usize| {
+            let live = self.validity.as_ref().is_none_or(|v| get_bit(v, r));
+            live.then(|| &bytes[offsets[r]..offsets[r + 1]])
+        };
+        // The first rows show whether it is worth it. Most texts of the others are among theirs.
+        let first = if threads > 1 && self.len >= 2 * FIRST { FIRST } else { self.len };
         let mut ids: HashMap<&str, u32> = HashMap::new();
-        let mut codes = Vec::with_capacity(self.len);
-        for r in 0..self.len {
-            if !live(r) {
+        let mut codes = Vec::with_capacity(first);
+        for r in 0..first {
+            let Some(s) = text(r) else {
                 codes.push(0);
                 continue;
-            }
+            };
             let fresh = ids.len() as u32;
-            codes.push(*ids.entry(&bytes[offsets[r]..offsets[r + 1]]).or_insert(fresh));
-            if ids.len() > max_distinct.min(u32::MAX as usize) {
+            codes.push(*ids.entry(s).or_insert(fresh));
+            if ids.len() > most {
+                return None;
+            }
+        }
+        // Each piece numbers the texts that it is the first to see behind the known ones.
+        let (known, too_many) = (ids.len(), AtomicBool::new(false));
+        let size = (self.len - first).div_ceil(threads.max(1)).max(ZONE_ROWS);
+        let pieces = (first..self.len).step_by(size).map(|r| r..self.len.min(r + size));
+        let found = parallel::map(pieces, threads, |rows| {
+            let (mut own, mut new): (HashMap<&str, u32>, Vec<&str>) = Default::default();
+            let mut codes = Vec::with_capacity(rows.len());
+            for r in rows {
+                let code = text(r).map_or(0, |s| {
+                    ids.get(s).copied().unwrap_or_else(|| {
+                        *own.entry(s).or_insert_with(|| {
+                            new.push(s);
+                            (known + new.len() - 1) as u32
+                        })
+                    })
+                });
+                codes.push(code);
+                if known + new.len() > most || r % 1024 == 0 && too_many.load(Ordering::Relaxed) {
+                    too_many.store(true, Ordering::Relaxed);
+                    return None;
+                }
+            }
+            Some((codes, new))
+        });
+        let found: Vec<_> = found.into_iter().collect::<Option<_>>()?;
+        // One number for each text of all pieces.
+        let mut pieces = vec![(codes, vec![])];
+        for (codes, new) in found {
+            let one = |s| {
+                let fresh = ids.len() as u32;
+                *ids.entry(s).or_insert(fresh)
+            };
+            pieces.push((codes, new.into_iter().map(one).collect()));
+            if ids.len() > most {
                 return None;
             }
         }
@@ -102,11 +154,22 @@ impl Column {
         let mut rank = vec![0u32; sorted.len()];
         sorted.iter().enumerate().for_each(|(new, (_, old))| rank[*old as usize] = new as u32);
         let dictionary = Dictionary::from_sorted(sorted.iter().map(|(s, _)| *s));
-        for (r, c) in codes.iter_mut().enumerate() {
-            if live(r) {
-                *c = rank[*c as usize];
-            }
+        let mut codes = vec![0u32; self.len];
+        let mut rest = &mut codes[..];
+        let mut work = vec![];
+        for (r, (from, new)) in std::iter::once(0).chain((first..self.len).step_by(size)).zip(&pieces) {
+            let (to, more) = std::mem::take(&mut rest).split_at_mut(from.len());
+            rest = more;
+            work.push((r, from, new, to));
         }
+        parallel::map(work.into_iter(), threads.min(pieces.len()), |(start, from, new, to)| {
+            for (i, (to, c)) in to.iter_mut().zip(from).enumerate() {
+                if text(start + i).is_some() {
+                    let c = *c as usize;
+                    *to = rank[if c < known { c } else { new[c - known] as usize }];
+                }
+            }
+        });
         let data = ColumnData::Dictionary { codes: codes.into(), dictionary };
         Some(self.with(data))
     }
@@ -152,8 +215,8 @@ impl Table {
     fn encode_within(&mut self, name: &str, left: &mut usize) -> Vec<EncodingReport> {
         let mut is_text = |c: &Column| c.ty == DataType::Utf8 && c.is_due(left) && matches!(c.data, ColumnData::Utf8 { .. });
         let text: Vec<bool> = self.columns.iter().map(&mut is_text).collect();
-        let threads = parallel::available().min(text.iter().filter(|t| **t).count());
-        let threads = if self.rows < ZONE_ROWS { 1 } else { threads };
+        // Long columns are encoded one after the other, each on all threads, and others side by side.
+        let threads = if self.rows < ZONE_ROWS || self.rows >= 2 * FIRST { 1 } else { parallel::available().min(text.iter().filter(|t| **t).count()) };
         let encoded = parallel::map(self.columns.iter().zip(text), threads, |(c, is_text)| {
             if !is_text {
                 return None;
@@ -221,6 +284,47 @@ mod tests {
             let ColumnData::Dictionary { dictionary: d, .. } = coded.data() else { panic!() };
             assert!(!d.is_empty());
             assert!((1..d.len() as u32).all(|c| d.get(c - 1) < d.get(c)));
+        }
+    }
+
+    /// Long columns are encoded on several threads, which must not show.
+    #[test]
+    fn threads_do_not_change_the_codes() {
+        type Text<'a> = &'a dyn Fn(usize) -> Option<String>;
+        let rows = FIRST + 3 * ZONE_ROWS + 17;
+        let make = |text: Text| {
+            let (mut offsets, mut bytes, mut validity, mut nulls) = (vec![0], String::new(), vec![0u64; rows.div_ceil(64)], false);
+            for r in 0..rows {
+                let text = text(r);
+                nulls |= text.is_none();
+                if let Some(s) = text {
+                    bytes.push_str(&s);
+                    validity[r / 64] |= 1 << (r % 64);
+                }
+                offsets.push(bytes.len());
+            }
+            Column::from_parts(ColumnData::Utf8 { offsets: offsets.into(), bytes: bytes.into() }, nulls.then_some(validity), rows).unwrap()
+        };
+        // Texts that come back, also such that only later rows have, one behind the other, none at all.
+        let cases: [(Text, usize); 4] = [
+            (&|r| (r % 7 > 0).then(|| format!("{}", r * 7919 % 300)), 300),
+            (&|r| Some(format!("{}", if r < FIRST { r % 10 } else { r % 1000 })), 1000),
+            (&|r| (r % 3 > 0).then(|| format!("{}", r / 500)), rows / 500 + 1),
+            (&|_| None, 1),
+        ];
+        for (text, distinct) in cases {
+            let c = make(text);
+            let one = c.encode_on(usize::MAX, 1).unwrap();
+            let ColumnData::Dictionary { codes, dictionary } = one.data() else { panic!() };
+            assert_eq!(dictionary.len(), distinct);
+            assert!((0..rows).all(|r| one.get(r) == c.get(r)));
+            for threads in [2, 3, 16] {
+                let many = c.encode_on(distinct, threads).unwrap();
+                let ColumnData::Dictionary { codes: found, dictionary: d } = many.data() else { panic!() };
+                assert!(d.is_like(dictionary) && found[..] == codes[..], "{threads} threads");
+                assert_eq!(many.stats(), c.stats());
+                assert!(distinct == 1 || c.encode_on(distinct - 1, threads).is_none());
+            }
         }
     }
 
