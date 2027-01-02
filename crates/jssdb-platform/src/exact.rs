@@ -41,10 +41,16 @@ fn is_lost(number: &str) -> bool {
     if number.len() < 16 || number.parse::<i64>().is_ok() || number.parse::<u64>().is_ok() {
         return false;
     }
-    let Some(read) = number.parse::<f64>().ok().and_then(Number::from_f64).map(|n| n.to_string()) else { return false };
-    let (Some(a), Some(b)) = (parts(number), parts(&read)) else { return false };
-    // Some programs write 1.1 as 1.1000000000000001.
-    (a.0, &a.2, a.3) != (b.0, &b.2, b.3) && b.2.len() > 15
+    let Some(float) = number.parse::<f64>().ok().filter(|f| f.is_finite()) else { return false };
+    let Some(own) = parts(number) else { return false };
+    let is = |text: String| parts(&text).is_some_and(|p| (p.0, &p.2, p.3) == (own.0, &own.2, own.3));
+    if is(float.to_string()) {
+        return false;
+    }
+    // Some programs write all the digits that a float has: 1.1 as 1.1000000000000001. Nobody meant those.
+    let written = number.split(['e', 'E']).next().unwrap_or("").trim_start_matches(['-', '0', '.']).bytes().filter(u8::is_ascii_digit).count();
+    let behind = own.2.len() as i64 - own.3;
+    behind < 6 || !is(format!("{float:.*e}", written.saturating_sub(1)))
 }
 
 /// Read JSON. Numbers with more digits than a float holds become texts, so that none is lost.
@@ -109,6 +115,13 @@ mod tests {
         assert_eq!(read("[1.1000000000000001, 1.50]"), "[1.1,1.5]");
         assert_eq!(read(r#"{"a": 1234567890123456.78, "b":[12345678901234567890123 ,-99999999999999.991]}"#),
             r#"{"a":"1234567890123456.78","b":["12345678901234567890123","-99999999999999.991"]}"#);
+        // Also where little is left of it, and where only a float was written with all its digits.
+        for lost in ["2026000000000000000001", "500123456789012.03", "0.123456789012345678", "1000000000000000000000.5"] {
+            assert_eq!(read(lost), format!("\"{lost}\""));
+        }
+        for float in ["0.78872335113551317", "-0.1000000000000000055511151231257827", "0.10000000000000000", "1.4999999999999999e-7"] {
+            assert!(json(float).unwrap().is_number(), "{float}");
+        }
         for wrong in ["[1234567890123456.78.9]", "[01234567890123456.78]", "[1234567890123456.78", "\"abc", "\"abc\\"] {
             assert!(json(wrong).is_err(), "{wrong}");
         }
