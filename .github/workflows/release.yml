@@ -9,6 +9,9 @@ on:
       version:
         description: Number of the version, as in Cargo.toml and CHANGELOG.md
         required: true
+      commit:
+        description: Only for a version that main has left behind, its commit in full
+        default: ""
 
 permissions: {}
 
@@ -38,22 +41,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - id: tested
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
         run: |
-          commit=$(packaging/release.sh tested)
+          # An older commit brings an older script, which would not know what this one allows.
+          cp packaging/release.sh "$RUNNER_TEMP/release.sh"
+          commit=$(packaging/release.sh tested "$COMMIT")
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "Version $VERSION from commit $commit" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ steps.tested.outputs.commit }}
+          fetch-depth: 0
       - id: begin
         env:
           GH_TOKEN: ${{ github.token }}
+          JSSDB_ROOT: ${{ github.workspace }}
         run: |
-          id=$(packaging/release.sh begin "$VERSION")
+          id=$(bash "$RUNNER_TEMP/release.sh" begin "$VERSION")
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
   linux:
