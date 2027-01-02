@@ -7,11 +7,14 @@ programme=/opt/jssdb # every version in a folder of its own; `aktuell` and `vorh
 daten=/var/lib/jssdb
 sicherungen=/var/backups/jssdb
 einstellungen=/etc/jssdb
-unit=/etc/systemd/system/jssdb@.service
+units=/etc/systemd/system
+unit=$units/jssdb@.service
 konto=jssdb
+zettel=/var/lib/jssdb-update # where a project asks for an update; only `anfrage` in it belongs to the account
 laufend=() # projects to start again at the end, whatever happens
 angehalten=$programme/angehalten # the same as a file, for the case that this script is killed
 schlecht=
+ordner= ergebnis= letzter_fehler= # of an update, for what the page shows at its end
 hier=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 
 hilfe() {
@@ -19,6 +22,9 @@ hilfe() {
 jssdb-server richtet JSSDB auf einem Linux-Server als Dienst ein. Alles als root.
 
   ./jssdb-server installieren           aus dem entpackten Archiv: installieren oder aktualisieren
+  jssdb-server update [ORDNER]          die neueste veröffentlichte Version holen, prüfen und einspielen; mit ORDNER
+                                        die, deren Archiv und SHA256SUMS dort liegen
+  jssdb-server update-im-browser an|aus erlauben, dass Leute mit der Rolle 'alles' das in der Verwaltung auslösen
   jssdb-server projekt NAME             ein Projekt anlegen und starten, erreichbar nur auf diesem Rechner
   jssdb-server stand                    Version und Projekte zeigen
   jssdb-server zurueck [--mit-daten]    zur Version vor dem letzten Update; mit --mit-daten auch zu den
@@ -33,6 +39,7 @@ ENDE
 
 sag() { printf '%s\n' "$*"; }
 fehler() {
+  letzter_fehler="Fehler: $*"
   printf 'Fehler: %s\n' "$*" >&2
   exit 1
 }
@@ -114,6 +121,12 @@ unterbrochene_starten() {
 # Make the version that `aktuell` points at the one that the service starts.
 einrichten() {
   install -m 644 "$programme/aktuell/jssdb@.service" "$unit"
+  if [[ -e $programme/aktuell/jssdb-update.path ]]; then
+    install -m 644 "$programme/aktuell"/jssdb-update.{path,service} "$units/"
+    install -d -m 755 "$zettel"
+    # All that a project can do there is leave a file. The folder above it belongs to root, so it stays a folder.
+    install -d -o "$konto" -g "$konto" -m 700 "$zettel/anfrage"
+  fi
   mkdir -p /usr/local/bin /usr/local/sbin
   ln -sfn "$programme/aktuell/bin/jssdb" /usr/local/bin/jssdb
   ln -sfn "$programme/aktuell/jssdb-server" /usr/local/sbin/jssdb-server
@@ -202,6 +215,90 @@ installieren() {
   done
   sag "Aktualisiert: $neu"
   sag "Zurück zu $alt: jssdb-server zurueck"
+}
+
+# What the page shows about an update. The platform can only read it.
+melde() { # laeuft, fertig or fehler; TEXT
+  [[ -d $zettel ]] || return 0
+  printf '%s\n%s\n%s\n' "$1" "$(date +%s)" "${2:-}" > "$zettel/stand.neu" && mv -T "$zettel/stand.neu" "$zettel/stand"
+}
+
+# Fetch the newest version and let it install itself. With --auf-anfrage for a project, which has a say in nothing but
+# the moment: where the version comes from and whether it is newer is decided here.
+update() { # [--auf-anfrage] [FOLDER]
+  local quelle archiv name neu jetzt
+  [[ -L $programme/aktuell ]] || fehler "JSSDB ist nicht installiert"
+  if [[ ${1:-} == --auf-anfrage ]]; then
+    shift
+    # First of all, or the same note would start this again and again.
+    als_konto rm -rf "$zettel/anfrage/neu"
+    [[ -e $zettel/erlaubt ]] || fehler "Updates aus dem Browser sind nicht erlaubt"
+  fi
+  quelle=${1:-}
+  exec 8> /run/jssdb-update.lock
+  flock -n 8 || fehler "Ein Update läuft gerade"
+  trap 'update_ende $?' EXIT
+  melde laeuft
+  # Beside the versions, because programs may not start everywhere. Names with a dot are no versions.
+  rm -rf "$programme"/.update.*
+  ordner=$(mktemp -d "$programme/.update.XXXXXX")
+  {
+    if [[ -n $quelle ]]; then
+      cp "$quelle/SHA256SUMS" "$quelle"/jssdb-server-*-linux-x86_64.tar.gz "$ordner/"
+    else
+      "$programme/aktuell/bin/jssdb" app neue-version "$ordner"
+    fi
+  } > "$ordner/meldung" 2>&1 || fehler "$(cat "$ordner/meldung")"
+  cat "$ordner/meldung"
+  archiv=$(cd "$ordner" && ls -- *.tar.gz 2> /dev/null) || true
+  if [[ -z $archiv ]]; then
+    ergebnis=$(cat "$ordner/meldung")
+    return
+  fi
+  [[ $archiv =~ ^jssdb-server-([0-9.]+)-linux-x86_64[.]tar[.]gz$ ]] || fehler "In $quelle liegt nicht genau ein Archiv wie jssdb-server-0.3.0-linux-x86_64.tar.gz"
+  neu=${BASH_REMATCH[1]}
+  (cd "$ordner" && grep -E "^[0-9a-f]{64}  ${archiv//./[.]}\$" SHA256SUMS | sha256sum --quiet --strict -c) > "$ordner/meldung" 2>&1 ||
+    fehler "$archiv passt nicht zu seiner Prüfsumme. Nichts ist geändert"
+  jetzt=$("$programme/aktuell/bin/jssdb" version | sed -nE 's/^jssdb ([0-9.]+) .*/\1/p')
+  if [[ $neu == "$jetzt" || $(printf '%s\n' "$neu" "$jetzt" | sort -V | tail -n 1) != "$neu" ]]; then
+    fehler "$neu ist nicht neuer als $jetzt. Nichts ist geändert"
+  fi
+  mkdir "$ordner/neu"
+  tar -xzf "$ordner/$archiv" --no-same-owner -C "$ordner/neu"
+  name=$(ls "$ordner/neu")
+  [[ $name =~ ^jssdb-server-"$neu"-[0-9a-f]+-linux-x86_64$ ]] || fehler "Das Archiv enthält nicht, was sein Name sagt. Nichts ist geändert"
+  # Not behind `if`, so that nothing is switched off; the new script is a process of its own.
+  "$ordner/neu/$name/jssdb-server" installieren 8>&- 2>&1 | tee "$ordner/meldung"
+  ergebnis=$(grep '^Aktualisiert' "$ordner/meldung")
+}
+update_ende() { # CODE
+  trap - EXIT
+  if [[ $1 == 0 ]]; then
+    melde fertig "$ergebnis"
+  else
+    # The lines that begin with spaces are the output of a project, which is for the journal.
+    melde fehler "${letzter_fehler:-$(grep -v '^ ' "$ordner/meldung" | tail -n 4)}"
+  fi
+  [[ -z $ordner ]] || rm -rf "$ordner"
+}
+
+update-im-browser() { # an or aus
+  [[ -L $programme/aktuell && -d $zettel ]] || fehler "JSSDB ist nicht installiert"
+  case ${1:-} in
+    an)
+      als_konto rm -rf "$zettel/anfrage/neu"
+      : > "$zettel/erlaubt"
+      systemctl enable -q --now jssdb-update.path
+      sag "Wer in einem Projekt auf diesem Server die Rolle 'alles' hat, kann jetzt unter Verwaltung, Zustand die neueste
+veröffentlichte Version einspielen. Das hält kurz alle Projekte an. Abschalten: jssdb-server update-im-browser aus"
+      ;;
+    aus)
+      rm -f "$zettel/erlaubt"
+      systemctl disable -q --now jssdb-update.path
+      sag "Updates gehen nur noch auf dem Server"
+      ;;
+    *) fehler "Aufruf: jssdb-server update-im-browser an|aus" ;;
+  esac
 }
 
 # Whether the version can open the database of a project. Another format is refused at once; reading on is not needed.
@@ -406,6 +503,7 @@ stand() {
   [[ -L $programme/aktuell ]] || fehler "JSSDB ist nicht installiert"
   "$programme/aktuell/bin/jssdb" version
   if [[ -L $programme/vorher ]]; then sag "davor: $(version_von vorher)"; fi
+  if [[ -e $zettel/erlaubt ]]; then sag "Updates aus dem Browser: erlaubt"; fi
   if [[ -e $angehalten ]]; then sag "Ein Update oder der Weg zurück läuft gerade oder wurde unterbrochen. Dann rufe den Befehl noch einmal auf"; fi
   for p in $(projekte); do
     sag "$p: $(systemctl is-active "jssdb@$p" || true), $(option "$p" --adresse 127.0.0.1):$(option "$p" --port 4080)"
@@ -418,7 +516,9 @@ entfernen() {
   for p in $(projekte) $(laufende); do systemctl disable -q --now "jssdb@$p" 2> /dev/null || true; done
   # The record of moved projects goes with the program.
   getauschte
-  rm -f "$unit"
+  systemctl disable -q --now jssdb-update.path 2> /dev/null || true
+  rm -f "$unit" "$units"/jssdb-update.{path,service}
+  rm -rf "$zettel"
   for p in /usr/local/bin/jssdb /usr/local/sbin/jssdb-server; do
     if [[ $(readlink "$p") == "$programme"/* ]]; then rm -f "$p"; fi
   done
@@ -444,6 +544,7 @@ main() {
       flock -n 9 || fehler "Ein anderer jssdb-server arbeitet gerade"
       "$befehl" "$@" 9>&-
       ;;
+    update | update-im-browser) "$befehl" "$@" ;; # the new version takes the lock itself
     stand) stand ;;
     app | check | recover | drop | sql) JSSDB_SERVER=1 als_konto "$programme/aktuell/bin/jssdb" "$befehl" "$@" ;;
     *) fehler "unbekannt: $befehl. Die Befehle zeigt: jssdb-server hilfe" ;;

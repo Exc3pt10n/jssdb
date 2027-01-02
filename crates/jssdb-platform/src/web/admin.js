@@ -2,18 +2,18 @@
 
 // The pages of the administration. app.js opens them and has what all pages share.
 
-const ADMIN = [["zustand", "Zustand"], ["nutzer", "Nutzer und Rollen"], ["sicherungen", "Sicherungen"], ["staende", "Ausgelieferte Stände"]];
+const ADMIN = [["zustand", "Zustand"], ["nutzer", "Nutzer und Rollen"], ["quellen", "Quellen"], ["nachrichten", "Nachrichten"], ["sicherungen", "Sicherungen"], ["staende", "Ausgelieferte Stände"]];
 
 /** What the page only names, because whoever takes over a session must not get at it. */
 const ON_THE_SERVER = [
   ["Wer Stände freigeben darf und was der Server annimmt", "jssdb app transport"],
   ["Firmenanmeldung und ihr Geheimnis", "jssdb app anmeldung"],
-  ["Adressen und Passwörter von Quellen", "jssdb app quelle"],
-  ["Wer Nachrichten bekommt", "jssdb app nachricht"],
+  ["Adressen von Quellen über ODBC, etwa SQL Server oder SAP HANA", "jssdb app quelle"],
   ["Geheimnis für die Überwachung", "jssdb app ueberwachung"],
   ["Sicherungen zurückholen und ausprobieren", "jssdb app wiederherstellen, jssdb app probe"],
   ["Zertifikat, Adresse und Ordner für Sicherungen", "Optionen von jssdb app starten"],
-  ["Neue Version von JSSDB", "das Setup oder das Linux-Paket"],
+  ["Ob neue Versionen aus dem Browser kommen dürfen", "jssdb-server update-im-browser"],
+  ["Zurück zur vorigen Version", "jssdb-server zurueck"],
 ];
 
 const plainCell = (text, className = "links") => el("td", { className, textContent: text });
@@ -25,7 +25,7 @@ const sized = (bytes) => `${(bytes / 2 ** 30).toLocaleString("de-DE", { maximumF
 
 /** One of the pages in `ADMIN`. */
 async function showAdmin(name, mine) {
-  const show = { zustand: adminState, nutzer: adminUsers, sicherungen: adminBackups, staende: adminShipped }[name];
+  const show = { zustand: adminState, nutzer: adminUsers, quellen: adminSources, nachrichten: adminMessages, sicherungen: adminBackups, staende: adminShipped }[name];
   if (!show) throw new Error(`Die Seite '${name}' gibt es in der Verwaltung nicht.`);
   $("aktionen").replaceChildren(el("div", { className: "reiter" }, ...ADMIN.map(([n, label]) => {
     const link = el("a", { href: address("verwaltung", n), textContent: label });
@@ -41,11 +41,34 @@ async function showAdmin(name, mine) {
   await part.refresh();
   if (mine !== turn) return;
   $("inhalt").replaceChildren(box);
-  // Users change only here, and a table must not change below somebody's hand.
-  parts = name === "nutzer" ? [] : [part];
+  // These change only here, and a table must not change below somebody's hand.
+  parts = ["nutzer", "quellen", "nachrichten"].includes(name) ? [] : [part];
 }
 
-function adminState(r) {
+/** What there is to say and do about a new version of the program. */
+function updating(r, part) {
+  const u = r.update;
+  const news = r.neuer ? [`JSSDB ${r.neuer[0]} ist da: `, el("a", { href: r.neuer[1], target: "_blank", rel: "noopener noreferrer", textContent: "Was ist neu?" })] : [];
+  const busy = ["angefordert", "laeuft"].includes(u?.zustand);
+  const out = [];
+  if (busy) {
+    out.push(el("section", { className: "karte" }, el("strong", { textContent: u.zustand === "laeuft" ? `Ein Update läuft seit ${u.zeit}.` : "Ein Update ist angefordert." }),
+      el("p", { textContent: "JSSDB holt die neue Version, sichert alle Projekte und startet neu. Währenddessen ist die Seite für ein paar Minuten nicht erreichbar. Danach melden sich alle neu an." })));
+  } else if (u?.zustand) {
+    out.push(el("p", {}, standing(u.zustand === "fertig", `Letztes Update, ${u.zeit}: `), el("span", { className: u.zustand === "fertig" ? "text" : "text fehler", textContent: u.text })));
+  }
+  if (!news.length || busy) return out;
+  if (!u?.erlaubt) {
+    return [...out, el("p", {}, ...news, u ? " Eingespielt wird sie auf dem Server. Soll das auch hier gehen, erlaubt es root dort mit: jssdb-server update-im-browser an" : " Eingespielt wird sie auf dem Server.")];
+  }
+  const start = actor(part, app.firma)("Update einspielen", "Update einspielen", () => confirmed("Update einspielen", "Einspielen", [
+    el("p", { textContent: "Eingespielt wird die neueste veröffentlichte Version. Vorher wird jedes Projekt auf diesem Server gesichert. Startet eines danach nicht, kommt die jetzige Version von selbst zurück." }),
+    quiet("Alle Projekte auf diesem Server sind ein paar Minuten nicht erreichbar. Sag den Leuten vorher Bescheid."),
+  ], null, (typed) => ask("/api/verwaltung/update", [["passwort", typed.get("passwort")]], true)));
+  return [...out, el("p", {}, ...news), el("p", {}, start)];
+}
+
+function adminState(r, part) {
   const label = { ok: "Alles in Ordnung", warnung: "Läuft, aber etwas braucht Aufmerksamkeit", fehler: "Es gibt ein ernstes Problem" }[r.stand];
   const rooms = r.platten.map(([name, free, total]) => el("tr", {}, el("th", { scope: "row", textContent: name }),
     plainCell(`${sized(free)} frei von ${sized(total)}`),
@@ -56,7 +79,7 @@ function adminState(r) {
     el("section", { className: `karte lage ${r.stand}` }, el("strong", {}, el("span", { className: `stand ${{ ok: "gut", warnung: "hinweis", fehler: "fehler" }[r.stand]}`, textContent: label })),
       ...r.probleme.map(([title, text]) => el("p", {}, el("b", { textContent: `${title}: ` }), text))),
     el("dl", { className: "fakten" }, ...facts.map(([name, value]) => el("div", {}, el("dt", { textContent: name }), el("dd", { textContent: value })))),
-    ...(r.neuer ? [el("p", {}, `JSSDB ${r.neuer[0]} ist da: `, el("a", { href: r.neuer[1], target: "_blank", rel: "noopener noreferrer", textContent: "Was ist neu?" }), " Eingespielt wird sie auf dem Server.")] : []),
+    ...updating(r, part),
     el("h3", { textContent: "Was JSSDB selbst prüft" }),
     gridOf(["Prüfung", "Zustand", "Zuletzt in Ordnung"], r.pruefungen.map(([name, fine, last]) => el("tr", {}, el("th", { scope: "row", textContent: name }),
       el("td", { className: "links" }, standing(fine, fine === null ? "noch nicht geprüft" : fine ? "in Ordnung" : "nicht in Ordnung")), plainCell(last ?? "–")))),
@@ -64,7 +87,7 @@ function adminState(r) {
     rooms.length ? gridOf(["Wofür", "Platz", "Belegt"], rooms) : quiet("Noch nicht gemessen."),
     el("h3", { textContent: "Nachrichten" }),
     ...(r.nachrichten.length ? r.nachrichten.map(([name, way, failed]) => el("p", {}, `${name}: ${way}`, failed ? el("span", { className: "fehler", textContent: ` ging zuletzt nicht: ${failed}` }) : ""))
-      : [quiet("Niemand bekommt eine Nachricht, wenn etwas nicht geht. Einrichten auf dem Server: jssdb app nachricht")]),
+      : [quiet("Niemand bekommt eine Nachricht, wenn etwas nicht geht. Das richtest du unter Nachrichten ein.")]),
     el("details", { className: "lauf" }, el("summary", { textContent: "Was sich nur auf dem Server ändern lässt" }),
       quiet("So kommt niemand daran, der nur an ein Passwort oder eine offene Seite gelangt ist."),
       gridOf(["Was", "Womit"], ON_THE_SERVER.map(([what, how]) => el("tr", {}, plainCell(what), plainCell(how))))),
@@ -99,6 +122,105 @@ async function confirmed(title, button, content, first, work) {
     }
   });
   return await modal(form, "verwalten_titel", first ?? password) ? done : undefined;
+}
+
+/** Makes buttons that do `work` and then show the page anew. What it returns has `meldung`, or is nothing if somebody has changed their mind. */
+const actor = (part, blocked) => (label, title, work) => {
+  const b = el("button", { type: "button", textContent: label, ariaLabel: title, disabled: Boolean(blocked) });
+  b.addEventListener("click", () => attempt(async () => {
+    const mine = turn;
+    const done = await work();
+    if (!done || mine !== turn) return;
+    say("");
+    await part.refresh();
+    say(done.meldung);
+  }));
+  return b;
+};
+
+const field = (label, name, more = {}, hint = "") => el("label", { className: "feldname" }, label, el(more.rows ? "textarea" : "input", { name, autocomplete: "off", spellcheck: false, ...more }), ...(hint ? [el("span", { className: "leise", textContent: hint })] : []));
+/** A secret. Browsers must neither fill in the password of this page nor remember this one for it. */
+const secretField = (label, more = {}, hint = "") => field(label, "geheimnis", { type: "password", autocomplete: "new-password", ...more }, hint);
+const tick = (label, name, checked = false) => el("label", {}, el("input", { type: "checkbox", name, value: "ja", checked }), label);
+const encryption = (open) => el("details", { open: open.offen || open.zertifikat }, el("summary", { textContent: "Verschlüsselung" }),
+  field("Zertifikat eurer eigenen Zertifizierungsstelle (PEM)", "zertifikat", { rows: 3, placeholder: "-----BEGIN CERTIFICATE-----" }, open.zertifikat ? "Bisher ist eines hinterlegt. Füg es noch einmal ein, sonst gilt danach keines." : "Nur nötig, wenn der Server kein allgemein bekanntes Zertifikat hat."),
+  tick("Ohne Verschlüsselung. Andere im Netz können dann mitlesen.", "offen", open.offen));
+
+/** Send a form of the administration. `fixed` are what was not typed. */
+const sending = (page, fixed) => (typed) => ask(`/api/verwaltung/${page}`, [...fixed, ...typed], true);
+
+const SOURCES = ["postgresql://NUTZER@SERVER:5432/DATENBANK", "influxdb:https://SERVER:8086/DATENBANK", "rest:https://SERVER/PFAD", "odata:https://NUTZER@SERVER:44300/sap/opu/odata/SAP/DIENST_SRV?sap-client=100",
+  "s3://SCHLUESSEL@SERVER/BUCKET", "azure://KONTO@KONTO.blob.core.windows.net/CONTAINER", "kafka://NUTZER@SERVER:9092", "mqtt://NUTZER@SERVER:8883"];
+
+function adminSources(r, part) {
+  const act = actor(part, r.gesperrt);
+  const form = (q, name = "") => () => {
+    const named = field("Name im Modell", "name", { required: true, value: name, readOnly: name !== "", pattern: "[a-z][a-z0-9_]*", title: "Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe" });
+    const where = field("Adresse, ohne Passwort", "adresse", { required: true, value: q?.adresse ?? "" });
+    const rest = el("fieldset", {}, el("legend", { textContent: "Nur für REST" }),
+      field("Anmeldung", "anmeldung", { value: q?.anmeldung ?? "" }, "bearer, kopfzeile NAME, parameter NAME oder oauth https://ADRESSE. Leer heißt Nutzer und Passwort."), tick("Darf senden. Nur nötig für Abfragen mit POST, etwa GraphQL.", "senden", q?.senden));
+    const input = where.querySelector("input");
+    const show = () => { rest.hidden = rest.disabled = !input.value.trim().startsWith("rest:"); };
+    input.addEventListener("input", show);
+    show();
+    return confirmed(q ? `Quelle ${name} ändern` : "Quelle einrichten", "Ausprobieren und speichern", [named, where,
+      el("details", {}, el("summary", { textContent: "Beispiele für Adressen" }), el("pre", { textContent: SOURCES.join("\n") }), quiet("SQL Server, SAP HANA, Oracle und andere über ODBC richtest du auf dem Server ein: jssdb app quelle")),
+      secretField("Passwort oder Geheimnis der Quelle", {}, q?.geheimnis ? "Gib es noch einmal ein. Das bisherige geht nie an eine geänderte Adresse." : "Leer, wenn die Quelle keines braucht."), encryption(q ?? {}), rest,
+      quiet("Gespeichert wird erst, wenn die Quelle antwortet.")], name ? input : named.querySelector("input"), sending("quellen", [["aktion", "einrichten"], ["gesehen", q?.gesehen ?? ""]]));
+  };
+  const row = (q) => {
+    const fixed = (action) => [["name", q.name], ["aktion", action], ["gesehen", q.gesehen]];
+    return el("tr", {}, el("th", { scope: "row", textContent: q.name }), el("td", { className: "links text" }, q.gezeigt, quiet(q.geheimnis ? "mit Passwort" : "ohne Passwort")),
+      plainCell(q.tabellen.join(", ") || "keine", "links text"),
+      el("td", { className: "links" }, el("div", { className: "knopfreihe" },
+        act("Testen", `${q.name} testen`, () => confirmed(`${q.name} testen`, "Testen", [quiet("JSSDB meldet sich bei der Quelle an. Geladen wird nichts.")], null, sending("quellen", fixed("testen")))),
+        act("Neues Passwort", `Neues Passwort für ${q.name}`, () => {
+          const secret = secretField("Neues Passwort oder Geheimnis der Quelle", { required: true });
+          return confirmed(`Neues Passwort für ${q.name}`, "Ausprobieren und speichern", [quiet(`Für ${q.gezeigt}`), secret], secret.querySelector("input"), sending("quellen", fixed("passwort")));
+        }),
+        ...(q.nur_server ? [] : [act("Ändern", `${q.name} ändern`, form(q, q.name))]),
+        act("Löschen", `${q.name} löschen`, () => confirmed(`${q.name} löschen?`, "Löschen", [quiet(`Geladene Daten bleiben.${q.tabellen.length ? ` Aber jeder Lauf scheitert dann, weil diese Tabellen daraus laden: ${q.tabellen.join(", ")}` : ""}`)], null, sending("quellen", fixed("loeschen")))))));
+  };
+  return [
+    ...(r.gesperrt ? [el("p", { textContent: `${r.gesperrt}.` })] : []),
+    ...r.fehlen.map(([name, tables]) => el("section", { className: "karte" }, el("strong", { textContent: `Die Quelle '${name}' fehlt auf diesem Server.` }),
+      el("p", { textContent: `Ohne sie scheitert jeder Lauf. Gebraucht wird sie für ${tables.join(", ")}.` }), act("Einrichten", `${name} einrichten`, form(null, name)))),
+    r.quellen.length ? gridOf(["Name", "Adresse", "Tabellen", ""], r.quellen.map(row)) : quiet("Noch ist keine Quelle eingerichtet."),
+    el("p", {}, act("Quelle einrichten", "Quelle einrichten", form(null))),
+    quiet("Passwörter zeigt JSSDB nirgends, auch hier nicht. Welche Daten es aus einer Quelle holt, steht im Modell. Das änderst du mit AICA auf dem PC."),
+  ];
+}
+
+function adminMessages(r, part) {
+  const act = actor(part, r.gesperrt);
+  const receivers = (value) => field("An, mehrere mit Komma", "an", { required: true, value });
+  const form = (w, teams) => () => {
+    const named = field("Name", "name", { required: true, value: w?.name ?? "", readOnly: Boolean(w), pattern: "[a-z][a-z0-9_]*", title: "Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe" }, w ? "" : "Zum Beispiel it oder betrieb.");
+    const m = w?.mail;
+    const content = teams ? [named, secretField("Adresse des Webhooks", { required: true }, "Du bekommst sie in Teams, wenn du für den Kanal einen Workflow anlegst, der Webhooks annimmt. Wer sie kennt, kann in den Kanal schreiben, deshalb zeigt JSSDB sie nicht mehr an.")]
+      : [named, field("Mailserver", "adresse", { required: true, value: m?.adresse ?? "", placeholder: "smtp://NUTZER@SERVER:587" }, "Mit smtps:// für Port 465. Ohne NUTZER@, wenn der Server keine Anmeldung will."), secretField("Passwort am Mailserver"),
+        field("Von", "von", { required: true, value: m?.von ?? "" }), receivers(m?.an ?? ""), encryption(m ?? {})];
+    return confirmed(w ? `Nachrichten ${w.name} ändern` : teams ? "Kanal in Teams einrichten" : "Mail einrichten", "Probe schicken und speichern", [...content, quiet("Gespeichert wird erst, wenn die Probe abgeschickt ist.")],
+      (w ? content[1] : named).querySelector("input"), sending("nachrichten", [["aktion", "einrichten"], ["art", teams ? "teams" : "mail"], ["gesehen", w?.gesehen ?? ""]]));
+  };
+  const row = (w) => {
+    const fixed = (action) => [["name", w.name], ["aktion", action], ["gesehen", w.gesehen]];
+    return el("tr", {}, el("th", { scope: "row", textContent: w.name }), el("td", { className: "links text" }, w.gezeigt, w.fehler ? el("p", { className: "fehler", textContent: `ging zuletzt nicht: ${w.fehler}` }) : ""),
+      el("td", { className: "links" }, el("div", { className: "knopfreihe" },
+        act("Probe", `Probe an ${w.name}`, () => confirmed(`Probe an ${w.name}`, "Schicken", [], null, sending("nachrichten", fixed("testen")))),
+        ...(w.mail ? [act("Empfänger", `Empfänger von ${w.name}`, () => {
+          const to = receivers(w.mail.an);
+          return confirmed(`Empfänger von ${w.name}`, "Probe schicken und speichern", [to], to.querySelector("input"), sending("nachrichten", fixed("empfaenger")));
+        })] : []),
+        act("Ändern", `${w.name} ändern`, form(w, !w.mail)),
+        act("Löschen", `${w.name} löschen`, () => confirmed(`${w.name} löschen?`, "Löschen", [quiet("Dort kommt dann keine Nachricht mehr an. Das erfährt, wer sie bisher bekam.")], null, sending("nachrichten", fixed("loeschen")))))));
+  };
+  return [
+    ...(r.gesperrt ? [el("p", { textContent: `${r.gesperrt}.` })] : []),
+    quiet("Hier meldet sich JSSDB, wenn Daten nicht wie geplant laden, eine Sicherung fehlt, die Platte voll wird oder das Zertifikat abläuft."),
+    r.wege.length ? gridOf(["Name", "Wohin", ""], r.wege.map(row)) : el("p", { className: "fehler", textContent: "Noch bekommt niemand eine Nachricht, wenn etwas nicht geht." }),
+    el("p", { className: "knopfreihe" }, act("Mail einrichten", "Mail einrichten", form(null, false)), act("Kanal in Teams einrichten", "Kanal in Teams einrichten", form(null, true))),
+  ];
 }
 
 /** Show a new password, which nobody can see again. */

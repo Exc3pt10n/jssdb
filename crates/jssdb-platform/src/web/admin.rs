@@ -1,9 +1,10 @@
 //! The administration in the browser: who may do what, how the server is, its backups, and which
 //! models came here. All of it is only for people with the role `alles` who have signed in.
 //!
-//! Whoever takes over such a session gets no further with it: each change of users needs the
-//! password once more. What could undo the protection of the server itself can be changed only on
-//! the server: who may release models, secrets, certificates, the company sign-in, and restoring.
+//! Whoever takes over such a session gets no further with it: each change needs the password once
+//! more. What could undo the protection of the server itself can be changed only on the server: who
+//! may release models, certificates, the company sign-in, and restoring. For sources, messages and
+//! updates see `settings`.
 
 use super::{App, BACKUP_EVERY, Failure, Person, Tried, Web, damaged, forbidden, needed, wrong};
 use crate::access::EVERYTHING;
@@ -21,6 +22,7 @@ use crate::transport::Transport;
 use crate::users::{User, WRONG, guarded, user_name};
 use crate::watch;
 use jssdb_storage::Database;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -55,12 +57,20 @@ fn name_of(key: &str) -> &str {
     }
 }
 
-fn texts<S: AsRef<str>>(all: impl IntoIterator<Item = S>) -> String {
+pub(super) fn texts<S: AsRef<str>>(all: impl IntoIterator<Item = S>) -> String {
     list(all.into_iter().map(|t| text(t.as_ref())))
 }
 
-fn maybe(t: Option<String>) -> String {
+pub(super) fn maybe(t: Option<String>) -> String {
     t.map_or("null".into(), |t| text(&t))
+}
+
+/// An error if somebody has lost their rights since they gave the password with the hash `own`.
+pub(super) fn still(users: &BTreeMap<String, User>, name: &str, own: &str) -> Result<(), String> {
+    match users.get(name).is_some_and(|u| u.hash == own && u.roles.iter().any(|r| r == EVERYTHING)) {
+        true => Ok(()),
+        false => Err("deine Rechte haben sich inzwischen geändert. Melde dich neu an".into()),
+    }
 }
 
 /// When something was last done, and what went wrong since.
@@ -154,6 +164,11 @@ impl Web {
             ("POST", "nutzer") => self.manage_user(r, &person),
             ("GET", "sicherungen") => Ok(self.list_backups()),
             ("GET", "staende") => self.list_shipped(),
+            ("GET", "quellen") => self.list_sources(&person),
+            ("POST", "quellen") => self.manage_source(r, &person),
+            ("GET", "nachrichten") => self.list_messages(&person),
+            ("POST", "nachrichten") => self.manage_message(r, &person),
+            ("POST", "update") => self.ask_for_update(r, &person),
             _ => Err(("404 Not Found", super::UNKNOWN.into())),
         }
     }
@@ -163,7 +178,7 @@ impl Web {
         let now = now();
         let wrong: Vec<String> = self.watch.all(now).into_iter().map(|t| t.text).collect();
         let points = self.points.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        crate::build::checksum(format!("{} {wrong:?} {:?} {points:?}", now / 60_000_000, *self.backup()).as_bytes())
+        crate::build::checksum(format!("{} {wrong:?} {:?} {points:?} {}", now / 60_000_000, *self.backup(), self.show_update()).as_bytes())
     }
 
     /// How the server is. Asks nothing that waits for the tables, because they may be what hangs.
@@ -179,10 +194,10 @@ impl Web {
         let checks = checks.iter().map(|(key, fine, last)| list([text(name_of(key)), fine.to_string(), maybe(last.map(show_time))])).chain(waiting);
         let room = |(key, room): (&&str, &watch::Room)| list([text(name_of(key)), room.free.to_string(), room.total.to_string()]);
         let until = self.tls.as_ref().and_then(Tls::validity).map(|v| show_time(v.until));
-        format!("{{\"zustand\":{},\"stand\":{},\"probleme\":{},\"pruefungen\":{},\"platten\":{},\"version\":{},\"neuer\":{},\"start\":{},\"verschluesselt\":{},\"zertifikat\":{},\"angemeldet\":{},\"nachrichten\":{}}}",
+        format!("{{\"zustand\":{},\"stand\":{},\"probleme\":{},\"pruefungen\":{},\"platten\":{},\"version\":{},\"neuer\":{},\"start\":{},\"verschluesselt\":{},\"zertifikat\":{},\"angemeldet\":{},\"nachrichten\":{},\"update\":{}}}",
             text(&self.administration_state()), text(self.watch.health(now).name()), list(wrong), list(checks), list(self.watch.rooms().iter().map(room)),
             text(env!("CARGO_PKG_VERSION")), newer().map_or("null".into(), |(n, page)| texts([n, page])), text(&show_time(self.start)),
-            self.tls.is_some(), maybe(until), self.sessions.people(), list(self.told().iter().map(|(name, way, failed)| texts([name, way, failed]))))
+            self.tls.is_some(), maybe(until), self.sessions.people(), list(self.told().iter().map(|(name, way, failed)| texts([name, way, failed]))), self.show_update())
     }
 
     fn list_users(&self, me: &Person) -> Result<String, Failure> {
@@ -217,6 +232,20 @@ impl Web {
         }
     }
 
+    /// Whether it is still them who sits there. Returns the hash of their password, for `still`. `undone` is what does not happen otherwise.
+    pub(super) fn confirmed(&self, r: &Request, me: &Person, undone: &str) -> Result<String, Failure> {
+        let users = self.users.read().map_err(wrong)?.unwrap_or_default();
+        self.sessions.confirm(&users, &me.name, needed(r, "passwort")?).map_err(|e| {
+            if e != WRONG {
+                return wrong(e);
+            }
+            // Somebody else may sit there now.
+            let dir = self.root.join("zugang");
+            let noted = guarded(&dir, || note(&dir, &me.name, "rechte", &format!("Falsches Passwort in der Verwaltung, {undone}")));
+            noted.err().map_or(wrong("dein Passwort stimmt nicht".into()), wrong)
+        })
+    }
+
     /// Create, change or delete a user. Returns a new password if there is one.
     fn manage_user(&self, r: &Request, me: &Person) -> Result<String, Failure> {
         if let Some(why) = self.may_not_manage(me) {
@@ -238,23 +267,12 @@ impl Web {
             "passwort" | "loeschen" => {}
             _ => return Err(wrong(format!("die Aktion '{action}' gibt es nicht"))),
         }
-        let users = self.users.read().map_err(wrong)?.unwrap_or_default();
-        let own = self.sessions.confirm(&users, &me.name, needed(r, "passwort")?).map_err(|e| {
-            if e != WRONG {
-                return wrong(e);
-            }
-            // Somebody else may sit there now.
-            let dir = self.root.join("zugang");
-            let noted = guarded(&dir, || note(&dir, &me.name, "rechte", &format!("Falsches Passwort in der Verwaltung, Nutzer '{name}' ist nicht geändert")));
-            noted.err().map_or(wrong("dein Passwort stimmt nicht".into()), wrong)
-        })?;
+        let own = self.confirmed(r, me, &format!("Nutzer '{name}' ist nicht geändert"))?;
         let made = if matches!(action, "anlegen" | "passwort") { Some(self.sessions.make_password().map_err(wrong)?) } else { None };
         // Everything is checked with the files locked, because others can change them at the same time, also on the server.
         self.users.change(&me.name, |users| {
             // Whoever changes something stays, so there is always an administrator left.
-            if users.get(&me.name).is_none_or(|u| u.hash != own || !u.roles.iter().any(|r| r == EVERYTHING)) {
-                return Err("deine Rechte haben sich inzwischen geändert. Melde dich neu an".into());
-            }
+            still(users, &me.name, &own)?;
             if name == me.name {
                 return Err("dich selbst kannst du hier nicht ändern. Das macht jemand anderes mit der Rolle 'alles'. Dein Passwort änderst du unter 'Passwort ändern'".into());
             }

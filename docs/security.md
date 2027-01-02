@@ -57,7 +57,11 @@ After 15 minutes without a wrong one all is forgotten. A browser knows who has s
 - **No end after idle time,** because open pages ask for news all the time. Let computers lock their screens.
 - Everybody can have any number of sessions. There is no list of them. `jssdb app nutzer PROJECT NAME --neues-passwort` ends all of a person.
 
-**Managing users in the browser** needs the password again for each change, so a session alone is not enough. [The rules](platform.md#the-administration-in-the-browser) keep one administrator, and keep one person from becoming two where models are released. Secrets, certificates, releasers and restoring stay on the command line.
+**Managing users in the browser** needs the password again for each change, so a session alone is not enough. [The rules](platform.md#the-administration-in-the-browser) keep one administrator, and keep one person from becoming two where models are released. Certificates, releasers, the company sign-in and restoring stay on the command line.
+
+**Secrets of sources and messages** can be set there and are never shown. A stored one is not sent to a new address.
+
+**Updates from the browser** are off until root allows them. The platform has no rights for them: it can only leave an empty note, and a service of root then fetches the newest published version from a fixed address on GitHub, never an older one. What is installed cannot be chosen in the browser. Its checksum comes from the same place as the file, and **releases are not signed**, so this is as safe as the GitHub account that publishes JSSDB. Who does not want to rely on that leaves it off.
 
 ## Browsers
 

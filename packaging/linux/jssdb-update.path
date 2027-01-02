@@ -1,0 +1,9 @@
+# Von jssdb-server installiert. An und aus: jssdb-server update-im-browser an|aus
+[Unit]
+Description=JSSDB, watch for an update that somebody asks for in the browser
+
+[Path]
+PathExists=/var/lib/jssdb-update/anfrage/neu
+
+[Install]
+WantedBy=multi-user.target

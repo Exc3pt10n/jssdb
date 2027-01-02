@@ -234,7 +234,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 8.3.2 | 3 | partly | Local users at once *Tested.*, those of a company after `pruefung_minuten`. A changed file of a role counts from the next run on. |
 | 8.3.3 | 3 | yes | Rows and figures are limited by the rights of the person who asks. Sources are read with their own account, by runs and not for a person. |
 | 8.4.1 | 2 | n/a | One project, one company. |
-| 8.4.2 | 3 | operator | In the browser an administrator can change users, with the password again each time. Everything else is on the command line of the server. Protect its SSH, and let only your network reach the page. |
+| 8.4.2 | 3 | operator | In the browser an administrator can change users, sources and messages, and ask for an update if root allows it, with the password again each time. Everything else is on the command line of the server. Protect its SSH, and let only your network reach the page. |
 
 ## 9 Self-contained Tokens
 

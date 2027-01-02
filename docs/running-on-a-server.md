@@ -83,13 +83,15 @@ The other way round, developers can fetch [test data](platform.md#test-data-from
 
 What an update keeps, and what the numbers mean, is promised [in the handbook](handbuch/versionen.md) (German). Changes are listed in the [change log](../CHANGELOG.md). The page tells people with the role `alles` [when a newer version is out](platform.md#when-a-newer-version-is-out); `--ohne-versionshinweis` in `OPTIONEN` of `/etc/jssdb/verkauf.conf` switches that off.
 
-Unpack the new archive and run the same command as for the first time:
-
 ```sh
-./jssdb-server installieren
+jssdb-server update
 ```
 
-It stops the projects, makes a backup of each, switches to the new version and starts them again. If a backup fails, nothing is changed. If a project does not start with the new version, the old one comes back by itself.
+It fetches the newest published version from GitHub, checks it against `SHA256SUMS`, and installs it. On a server without internet, unpack the new archive and run the same command as for the first time, `./jssdb-server installieren`.
+
+**From the browser:** `jssdb-server update-im-browser an` lets people with the role `alles` start the same under **Verwaltung**, **Zustand**; `aus` takes it back. It is off at first. The platform gets no rights for it: it leaves a note in `/var/lib/jssdb-update/anfrage`, and the service `jssdb-update`, which runs as root, does the rest and takes nothing from the note but the wish. The update is for all projects of the server, whichever asked. `journalctl -u jssdb-update` shows what it did. [What this relies on](security.md#sessions).
+
+Each way stops the projects, makes a backup of each, switches to the new version and starts them again. If a backup fails, nothing is changed. If a project does not start with the new version, the old one comes back by itself.
 
 - **What people notice:** the page does not answer for this time, mostly as long as the backups take, and everybody has to sign in again. Whatever was confirmed is stored. An entry whose answer did not come may or may not be; the page shows it after signing in.
 - **The way back** is `jssdb-server zurueck`. It keeps all entries. If the new version has stored the data in a format that the old one cannot read, it says so and changes nothing. Then `jssdb-server zurueck --mit-daten` also brings back the backups from before the update, for all projects or for none. It first says what would be missing, and does it with `--ja`. Entries made since the update are not in the backups, but stay in the folder `verkauf.neuer-stand-DATE` beside the project. It does not work for a project whose folder is a disk of its own, because the folder has to be renamed.

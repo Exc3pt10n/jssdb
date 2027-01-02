@@ -3,11 +3,14 @@
 
 use crate::access::EVERYTHING;
 use crate::company::{self, Company};
-use crate::connect::{Sources, Trust};
-use crate::model::{Kind, Project};
+use crate::cloud::{Cloud, is_cloud};
+use crate::connect::{Access, Sources, Trust, check_address, connect};
+use crate::log;
+use crate::model::{Kind, Project, is_name};
 use crate::notify::Ways;
 use crate::openid::{is_guid, is_page};
 use crate::protocol::lines;
+use crate::stream::{self, is_stream};
 use crate::transport::Transport;
 use crate::users::{Users, guarded, write_private};
 use crate::yaml::quote;
@@ -294,6 +297,45 @@ impl Answers {
             write_private(&dir, company::FILE, &format!("# Geschrieben von 'jssdb app anmeldung --einrichten'. Hier darfst du ändern.\n{}", self.text))
         })
     }
+}
+
+/// Whether a source can be meant like this, before anybody is asked for a password.
+pub fn check_source(name: &str, a: &Access) -> Result<(), String> {
+    if (a.sign.is_some() || a.sends) && !a.address.starts_with(crate::rest::PREFIX) {
+        return Err("--anmeldung und --darf-senden gehören nur zu Adressen, die mit rest: beginnen".into());
+    }
+    if !is_name(name) {
+        return Err(format!("'{name}' geht nicht als Name: nur Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
+    }
+    check_address(&a.address)
+}
+
+/// Sign in at a source and say what can be read there. Changes nothing.
+pub fn try_source(project: &Path, name: &str, a: &Access) -> Result<String, String> {
+    if is_cloud(&a.address) {
+        return Cloud::connect(a)?.check().map(|()| "Dateien lassen sich auflisten".into());
+    }
+    if is_stream(&a.address) {
+        return stream::connect(a, project, name)?.check();
+    }
+    Ok(format!("{} Tabellen sind lesbar", connect(a)?.tables()?.len()))
+}
+
+/// A source that is forgotten must not go on keeping its log for us. If it cannot be told, it is forgotten all the same.
+/// Returns what people should know about it.
+pub fn let_go_of_log(project: &Path, name: &str) -> Result<Option<String>, String> {
+    let Some(access) = Sources::of(project).read()?.remove(name) else { return Ok(None) };
+    let place = log::name_there(project, name, true)?;
+    // Without a name of our own, no log was ever read.
+    if !project.join("zugang").join(log::FILE).exists() {
+        return Ok(None);
+    }
+    Ok(match log::end(&access, &place) {
+        Ok(false) => None,
+        Ok(true) => Some("Die Datenbank hebt ihr Log nicht länger für JSSDB auf".into()),
+        Err(e) => Some(format!("Achtung: Falls JSSDB Änderungen aus dem Log dieser Datenbank las, hebt sie es weiter auf, bis ihre Platte voll ist. Abmelden ging nicht: {e}. \
+            Ein Verwalter der Datenbank führt dort aus: SELECT pg_drop_replication_slot('{place}');")),
+    })
 }
 
 #[cfg(test)]

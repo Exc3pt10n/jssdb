@@ -43,8 +43,10 @@ class Platform:
                         "-addext", "subjectAltName=DNS:jssdb.test", "-keyout", folder / "key.pem", "-out", folder / "cert.pem"], check=True, capture_output=True)
         self.tls = ssl.create_default_context(cafile=folder / "cert.pem")
         self.log = open(folder / "log", "w")
+        (folder / "update" / "anfrage").mkdir(parents=True)
+        (folder / "update" / "erlaubt").touch()
         self.server = subprocess.Popen([BINARY, "app", "starten", self.project, "--port", "0", "--zertifikat", folder / "cert.pem", "--schluessel", folder / "key.pem"],
-                                       stdout=subprocess.PIPE, stderr=self.log, text=True)
+                                       stdout=subprocess.PIPE, stderr=self.log, text=True, env={**os.environ, "JSSDB_UPDATE": str(folder / "update")})
         self.port = int(re.search(r"https://[^:/\s]+:(\d+)", self.server.stdout.readline())[1])
         self.host = f"jssdb.test:{self.port}"
 
@@ -158,9 +160,9 @@ def sign_in(p):
 
 
 READ = ["/api/app", "/api/zustand?bericht=regionen", "/api/bericht?name=regionen", "/api/gesamt?name=regionen", "/api/werte?name=regionen&merkmal=region", "/api/export?name=regionen&format=csv",
-        "/api/planung?name=umsatzplan&version=plan", "/api/vorlage?name=umsatzplan&version=plan", "/api/protokoll", "/api/laeufe", "/api/aussortiert.xlsx?tabelle=umsatz_roh", "/api/lieferungen", "/api/verwaltung/zustand", "/api/verwaltung/nutzer", "/api/verwaltung/sicherungen", "/api/verwaltung/staende", "/metrics", "/api/gibtesnicht"]
+        "/api/planung?name=umsatzplan&version=plan", "/api/vorlage?name=umsatzplan&version=plan", "/api/protokoll", "/api/laeufe", "/api/aussortiert.xlsx?tabelle=umsatz_roh", "/api/lieferungen", "/api/verwaltung/zustand", "/api/verwaltung/nutzer", "/api/verwaltung/sicherungen", "/api/verwaltung/staende", "/api/verwaltung/quellen", "/api/verwaltung/nachrichten", "/metrics", "/api/gibtesnicht"]
 CHANGE = ["/api/planung", "/api/rueckgaengig", "/api/sperren", "/api/kommentar", "/api/freigabe", "/api/uebernehmen", "/api/funktion", "/api/einlesen", "/api/veroeffentlichen", "/api/verwerfen",
-          "/api/ausfuehren", "/api/ausliefern", "/api/stand", "/api/hochladen", "/api/lieferung", "/api/testdaten", "/api/passwort", "/api/person", "/api/verwaltung/nutzer"]
+          "/api/ausfuehren", "/api/ausliefern", "/api/stand", "/api/hochladen", "/api/lieferung", "/api/testdaten", "/api/passwort", "/api/person", "/api/verwaltung/nutzer", "/api/verwaltung/quellen", "/api/verwaltung/nachrichten", "/api/verwaltung/update"]
 
 
 def rights(p, s):
@@ -172,7 +174,8 @@ def rights(p, s):
         ("nora", "change a planning that she may only see", "POST", "/api/planung", full), ("lea", "change what she approves", "POST", "/api/planung", full),
         ("bo", "see a planning", "GET", "/api/planung?name=umsatzplan&version=plan", ""), ("bo", "see a report", "GET", "/api/bericht?name=regionen", ""),
         ("bo", "save a report", "GET", "/api/export?name=regionen&format=csv", ""), ("anna", "see the log", "GET", "/api/protokoll", ""), ("anna", "see the numbers of the platform", "GET", "/metrics", ""), ("nora", "see them", "GET", "/metrics", ""), ("anna", "see load runs", "GET", "/api/laeufe", ""),
-        ("anna", "see rows that were set aside", "GET", "/api/aussortiert.xlsx?tabelle=umsatz_roh", ""), ("lea", "see the administration", "GET", "/api/verwaltung/nutzer", ""), ("anna", "see the state of the server", "GET", "/api/verwaltung/zustand", ""),
+        ("anna", "see rows that were set aside", "GET", "/api/aussortiert.xlsx?tabelle=umsatz_roh", ""), ("lea", "see the administration", "GET", "/api/verwaltung/nutzer", ""), ("anna", "see the sources", "GET", "/api/verwaltung/quellen", ""), ("lea", "see who gets messages", "GET", "/api/verwaltung/nachrichten", ""),
+        ("anna", "delete a source", "POST", "/api/verwaltung/quellen", {"aktion": "loeschen", "name": "x", "gesehen": "", "passwort": p.passwords["anna"]}), ("anna", "start an update", "POST", "/api/verwaltung/update", {"passwort": p.passwords["anna"]}), ("anna", "see the state of the server", "GET", "/api/verwaltung/zustand", ""),
         ("anna", "make herself an administrator", "POST", "/api/verwaltung/nutzer", {"aktion": "rollen", "name": "anna", "rolle": "alles", "vorher": "planer", "passwort": p.passwords["anna"]}), ("anna", "look for a person", "POST", "/api/person", {"wer": "nutzer=lea", "tun": "auskunft"}), ("anna", "load", "POST", "/api/ausfuehren", ""), ("anna", "ship a model", "POST", "/api/ausliefern", ""), ("anna", "see what can be released", "POST", "/api/stand", ""),
         ("anna", "fetch test data", "POST", "/api/testdaten", ""), ("anna", "approve", "POST", "/api/freigabe", {**cell, "schritt": "freigegeben", "bemerkung": ""}), ("anna", "lock", "POST", "/api/sperren", {**cell, "sperren": "ja"}),
         ("bo", "send a file for another table", "POST", "/api/hochladen?tabelle=produkte_roh&name=produkte.csv&groesse=5", ""), ("bo", "send a file to any place", "POST", "/api/hochladen?ziel=rollen/x.yaml&groesse=5", ""),
@@ -186,6 +189,23 @@ def rights(p, s):
         check("7.5.3", f"a session of an administrator alone makes no user, {what}", status == 400, (status, answer))
     status, _, answer = p.ask("POST", "/api/verwaltung/nutzer", s["adam"], {**new, "passwort": p.passwords["adam"]}, X_JSSDB=None)
     check("3.5.1", "nor does another page, even with the password", status == 403, (status, answer))
+    for path, body in {"quellen": {"aktion": "einrichten", "name": "x", "adresse": "rest:http://127.0.0.1:1/", "gesehen": ""}, "nachrichten": {"aktion": "einrichten", "name": "x", "art": "teams", "geheimnis": "https://127.0.0.1:1/", "gesehen": ""}, "update": {}}.items():
+        for what, more in [("without a password", {}), ("with a wrong one", {"passwort": "nicht geraten"})]:
+            status, _, answer = p.ask("POST", f"/api/verwaltung/{path}", s["adam"], {**body, **more})
+            check("7.5.3", f"nor does it change {path}, {what}", status == 400 and "asswort" in answer.decode(), (status, answer))
+        status, _, answer = p.ask("POST", f"/api/verwaltung/{path}", s["adam"], {**body, "passwort": p.passwords["adam"]}, X_JSSDB=None)
+        check("3.5.1", f"nor does another page change {path}", status == 403, (status, answer))
+    # The right password also ends the count of wrong ones, which would slow down what follows.
+    status, _, answer = p.ask("POST", "/api/verwaltung/quellen", s["adam"], {"aktion": "einrichten", "name": "x", "adresse": "rest:http://x:geheim123@127.0.0.1:1/", "gesehen": "", "passwort": p.passwords["adam"]})
+    kept = p.ask("GET", "/api/verwaltung/quellen", s["adam"])[2]
+    check("14.2.6", "a source that does not answer is not stored, and its secret not shown", status == 400 and b"geheim123" not in answer + kept and b'"x"' not in kept, (status, answer, kept))
+    time.sleep(2)
+    status, _, answer = p.ask("POST", "/api/verwaltung/quellen", s["adam"], {"aktion": "einrichten", "name": "x", "adresse": "rest:http://127.0.0.1:1/", "gesehen": "", "passwort": p.passwords["adam"]})
+    check("14.2.6", "nor without one", status == 400 and b"Gespeichert ist nichts" in answer, (status, answer))
+    for address in ["odbc:Driver=/tmp/x.so", "rest:http://169.254.169.254/latest/", "rest:file:///etc/passwd"]:
+        status, _, answer = p.ask("POST", "/api/verwaltung/quellen", s["adam"], {"aktion": "einrichten", "name": "x", "adresse": address, "gesehen": "", "passwort": p.passwords["adam"]})
+        check("1.3.6 15.3.2", f"the browser sets no source {address}", status == 400 and b"die Aktion" not in answer, (status, answer))
+    check("13.2.2", "and nobody has asked for an update", not list((p.folder / "update" / "anfrage").iterdir()))
     gone = {"tun": "loeschen", "wer": "nutzer=bo"}
     code = p.ask("POST", "/api/person", s["adam"], gone)[2].decode().split("--ja ")[-1].strip()
     for what, more in [("without a password", {}), ("with a wrong one", {"passwort": "nicht geraten"})]:

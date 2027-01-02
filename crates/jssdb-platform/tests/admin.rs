@@ -57,7 +57,7 @@ impl Platform {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let store = Store::open(root.join("datenbank")).unwrap();
-        let options = Options { backups: Some(dir.join("sicherungen")), ..Options::default() };
+        let options = Options { backups: Some(dir.join("sicherungen")), updates: Some(dir.join("update")), ..Options::default() };
         // The thread ends with the test.
         std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
         (Platform { dir, addr }, passwords)
@@ -89,6 +89,17 @@ impl Platform {
         let (status, answer) = self.ask("POST", "/api/verwaltung/nutzer", cookie, &[&[("aktion", action), ("name", name), ("passwort", own)], more].concat());
         let after = |mark: &str| answer.split_once(mark).map_or(String::new(), |a| a.1.split('"').next().unwrap().to_string());
         if status == 200 { Ok(after(r#""passwort":""#)) } else { Err(format!("{status} {}", after(r#""fehler":""#))) }
+    }
+
+    /// Change something else. Returns what the page shows, or the message.
+    fn set(&self, page: &str, (cookie, own): (&str, &str), values: &[(&str, &str)]) -> Result<String, String> {
+        let (status, answer) = self.ask("POST", &format!("/api/verwaltung/{page}"), cookie, &[values, &[("passwort", own)]].concat());
+        if status == 200 { Ok(answer) } else { Err(answer) }
+    }
+
+    /// What somebody has to send along to change what is there now.
+    fn seen(&self, page: &str, cookie: &str) -> String {
+        self.list(cookie, page).split_once(r#""gesehen":""#).unwrap().1.split('"').next().unwrap().into()
     }
 
     fn log(&self) -> String {
@@ -238,4 +249,160 @@ fn backups_and_the_state_are_shown() {
     assert!(state.contains(r#"["Dateien der Datenbank","#) && state.contains(&format!(r#""version":"{}""#, env!("CARGO_PKG_VERSION"))), "{state}");
     assert!(p.list(&chef, "staende").contains("Kein Transportweg eingerichtet"));
     assert!(state.contains(r#""angemeldet":1"#), "{state}");
+}
+
+/// Another computer that answers everybody who brings `secret`, and remembers what it was asked.
+struct Other(String, std::sync::Arc<std::sync::Mutex<String>>);
+
+impl Other {
+    fn new(secret: &'static str) -> Other {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (address, heard) = (format!("http://{}", listener.local_addr().unwrap()), std::sync::Arc::<std::sync::Mutex<String>>::default());
+        let all = heard.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = std::io::BufReader::new(s.unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                while std::io::BufRead::read_line(&mut s, &mut head).unwrap() > 2 {
+                    length = head.lines().last().and_then(|l| l.to_lowercase().strip_prefix("content-length: ")?.trim().parse().ok()).unwrap_or(length);
+                }
+                let mut body = vec![0; length];
+                s.read_exact(&mut body).unwrap();
+                let status = if head.contains(secret) { "200 OK" } else { "401 Unauthorized" };
+                all.lock().unwrap().push_str(&(head + &String::from_utf8(body).unwrap()));
+                let _ = write!(s.get_mut(), "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]");
+            }
+        });
+        Other(address, heard)
+    }
+
+    fn heard(&self) -> String {
+        self.1.lock().unwrap().clone()
+    }
+
+    /// Some messages are sent after the answer.
+    fn hears(&self, text: &str) {
+        for _ in 0..200 {
+            if self.heard().contains(text) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("{text} is missing in {}", self.heard());
+    }
+}
+
+#[test]
+fn a_source_is_set_up_without_showing_its_secret_to_anybody() {
+    let (p, pw) = Platform::start("sources", &[("chef", "alles"), ("anna", "lader")], |_| ());
+    let (chef, anna) = (p.enter("chef", &pw[0]).unwrap(), p.enter("anna", &pw[1]).unwrap());
+    let me = (chef.as_str(), pw[0].as_str());
+    let (shop, thief) = (Other::new("geheim-eins"), Other::new(""));
+    let (address, elsewhere) = (format!("rest:{}/api", shop.0), format!("rest:{}/api", thief.0));
+    let new = |secret: &'static str| [("aktion", "einrichten"), ("name", "shop"), ("adresse", address.as_str()), ("gesehen", ""), ("geheimnis", secret)];
+
+    // Without the right password nobody is even asked.
+    refused(p.set("quellen", (&chef, "falsch"), &new("geheim-eins")), "dein Passwort stimmt nicht");
+    refused(p.set("quellen", (&anna, &pw[1]), &new("geheim-eins")), "403");
+    assert_eq!(shop.heard(), "");
+    let e = p.set("quellen", me, &new("geheim-null")).unwrap_err();
+    assert!(e.contains("Gespeichert ist nichts") && !e.contains("geheim-null"), "{e}");
+    assert!(p.list(&chef, "quellen").contains(r#""quellen":[]"#));
+    p.set("quellen", me, &new("geheim-eins")).unwrap();
+    refused(p.set("quellen", me, &new("geheim-eins")), "gibt es schon");
+
+    let seen = p.seen("quellen", &chef);
+    let other = [("aktion", "einrichten"), ("name", "shop"), ("adresse", elsewhere.as_str()), ("gesehen", seen.as_str())];
+    p.set("quellen", me, &[("aktion", "testen"), ("name", "shop"), ("gesehen", &seen)]).unwrap();
+    refused(p.set("quellen", me, &[("aktion", "passwort"), ("name", "shop"), ("gesehen", &seen), ("geheimnis", "geheim-zwei")]), "Gespeichert ist nichts");
+    refused(p.set("quellen", me, &[("aktion", "passwort"), ("name", "shop"), ("gesehen", &seen)]), "fehlt");
+    p.set("quellen", me, &[("aktion", "passwort"), ("name", "shop"), ("gesehen", &seen), ("geheimnis", "geheim-eins und mehr")]).unwrap();
+    // To a new address only goes what was typed for it.
+    p.set("quellen", me, &other).unwrap();
+    assert!(thief.heard().contains("GET /api") && !thief.heard().contains("geheim"), "{}", thief.heard());
+    assert!(!fs::read_to_string(p.dir.join("laden/zugang/quellen.yaml")).unwrap().contains("geheim"));
+    for action in ["testen", "passwort", "einrichten", "loeschen"] {
+        refused(p.set("quellen", me, &[("aktion", action), ("name", "shop"), ("adresse", &address), ("gesehen", &seen), ("geheimnis", "x")]), "inzwischen jemand");
+    }
+    p.set("quellen", me, &[("aktion", "loeschen"), ("name", "shop"), ("gesehen", &p.seen("quellen", &chef))]).unwrap();
+
+    let (list, log) = (p.list(&chef, "quellen"), p.log());
+    assert!(list.contains(r#""quellen":[]"#) && !log.contains("geheim"), "{log}");
+    for line in ["Quelle 'shop' eingerichtet: rest:", "Neues Passwort für die Quelle 'shop'", "Quelle 'shop' geändert: ", "Quelle 'shop' gelöscht", "Quelle 'shop' ist nicht geändert"] {
+        assert!(log.lines().any(|l| l.contains(line) && l.contains(r#""nutzer":"chef""#)), "{line} is missing in\n{log}");
+    }
+}
+
+#[test]
+fn some_sources_are_only_for_the_server() {
+    let (p, pw) = Platform::start("only", &[("chef", "alles")], |project| {
+        let access = PathBuf::from(project).join("zugang");
+        fs::write(access.join("quellen.yaml"), "{\n  \"erp\": {adresse: \"odbc:Driver={gibtesnicht};UID=u\", passwort: \"geheim-odbc\"},\n}\n").unwrap();
+    });
+    let chef = p.enter("chef", &pw[0]).unwrap();
+    let me = (chef.as_str(), pw[0].as_str());
+    let new = |address: &str, more: &[(&str, &str)]| p.set("quellen", me, &[&[("aktion", "einrichten"), ("name", "neu"), ("adresse", address), ("gesehen", "")], more].concat());
+    // A driver is a library, which would run as the platform.
+    for address in ["odbc:Driver={/tmp/x.so}", " ODBC:Driver={/tmp/x.so}"] {
+        refused(new(address, &[]), "nur auf dem Server");
+    }
+    refused(new("rest:http://169.254.169.254/latest/meta-data", &[("offen", "ja")]), "nur auf dem Server");
+    refused(new("rest:http://firma.test/x", &[]), "Ohne Verschlüsselung");
+    refused(new("postgresql://u:geheim@h/d", &[]), "in sein eigenes Feld");
+    refused(new("rest:https://h/x", &[("offen", "ja"), ("zertifikat", "x")]), "widersprechen");
+    let list = p.list(&chef, "quellen");
+    assert!(list.contains(r#""nur_server":true"#) && !list.contains("geheim-odbc"), "{list}");
+    let seen = p.seen("quellen", &chef);
+    refused(p.set("quellen", me, &[("aktion", "einrichten"), ("name", "erp"), ("adresse", "odbc:Driver={/tmp/x.so}"), ("gesehen", &seen)]), "nur auf dem Server");
+    // A password cannot bring another driver along; here it fails because there is none.
+    let e = p.set("quellen", me, &[("aktion", "passwort"), ("name", "erp"), ("gesehen", &seen), ("geheimnis", "x};Driver={/tmp/x.so")]).unwrap_err();
+    assert!(e.contains("Gespeichert ist nichts"), "{e}");
+    assert!(fs::read_to_string(p.dir.join("laden/zugang/quellen.yaml")).unwrap().contains("geheim-odbc"));
+}
+
+#[test]
+fn whoever_was_told_until_now_hears_that_it_ends() {
+    let (p, pw) = Platform::start("messages", &[("chef", "alles")], |_| ());
+    let chef = p.enter("chef", &pw[0]).unwrap();
+    let me = (chef.as_str(), pw[0].as_str());
+    let (first, second) = (Other::new("/kanal"), Other::new("/kanal"));
+    let (one, two) = (format!("{}/kanal/geheim-a", first.0), format!("{}/kanal/geheim-b", second.0));
+    let teams = |url: &str, seen: &str, own: &str| p.set("nachrichten", (&chef, own), &[("aktion", "einrichten"), ("art", "teams"), ("name", "it"), ("geheimnis", url), ("gesehen", seen)]);
+    refused(teams(&one, "", "falsch"), "dein Passwort");
+    let e = teams(&format!("{}/geheim-c", first.0), "", &pw[0]).unwrap_err();
+    assert!(e.contains("Gespeichert ist nichts") && !e.contains("geheim-c"), "{e}");
+    teams(&one, "", &pw[0]).unwrap();
+    first.hears("Probe");
+    teams(&two, &p.seen("nachrichten", &chef), &pw[0]).unwrap();
+    first.hears("Nachrichten geändert");
+    p.set("nachrichten", me, &[("aktion", "testen"), ("name", "it"), ("gesehen", "teams")]).unwrap();
+    let list = p.list(&chef, "nachrichten");
+    assert!(list.contains(r#""gezeigt":"Teams""#) && !list.contains("geheim"), "{list}");
+    p.set("nachrichten", me, &[("aktion", "loeschen"), ("name", "it"), ("gesehen", "teams")]).unwrap();
+    second.hears("Nachrichten abgestellt");
+    assert!(p.list(&chef, "nachrichten").contains(r#""wege":[]"#) && !p.log().contains("geheim"));
+
+    let mail = |more: &[(&str, &str)]| p.set("nachrichten", me, &[&[("aktion", "einrichten"), ("name", "post"), ("gesehen", ""), ("von", "a@b.de")], more].concat());
+    refused(mail(&[("adresse", "smtp://h"), ("an", " , ")]), "an wen die Mail geht");
+    refused(mail(&[("adresse", "smtp://u@h"), ("an", "c@d.de")]), "ein Passwort gehört dazu");
+    refused(mail(&[("adresse", "smtp://u@h"), ("an", "c@d.de"), ("offen", "ja"), ("geheimnis", "x")]), "mitlesen");
+}
+
+#[test]
+fn an_update_can_only_be_asked_for() {
+    let (p, pw) = Platform::start("update", &[("chef", "alles"), ("anna", "lader")], |_| ());
+    let (chef, anna) = (p.enter("chef", &pw[0]).unwrap(), p.enter("anna", &pw[1]).unwrap());
+    let me = (chef.as_str(), pw[0].as_str());
+    let folder = p.dir.join("update");
+    let note = folder.join("anfrage/neu");
+    fs::create_dir_all(folder.join("anfrage")).unwrap();
+    refused(p.set("update", me, &[]), "update-im-browser an");
+    fs::write(folder.join("erlaubt"), "").unwrap();
+    refused(p.set("update", (&chef, "falsch"), &[]), "dein Passwort stimmt nicht");
+    refused(p.set("update", (&anna, &pw[1]), &[]), "403");
+    assert!(!note.exists() && p.list(&chef, "zustand").contains(r#""update":{"erlaubt":true,"zustand":null"#));
+    p.set("update", me, &[]).unwrap();
+    assert!(note.exists() && p.list(&chef, "zustand").contains(r#""zustand":"angefordert""#));
+    refused(p.set("update", me, &[]), "läuft schon");
+    assert!(p.log().contains("Update des Programms angefordert"));
 }

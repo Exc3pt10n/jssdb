@@ -320,8 +320,12 @@ form.verwalten { display: grid; gap: 10px; }
 form.verwalten p { margin: 0; }
 form.verwalten .knoepfe { margin-top: 4px; }
 dialog form.verwalten label.feldname { display: grid; gap: 4px; }
-form.verwalten input:not([type=checkbox]) { font: inherit; padding: 7px 10px; border: 1px solid var(--linie); border-radius: 6px; background: var(--flaeche); color: inherit; }
+form.verwalten input:not([type=checkbox]), form.verwalten textarea { font: inherit; padding: 7px 10px; border: 1px solid var(--linie); border-radius: 6px; background: var(--flaeche); color: inherit; }
 form.verwalten fieldset { border: 1px solid var(--linie); border-radius: 6px; max-height: 40vh; overflow: auto; margin: 0; }
 form.verwalten fieldset label { align-items: baseline; }
 form.verwalten fieldset label .leise { display: block; font-size: 13px; }
 .neues_passwort { display: block; padding: 12px; border: 1px solid var(--linie); border-radius: 6px; background: var(--boden); font: 18px ui-monospace, Consolas, monospace; text-align: center; user-select: all; }
+form.verwalten input:read-only { background: none; }
+form.verwalten textarea { font: 12px ui-monospace, monospace; resize: vertical; }
+form.verwalten pre { margin: 6px 0; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+form.verwalten details > label { margin-top: 8px; }

@@ -212,6 +212,67 @@ login > /dev/null
 ok 'with all entries' planned 222,00
 ok 'nothing of it is left' bash -c "! ls /opt/jssdb | grep -F 9.9.9"
 
+# An update that somebody asks for in the browser. The container has no network, so the files come from a folder.
+ask() { curl -s -b /tmp/cookies -H 'X-JSSDB: 1' --data-urlencode "passwort=${1-$(cat /root/password)}" $url/api/verwaltung/update; }
+settled() { # WORD TEXT: how it ends
+  for _ in $(seq 60); do
+    if [[ ! -e /var/lib/jssdb-update/anfrage/neu && $(head -n 1 /var/lib/jssdb-update/stand) == "$1" ]]; then grep -F -- "$2" /var/lib/jssdb-update/stand && return; fi
+    sleep 1
+  done
+  cat /var/lib/jssdb-update/stand
+  journalctl -u jssdb-update -n 20 --no-pager
+  return 1
+}
+later=jssdb-server-9.9.7-0123456789-linux-x86_64
+mkdir -p /srv/neu "/tmp/later/$later"
+cp -r /tmp/new/. "/tmp/later/$later/" && mv "/tmp/later/$later/bin/jssdb" "/tmp/later/$later/bin/real"
+cat > "/tmp/later/$later/bin/jssdb" << 'END'
+#!/bin/sh
+[ "$1" = version ] && echo 'jssdb 9.9.7 (0123456789, 2027-01-01) x86_64' && exit
+exec "$(dirname "$(readlink -f "$0")")/real" "$@"
+END
+chmod 755 "/tmp/later/$later/bin/jssdb"
+tar -C /tmp/later -czf /srv/neu/jssdb-server-9.9.7-linux-x86_64.tar.gz "$later"
+echo "$(printf '0%.0s' $(seq 64))  jssdb-server-9.9.7-linux-x86_64.tar.gz" > /srv/neu/SHA256SUMS
+mkdir -p /etc/systemd/system/jssdb-update.service.d
+printf '[Service]\nExecStart=\nExecStart=/bin/bash /opt/jssdb/aktuell/jssdb-server update --auf-anfrage /srv/neu\n' > /etc/systemd/system/jssdb-update.service.d/test.conf
+systemctl daemon-reload
+ok 'nobody updates from the browser before root allows it' bash -c "grep -F update-im-browser <<< '$(ask)' && ! ls /var/lib/jssdb-update/anfrage/neu"
+ok 'the account cannot allow it' bash -c '! runuser -u jssdb -- touch /var/lib/jssdb-update/erlaubt'
+ok 'root allows it' $server update-im-browser an
+ok 'the account cannot write how it went' bash -c '! runuser -u jssdb -- touch /var/lib/jssdb-update/stand'
+ok 'it needs the password' bash -c "grep -F 'Passwort stimmt nicht' <<< '$(ask wrong-password)' && ! ls /var/lib/jssdb-update/anfrage/neu"
+ok 'it is asked for' has 'ist angefordert' "$(ask)"
+ok 'a file that does not fit its checksum is not used' settled fehler 'passt nicht zu seiner Prüfsumme'
+ok 'nothing has changed' test "$(version)" == "$new"
+ok 'the page says so' has 'passt nicht zu seiner Prüfsumme' "$(get /api/verwaltung/zustand)"
+# The service can leave anything there, and root must not follow it.
+mkdir -p /root/kept && echo mine > /root/kept/file && rm /var/lib/jssdb-update/stand
+runuser -u jssdb -- bash -c 'cd /var/lib/jssdb-update/anfrage && mkdir neu && ln -s /root/kept neu/away && ln -s / neu/root'
+ok 'a folder with links instead of a note' settled fehler 'passt nicht zu seiner Prüfsumme'
+ok 'nothing behind the links is gone' grep -q mine /root/kept/file
+(cd /srv/neu && sha256sum ./*.tar.gz | sed 's|\./||' > SHA256SUMS)
+ok 'it is asked for again' has 'ist angefordert' "$(ask)"
+ok 'the update works' settled fertig 'Aktualisiert: jssdb 9.9.7'
+ok 'the new version is there' test "$(version)" == 9.9.7-0123456789
+ok 'both projects run again' bash -c 'systemctl is-active jssdb@verkauf jssdb@zwei'
+login > /dev/null
+ok 'with all entries' planned 222,00
+ok 'the log tells who asked' has 'Update des Programms angefordert' "$(get /api/protokoll?art=daten)"
+ok 'the files of the update are gone' bash -c '! ls -d /opt/jssdb/.update.*'
+ok 'it is asked for once more' has 'ist angefordert' "$(ask)"
+ok 'the same version is not newer' settled fehler 'nicht neuer'
+ok 'both projects have run on' bash -c 'systemctl is-active jssdb@verkauf jssdb@zwei'
+ok 'the way back' $server zurueck
+ok 'the version from before is back' test "$(version)" == "$new"
+ok 'root takes it back' $server update-im-browser aus
+login > /dev/null
+ok 'then nobody can ask' has update-im-browser "$(ask)"
+ok 'the same as a command' $server update /srv/neu
+ok 'the new version is there' test "$(version)" == 9.9.7-0123456789
+ok 'and back' $server zurueck
+login > /dev/null
+
 # An update needs a backup, and there is none of a damaged database.
 systemctl stop jssdb@zwei
 mkdir -p /tmp/keep && cp -a $project/datenbank /tmp/keep/
@@ -242,6 +303,7 @@ mv $project $project.neuer-stand-y
 ok 'removing' $server entfernen
 ok 'it has put the project back' test -d $project/datenbank
 ok 'the program is gone' bash -c "! ls /opt/jssdb /usr/local/bin/jssdb $server /etc/systemd/system/jssdb@.service 2> /dev/null | grep . && ! systemctl is-active jssdb@verkauf"
+ok 'nothing for updates is left' bash -c "! ls /etc/systemd/system/jssdb-update.path /etc/systemd/system/jssdb-update.service /var/lib/jssdb-update 2> /dev/null | grep ."
 ok 'nothing of it runs' bash -c "! readlink /proc/[0-9]*/exe | grep /opt/jssdb"
 ok 'projects, backups and settings are there' ls -d $project/datenbank /var/backups/jssdb/vor-update /etc/jssdb/verkauf.conf
 ok 'installing again' bash -c "/tmp/new/jssdb-server installieren | grep 'enable --now jssdb@verkauf'"

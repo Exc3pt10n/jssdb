@@ -85,6 +85,7 @@ mod twice;
 mod unpack;
 mod unused;
 mod transport;
+mod updates;
 mod upload;
 mod users;
 mod uses;
