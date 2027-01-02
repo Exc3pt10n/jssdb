@@ -23,6 +23,8 @@ struct State {
     tokens: usize,
     /// The next list ends in the middle, and nobody says how long it is.
     cut: bool,
+    /// Lists go on, but do not say how, as with the old protocol.
+    old: bool,
     /// Another region than the one in the signature.
     region: bool,
 }
@@ -144,7 +146,7 @@ impl Cloud {
         let list = if azure {
             format!("\u{feff}<?xml version=\"1.0\"?><EnumerationResults><Blobs>{items}</Blobs><NextMarker>{next}</NextMarker></EnumerationResults>")
         } else {
-            format!("<?xml version=\"1.0\"?><ListBucketResult xmlns=\"x\"><EncodingType>url</EncodingType><IsTruncated>{more}</IsTruncated><NextContinuationToken>{next}</NextContinuationToken>{items}</ListBucketResult>")
+            format!("<?xml version=\"1.0\"?><ListBucketResult xmlns=\"x\"><EncodingType>url</EncodingType><IsTruncated>{more}</IsTruncated>{}{items}</ListBucketResult>", if s.old { String::new() } else { format!("<NextContinuationToken>{next}</NextContinuationToken>") })
         };
         if !more && let Some(n) = s.changes.take() {
             s.files.get_mut(&n).unwrap().1 += 1000;
@@ -321,6 +323,47 @@ fn folders_can_be_columns_and_the_last_file_everything() {
     }
 }
 
+/// Whether a copy counts depends on what the columns take from its name, also after they have changed.
+#[test]
+fn copies_count_once_with_every_model() {
+    let c = Cloud::start();
+    let f = Folder::s3("copies", &c);
+    let model = |more: &str| {
+        fs::create_dir_all(f.0.join("tabellen")).unwrap();
+        fs::write(f.0.join("tabellen/u_roh.yaml"), format!("tabelle: u_roh\nart: rohdaten\nquelle: ablage\ndatei: u/jahr=*/*.csv\nfelder:\n  nr: ganzzahl\n{more}")).unwrap();
+    };
+    let holds = |want: &[&str]| f.holds("SELECT ladung, COUNT(*) AS n FROM u_roh GROUP BY ladung ORDER BY ladung", want);
+    let run = || f.app(&["ausfuehren"]).unwrap();
+    const YEAR: &str = "  jahr: {typ: ganzzahl, aus_dateiname: 1}\n";
+    model(YEAR);
+    for name in ["jahr=2025/a", "jahr=2025/b", "jahr=2026/a"] {
+        c.put(&format!("erp/u/{name}.csv"), orders(1));
+    }
+    run();
+    holds(&["1|3", "2|3"]);
+    c.put("erp/u/jahr=2025/c.csv", orders(1));
+    let file = c.state().files.remove("erp/u/jahr=2026/a.csv").unwrap();
+    c.state().files.insert("erp/u/jahr=2026/d.csv".into(), file);
+    run();
+    holds(&["1|3", "2|3"]);
+    // Without the year all are the same, and with it there are two again.
+    model("");
+    run();
+    holds(&["1|3"]);
+    c.fetched();
+    run();
+    assert!(c.fetched().is_empty());
+    model("  kunde: text\n");
+    run();
+    holds(&["1|3"]);
+    model(YEAR);
+    run();
+    f.holds("SELECT jahr, COUNT(*) AS n FROM u_roh GROUP BY jahr ORDER BY jahr", &["2025|3", "2026|3"]);
+    model(&format!("{YEAR}  kunde: text\n"));
+    run();
+    f.holds("SELECT jahr, COUNT(*) AS n FROM u_roh GROUP BY jahr ORDER BY jahr", &["2025|3", "2026|3"]);
+}
+
 #[test]
 fn errors_leave_everything_as_it_was() {
     let c = Cloud::start();
@@ -344,6 +387,10 @@ fn errors_leave_everything_as_it_was() {
     f.says(&["ausfuehren"], "auftraege_roh: 9 Zeilen");
     f.holds(COUNT, &["9|18.00"]);
 
+    c.state().old = true;
+    let e = f.app(&["ausfuehren"]).unwrap_err();
+    assert!(e.contains("Er muss ListObjectsV2 aus dem Protokoll von S3 kennen"), "{e}");
+    c.state().old = false;
     c.state().region = true;
     let e = f.app(&["ausfuehren"]).unwrap_err();
     assert!(e.contains("der Bucket gehört zu einer anderen Region: eu-west-3"), "{e}");

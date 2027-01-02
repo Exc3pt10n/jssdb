@@ -351,11 +351,12 @@ impl Cloud {
             query.extend([("prefix", start.as_str()), ("delimiter", "/"), (if azure { "marker" } else { "continuation-token" }, &next)].into_iter()
                 .filter(|(k, v)| !v.is_empty() && (flat || *k != "delimiter")));
             let (root, item) = if azure { ("EnumerationResults", "Blob") } else { ("ListBucketResult", "Contents") };
+            let is_empty = |body: &str| body.trim_end().ends_with("/>") && body.rfind('<') == body.rfind(&format!("<{root}"));
             let body = patiently(|| {
                 let answer = self.ask("", &query, "")?;
                 let body = answer.into_body().into_with_config().limit(LARGEST).read_to_string().map_err(|e| (self.unreachable(&e), true))?;
                 // Without its end it may look like a list with fewer files.
-                if body.contains(&format!("<{root}")) && !body.contains(&format!("</{root}>")) && !body.trim_end().ends_with("/>") {
+                if body.contains(&format!("<{root}")) && !body.contains(&format!("</{root}>")) && !is_empty(&body) {
                     return Err(("die Liste der Dateien ist abgebrochen".into(), true));
                 }
                 Ok(body)
@@ -380,7 +381,11 @@ impl Cloud {
                 }
             }
             let more = about.get(if azure { "NextMarker" } else { "NextContinuationToken" }).cloned().unwrap_or_default();
-            let more = if azure || about.get("IsTruncated").is_some_and(|t| t == "true") { more } else { String::new() };
+            let goes_on = about.get("IsTruncated").is_some_and(|t| t == "true");
+            if !azure && goes_on && more.is_empty() {
+                return Err("die Liste der Dateien geht weiter, aber der Server sagt nicht wie. Er muss ListObjectsV2 aus dem Protokoll von S3 kennen".into());
+            }
+            let more = if azure || goes_on { more } else { String::new() };
             if more.is_empty() {
                 return Ok(());
             }

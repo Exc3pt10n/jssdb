@@ -901,15 +901,30 @@ fn load_files(
     // Files that are there still, by the delivery that they were.
     let mut there: BTreeMap<i64, Option<Delivered>> = BTreeMap::new();
     let mut sums = HashSet::new();
+    // Deliveries that say the same as another one now, for example because the year from the name is no column any more.
+    let mut twice = HashSet::new();
     for file in files {
         let mut d = depot.deliver(t, file)?;
         let named = |sum: &String| by_sum.get(sum.as_str())?.first().copied();
+        let is_new = sums.insert(d.sums[0].clone());
+        if let (false, false, Some(before)) = (same_model, is_new, &d.before) {
+            // What this file was is known, so no other delivery is meant.
+            twice.extend(by_sum.get(before.as_str()).into_iter().flatten().filter(|n| !there.contains_key(n)));
+            d.leave();
+            continue;
+        }
         let same = if same_model { None } else { before_change(&d, &by_sum, &there) }.or_else(|| named(&d.sums[0]));
         let same = same.or_else(|| if same_model || !t.part.told { None } else { with_fewer_sheets(&d, t, &by_sum).filter(|n| !there.contains_key(n)) });
         if let Some(number) = same {
             d.leave();
+            if !same_model && !is_new {
+                if !there.contains_key(&number) {
+                    twice.insert(number);
+                }
+                continue;
+            }
             there.insert(number, (!same_model).then_some(d));
-        } else if sums.insert(d.sums[0].clone()) && !(same_model && d.is_empty) {
+        } else if is_new && !(same_model && d.is_empty) {
             // A file without rows leaves no trace, so it is no delivery.
             if read(depot, &mut d, next, &mut new)? > 0 {
                 loaded.push(d.file.name);
@@ -956,6 +971,9 @@ fn load_files(
     let mut all = Gather::new(fields.clone(), Room { bytes: room.bytes.saturating_sub(held(&new, room)), ..room });
     depot.will_read(known.iter().filter_map(|k| Some(there.get(&k.1)?.as_ref()?.file.name.clone())));
     for (range, number, _) in &known {
+        if twice.contains(number) && !there.contains_key(number) {
+            continue;
+        }
         if let Some(Some(d)) = there.get_mut(number) {
             read(depot, d, *number, &mut all)?;
             continue;
@@ -972,6 +990,7 @@ fn load_files(
     }
     let mut table = all.finish()?;
     table.append(&new).map_err(storage)?;
+    errors.retain(|(table, n), _| table != name || !twice.contains(n) || there.contains_key(n));
     let note = if again { "neu eingelesen" } else { "Beschreibung geändert" };
     done(note.into(), version + 1, table.rows(), What::All(table))
 }

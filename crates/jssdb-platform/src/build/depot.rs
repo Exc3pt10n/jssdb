@@ -5,6 +5,7 @@ use crate::cloud::{Cloud, Object};
 use crate::stream::Positions;
 use crate::users::{create_private, create_private_dir};
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// So many files are fetched at once, as long as they are not larger than this together.
@@ -98,7 +99,9 @@ fn way(t: &Table) -> String {
 fn sums(t: &Table, content: String, star: &str) -> [String; 2] {
     // Under another name the same content means something else.
     let named = t.fields.iter().any(|f| f.from_name);
-    [if named { named_sum(&content, star) } else { content.clone() }, content]
+    // Only what a column takes from it. Otherwise a copy beside it in the same folder would count again.
+    let used: Vec<&str> = star.split('/').enumerate().filter(|(i, _)| t.fields.iter().any(|f| f.from_name && f.star == *i)).map(|s| s.1).collect();
+    [if named { named_sum(&content, &used.join("/")) } else { content.clone() }, content]
 }
 
 /// A file that was fetched. It is gone with this.
@@ -120,12 +123,15 @@ impl Folder {
     /// In the folder of the database, or that of the system for such files if that does not work.
     fn new(dir: Option<&Path>) -> Result<Folder, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let own = format!("{FOLDER}{}-", std::process::id());
+        // In a container the program has the same process number each time.
+        static OWN: OnceLock<String> = OnceLock::new();
+        let random = crate::users::random::<8>()?;
+        let own = OWN.get_or_init(|| format!("{FOLDER}{:016x}-", u64::from_le_bytes(random)));
         if let Some(dir) = dir {
             // Nobody else has the database, so these are from a program that was killed.
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with(FOLDER) && !name.starts_with(&own) {
+                if name.starts_with(FOLDER) && !name.starts_with(own.as_str()) {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }
@@ -246,7 +252,8 @@ impl<'a> Depot<'a> {
         if d.before.is_none() {
             a.fetch(t, &mut d)?;
         }
-        a.remember(t, &d, d.before.clone().unwrap_or_else(|| d.sums[0].clone()));
+        // If the model has changed, what is there is read anew and gets this checksum.
+        a.remember(t, &d);
         Ok(d)
     }
 
@@ -265,7 +272,7 @@ impl<'a> Depot<'a> {
         let (rows, bad) = d.read(t, room, each)?;
         if let Depot::Cloud(a) = self {
             d.is_empty = rows == 0 && bad.is_empty();
-            a.remember(t, d, d.sums[0].clone());
+            a.remember(t, d);
             d.at = None;
         }
         Ok((rows, bad))
@@ -286,10 +293,10 @@ impl Away<'_> {
         Seen::read(self.before.get(&o.name)?).filter(|s| !o.tag.is_empty() && s.tag == o.tag && s.size == o.size && s.way == way)
     }
 
-    fn remember(&mut self, t: &Table, d: &Delivered, named: String) {
+    fn remember(&mut self, t: &Table, d: &Delivered) {
         let Some(o) = self.objects.get(&d.file.name) else { return };
         let way = if source::kind(&o.name) == source::Kind::Excel { way(t) } else { String::new() };
-        self.now.insert(o.name.clone(), Seen { tag: o.tag.clone(), size: o.size, way, content: d.sums[1].clone(), named, is_empty: d.is_empty });
+        self.now.insert(o.name.clone(), Seen { tag: o.tag.clone(), size: o.size, way, content: d.sums[1].clone(), named: d.sums[0].clone(), is_empty: d.is_empty });
     }
 
     /// Bring a file here, and with it some of those that are needed next.
