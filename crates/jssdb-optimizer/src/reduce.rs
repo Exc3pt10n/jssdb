@@ -19,6 +19,8 @@ use std::collections::HashMap;
 /// Work per row compared with reading or probing one.
 pub(crate) const BUILD: f64 = 4.0;
 const GROUP: f64 = 5.0;
+/// To ask a set of integers, which needs no index.
+const ASK: f64 = 0.25;
 const SORT: f64 = 10.0;
 /// Per node of an expression, and for a function of texts.
 const EXPRESSION: f64 = 0.05;
@@ -105,9 +107,11 @@ impl<'a, 's> Reducer<'a, 's> {
         let rel = self.est.derive(n, rels);
         work += match (n, &rows[..]) {
             (Node::Scan { .. }, _) => rel.rows,
-            // The smaller input will be the build side.
-            (Node::Join { kind: JoinKind::Inner, .. }, [l, r]) => l.max(*r) + BUILD * l.min(*r) + rel.rows,
-            (Node::Join { .. }, [l, r]) => l + BUILD * r + rel.rows,
+            (Node::Join { kind: JoinKind::Semi | JoinKind::Anti, on, condition: None, left, .. }, [l, r]) if self.is_integer(left, on) => {
+                (ASK * l + BUILD * r).min(BUILD * l + r) + ASK * rel.rows
+            }
+            // The smaller input will be the build side. Other than inner joins mark its rows then.
+            (Node::Join { .. }, [l, r]) => l.max(*r) + BUILD * l.min(*r) + rel.rows,
             (Node::Aggregate { keys, .. }, [r]) => if keys.is_empty() { *r } else { GROUP * r },
             (Node::Sort { .. } | Node::Window { .. }, [r]) => SORT * r,
             (Node::Filter { predicate, .. }, [r]) => r * expression(predicate),
@@ -118,6 +122,11 @@ impl<'a, 's> Reducer<'a, 's> {
             self.known.insert(k, (rel.without_sample(), work));
         }
         Some((rel, work))
+    }
+
+    /// Whether a join has one key, and that is an integer.
+    fn is_integer(&self, left: &Node, on: &[(usize, usize)]) -> bool {
+        matches!(on, [(l, _)] if self.schema(left).is_ok_and(|s| s.fields[*l].ty == DataType::Int64))
     }
 
     /// The estimate of a part without joins.
@@ -321,7 +330,7 @@ impl<'a, 's> Reducer<'a, 's> {
     }
 
     /// Bounds the size of the sum of any rows of a column, if each row of its table occurs at most once.
-    fn largest_sum(&self, n: &Node, c: usize) -> Option<u128> {
+    pub fn largest_sum(&self, n: &Node, c: usize) -> Option<u128> {
         match n {
             Node::Scan { table, columns } => self.catalog.largest_sum(table, columns[c]),
             Node::Filter { input, .. } => self.largest_sum(input, c),

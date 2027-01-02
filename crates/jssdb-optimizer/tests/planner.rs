@@ -50,7 +50,9 @@ fn only_queries_that_can_gain_are_rewritten() {
     let nested = "SELECT * FROM (SELECT product, SUM(amount) AS total FROM sales GROUP BY product) AS s WHERE product = 3";
     let simple = "SELECT product, SUM(amount) AS total FROM sales WHERE amount > 5 GROUP BY product ORDER BY product";
     let (small, large) = (setup(1_000), setup(30_000));
-    for (sql, db, changed) in [(STAR, &small, false), (STAR, &large, true), (nested, &large, true), (simple, &large, false)] {
+    // Only the sum under the average changes.
+    let average = "SELECT product, AVG(amount) AS mean FROM sales WHERE amount > 5 GROUP BY product ORDER BY product";
+    for (sql, db, changed) in [(average, &small, false), (average, &large, true), (STAR, &small, false), (STAR, &large, true), (nested, &large, true), (simple, &large, false)] {
         let (seen, r) = runs(sql, db, |_| false);
         assert_eq!(r.unwrap(), want(sql, db));
         assert_eq!(seen.len(), 1);
