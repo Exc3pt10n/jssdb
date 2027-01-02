@@ -407,3 +407,43 @@ fn long_lists_days_and_plans_have_the_right_rows() {
     assert_eq!(cells.matches("true").count(), 1, "{cells} of {}", r["kennzahlen"]);
     assert!(rows("mit_plan", &r, 0, 0).is_ok() && rows("mit_plan", &r, 0, 1).is_err() && rows("mit_plan", &r, 0, 2).is_err());
 }
+
+#[test]
+fn rights_from_a_table_hold_for_the_rows_and_their_excel_file() {
+    use calamine::Reader;
+    let f = bookings("from_table", SMALL);
+    f.write("daten/z.csv", "nutzer,region\nida,Nord\nole,Süd\n");
+    f.write("merkmale/nutzer.yaml", "merkmal: nutzer\ntyp: text\n");
+    f.write("tabellen/z_roh.yaml", "tabelle: z_roh\nart: rohdaten\ndatei: daten/z.csv\nfelder: {nutzer: text, region: text}\n");
+    f.write("tabellen/z.yaml", "tabelle: z\nart: bestand\nschluessel: [nutzer, region]\naus: umrechnungen/z.sql\n");
+    f.write("umrechnungen/z.sql", "SELECT nutzer, region FROM z_roh");
+    f.write("rollen/eigene.yaml", "rolle: eigene\nberichte: [r]\nwerte: {region: {aus: z}}\n");
+    f.write("berichte/r.yaml", "bericht: r\nsicht: s\nzeilen: [produkt]\nkennzahlen: [betrag]\nampeln: {betrag: {gruen_ab: 500}}\nbelege: [beleg, region]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let (addr, who) = f.serve(&[("ida", "eigene"), ("ole", "eigene"), ("eva", "eigene")]);
+    let bytes = |path: &str, cookie: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\n\r\n").unwrap();
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).unwrap();
+        answer.split_off(answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4)
+    };
+    let cells = |file: Vec<u8>| {
+        let mut book: calamine::Xlsx<_> = calamine::open_workbook_from_rs(std::io::Cursor::new(file)).unwrap();
+        let names = book.sheet_names();
+        names.iter().map(|n| book.worksheet_range(n).unwrap().rows().map(|r| r.iter().map(|c| c.to_string()).collect::<Vec<_>>().join("|")).collect::<Vec<_>>().join("\n")).collect::<Vec<_>>()
+    };
+    for (cookie, own, other, sum) in [(&who[0], "1|Nord|100\n2|Nord|50", "Süd", "150,00"), (&who[1], "3|Süd|900", "Nord", "900,00")] {
+        let r = ask(addr, cookie, "/api/bericht?name=r").unwrap();
+        let place = format!("name=r&beleg_zeile=0&beleg_spalte=0&beleg_stand={}", text(&r["zustand"]));
+        let rows = ask(addr, cookie, &format!("/api/belege?{place}")).unwrap();
+        assert!(rows["summen"][0] == sum && r["daten"][0][1][0] == sum && !rows.to_string().contains(other), "{rows}");
+        let sheets = cells(bytes(&format!("/api/belege_datei?{place}&format=xlsx"), cookie));
+        assert!(sheets[0].ends_with(own) && !sheets.concat().contains(other) && sheets[1].contains(sum), "{sheets:?}");
+        // The report's own file says what its colours mean.
+        let sheets = cells(bytes("/api/export?name=r&format=xlsx", cookie));
+        assert!(sheets[1].contains("grün ab 500, sonst rot"), "{sheets:?}");
+    }
+    // Who is not in the table has no rows at all.
+    assert_eq!(ask(addr, &who[2], "/api/bericht?name=r").unwrap()["daten"], serde_json::json!([]));
+}
