@@ -378,7 +378,10 @@ fn mutate(seed: u64, cases: usize) {
         "UPDATE m q SET p = q.p * 2, r = CASE WHEN id = 1 THEN NULL ELSE r END, id = id + 1 WHERE p BETWEEN 0 AND 20",
         "INSERT INTO t (g, id, x) VALUES ('a', 1 + 2, NULL), (NULL, -7, 1), ('b', 10 / 3, CASE WHEN TRUE THEN 0.5 END);",
         "INSERT INTO m SELECT id, p, NULL FROM m WHERE p > 1 UNION ALL (SELECT id, n, 0 FROM t WHERE n > 0) ORDER BY 2 DESC LIMIT 3",
-        "UPDATE e SET d = ts, ts = '2013-07-02 10:00:00' WHERE extract(hour FROM ts) = 10",
+        "UPDATE e SET d = ts, ts = '2013-07-02 10:00:00' WHERE extract(hour FROM ts) = 10",        "DELETE FROM t USING u JOIN m ON u.id = m.id WHERE t.id = u.id AND EXISTS (SELECT 1 FROM u WHERE u.g = t.g)",
+        "UPDATE t a SET n = u.id, x = (SELECT sum(w) FROM u WHERE u.id = a.id) FROM u WHERE a.id = u.id AND w > 1",
+        "MERGE INTO t USING (SELECT id, max(w) AS w FROM u GROUP BY id) s ON t.id = s.id WHEN MATCHED AND w > 2 THEN DELETE WHEN MATCHED THEN UPDATE SET x = s.w, n = t.id \
+         WHEN NOT MATCHED THEN INSERT (id, x) VALUES (s.id, w) WHEN NOT MATCHED BY SOURCE AND b THEN UPDATE SET g = 'x' WHEN NOT MATCHED BY SOURCE THEN DO NOTHING",
     ];
     let definitions = [
         "CREATE TABLE new (a BIGINT NOT NULL, b DECIMAL(9,2) NULL, \"c d\" TEXT, e DOUBLE PRECISION)",
@@ -391,7 +394,7 @@ fn mutate(seed: u64, cases: usize) {
         "DELETE FROM", "UPDATE", "SET", "INSERT INTO", "VALUES", "CREATE TABLE", "DROP TABLE", "IF NOT EXISTS", "OR REPLACE", "NOT NULL", "BIGINT", "TEXT", "(1, 2)", "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
         "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
-        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", "LEFT JOIN", "EXISTS (SELECT 1 FROM u WHERE u.id = t.id)", "(SELECT max(id) FROM u)", "IN (SELECT id FROM u)", "mode(g)", "arg_max(g, n)", "median(n)", "FILTER (WHERE b)", "UNION", "UNION ALL", "UNION SELECT id FROM u", "INTERSECT", "EXCEPT ALL SELECT id FROM u", "WITH q AS (", "substring(g, 1, 2)", "t.id", "u.id", "WHERE NOT", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
+        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", "LEFT JOIN", "USING", "WHEN MATCHED THEN", "WHEN NOT MATCHED", "BY SOURCE", "DO NOTHING", "rank() OVER w", "WINDOW w AS (", "QUALIFY", "ROWS 1 PRECEDING", "EXISTS (SELECT 1 FROM u WHERE u.id = t.id)", "(SELECT max(id) FROM u)", "IN (SELECT id FROM u)", "mode(g)", "arg_max(g, n)", "median(n)", "FILTER (WHERE b)", "UNION", "UNION ALL", "UNION SELECT id FROM u", "INTERSECT", "EXCEPT ALL SELECT id FROM u", "WITH q AS (", "substring(g, 1, 2)", "t.id", "u.id", "WHERE NOT", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
     ];
     let d = db();
     for s in seeds.iter().chain(&changes).chain(&definitions) {
@@ -444,8 +447,8 @@ fn mutate(seed: u64, cases: usize) {
                 changed += 1;
                 let t = d.table(&c.table).unwrap();
                 let run = |p: &_, d: &_| execute(p, d, Backend::Reference, Limits::default()).map(|r| r.rows);
-                match c.prepare(t, run) {
-                    Ok(r) => assert!(r.rows() <= t.rows() && (r.added.rows() == r.rows() || c.columns.is_empty()), "{s}"),
+                match c.prepare(&d, run) {
+                    Ok(r) => assert!(r.removed.iter().all(|r| r.end <= t.rows()) && r.added.rows() <= r.rows(), "{s}"),
                     Err(e @ (jssdb_types::Error::Validation(_) | jssdb_types::Error::Storage(_))) => {
                         let m = e.to_string();
                         assert!(["deeper", "nodes", "NULL in non-nullable"].iter().any(|p| m.contains(p)), "{s}\n{m}");

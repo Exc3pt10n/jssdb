@@ -4,7 +4,7 @@
 - Types are bool, i64, f64, utf8, date, timestamp and decimal with up to 18 digits, whose sums and
   products must fit as well. No time zones, and months can only be added to constant dates.
 - The [SQL subset](sql.md) is what the platform and common tools needed, not the whole language.
-- `DELETE` and `UPDATE` change one table each and cannot look at others. Each statement
+- `DELETE`, `UPDATE` and `MERGE` change one table each. Each statement
   [rewrites the table in memory](storage-design.md#removing-rows), about 60 ms for 10M rows of four columns, and logs updated
   rows with all their columns. They suit occasional corrections, not many small changes. For every run of neighboring rows that go,
   about 48 bytes are needed. If that exceeds a third of the memory, the statement fails and has to be divided.

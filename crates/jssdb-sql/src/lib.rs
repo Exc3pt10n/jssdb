@@ -10,11 +10,12 @@ mod define;
 mod insert;
 mod lexer;
 mod load;
+mod merge;
 mod params;
 mod parser;
 mod types;
 
-pub use change::{Change, Replacement};
+pub use change::{Change, ChangeKind, Replacement};
 pub use content::Content;
 pub use define::{Define, Defined, Switches, check_views, view_fields};
 pub use insert::Insert;
@@ -197,6 +198,7 @@ fn translate(sql: &str, catalog: &dyn Catalog, env: &Environment, params: Params
     let done = statement.and_then(|s| match s {
         parser::Statement::Select(s) => compile::compile(&s, catalog).map(Statement::Query),
         parser::Statement::Edit(e) => change::compile_change(sql, e, catalog).map(Statement::Change),
+        parser::Statement::Merge(m) => merge::compile_merge(sql, m, catalog).map(Statement::Change),
         parser::Statement::Insert(i) => insert::compile_insert(i, catalog).map(Statement::Insert),
         parser::Statement::Copy(c) => load::compile_copy(c, catalog).map(Statement::Load),
         parser::Statement::Define(parser::Define { name, pos, action: parser::Action::Create(e, parser::Content::File(f)) }) => {

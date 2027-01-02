@@ -68,6 +68,37 @@ fn a_transaction_happens_as_a_whole_and_stays() {
     assert_eq!(rows(&mut c, "SELECT count(*) AS n, max(k) AS k FROM big"), "11=12");
 }
 
+/// Statements that read other tables see what the transaction has done to them, also rows that are not yet settled.
+#[test]
+fn changes_with_other_tables() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let mut a = Client::new(&s);
+    let merge = "MERGE INTO t USING (SELECT i AS k, count(*) AS n FROM big WHERE i IN (3, 7, 300000) GROUP BY i) s ON t.k = s.k \
+                 WHEN MATCHED AND s.n > 1 THEN UPDATE SET v = s.n WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.n)";
+    ok(&mut a, &[
+        ("BEGIN", "0 begun"),
+        ("INSERT INTO big SELECT 300000, 1 FROM t", "4 inserted"),
+        ("INSERT INTO big SELECT 3, 1 FROM t WHERE k = 1", "1 inserted"),
+        (merge, "3 merged"),
+    ]);
+    assert_eq!(rows(&mut a, ALL), "1=100 2=100 3=2 4=100 7=1 300000=4");
+    ok(&mut a, &[
+        ("UPDATE t SET v = n FROM (SELECT i, count(*) AS n FROM big GROUP BY i) b WHERE t.k = b.i AND k < 4", "3 updated"),
+        ("DELETE FROM big WHERE i NOT IN (SELECT k FROM t)", "199995 deleted"),
+        ("COMMIT", "200006 committed"),
+    ]);
+    let after = "1=1 2=1 3=2 4=100 7=1 300000=4";
+    assert_eq!(rows(&mut a, ALL), after);
+    let several = a.sql("UPDATE t SET v = b.i + b.j FROM (SELECT i, t.k AS j FROM big CROSS JOIN t) b WHERE t.k = b.i");
+    assert!(several[0].starts_with("ERROR execution") && several[0].contains("several rows with different values"), "{several:?}");
+    assert_eq!(rows(&mut a, ALL), after);
+    drop(a);
+    s.shutdown();
+    let s = start(&disk, Options::default());
+    assert_eq!(rows(&mut Client::new(&s), ALL), after);
+}
+
 #[test]
 fn a_transaction_sees_one_version_from_its_first_statement_on() {
     let s = start(&disk(), Options::default());

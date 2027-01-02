@@ -625,6 +625,19 @@ impl Gen<'_> {
         }
         let mut sql = format!("DELETE FROM t{alias}");
         if self.r.below(3) > 0 {
+            let set = self.set();
+            if !set.is_empty() {
+                sql = format!("UPDATE t{alias} SET {set}");
+            }
+        }
+        if self.r.below(10) > 0 {
+            sql += &format!(" WHERE {}", self.bool(2));
+        }
+        sql
+    }
+
+    /// New values for some columns, perhaps for none.
+    fn set(&mut self) -> String {
             let mut set = Vec::new();
             for c in ["id", "n", "x", "g", "b", "d", "p", "ts"] {
                 if self.r.below(4) > 0 {
@@ -646,18 +659,58 @@ impl Gen<'_> {
                     ("ts", _) => self.timestamp(),
                     (_, 1) => self.r.pick(&["0.25", "-3", "'1.5'"]).into(),
                     (_, 2) => self.col(&["k", "n"]),
-                    _ => format!("{} + {}", self.col(&["p"]), self.r.pick(&["1", "0.05", "p"])),
+                    _ => format!("{} + {}", self.col(&["p"]), if self.r.below(3) == 0 { self.col(&["p"]) } else { self.r.pick(&["1", "0.05"]).into() }),
                 };
                 set.push(format!("{c} = {value}"));
             }
-            if !set.is_empty() {
-                sql = format!("UPDATE t{alias} SET {}", set.join(", "));
+            set.join(", ")
+    }
+
+    /// A DELETE, UPDATE or MERGE that reads other tables.
+    fn joined_change(&mut self) -> String {
+        // No two rows of u have the same id.
+        self.tables = vec!["t", "u"];
+        let one = format!("t.{} = u.id", self.r.pick(&["id", "n", "k"]));
+        match self.r.below(6) {
+            0 => {
+                let many = self.r.pick(&["t.k = u.k", "t.g = u.g AND t.id < u.id", "t.n = u.id"]);
+                format!("DELETE FROM t USING u WHERE {many} AND {}", self.bool(1))
+            }
+            1 | 2 => {
+                let set = self.set();
+                if set.is_empty() { format!("DELETE FROM t USING u WHERE {one}") } else { format!("UPDATE t SET {set} FROM u WHERE {one} AND {}", self.bool(1)) }
+            }
+            3 => {
+                self.tables = vec!["t"];
+                let (x, y) = (self.value(false), self.subquery());
+                if self.r.below(2) == 0 { format!("DELETE FROM t WHERE {y}") } else { format!("UPDATE t SET b = {x} IS NULL, n = (SELECT max(id) FROM u WHERE u.k = t.k) WHERE {y}") }
+            }
+            _ => {
+                let mut sql = format!("MERGE INTO t USING u ON {one}{}", if self.r.below(3) == 0 { format!(" AND {}", self.bool(1)) } else { String::new() });
+                let some = |g: &mut Self| if g.r.below(2) == 0 { format!(" AND {}", g.bool(1)) } else { String::new() };
+                for of in ["", "NOT ", " BY SOURCE"] {
+                    self.tables = match of { "" => vec!["t", "u"], "NOT " => vec!["u"], _ => vec!["t"] };
+                    for last in [false, true] {
+                        if self.r.below(2) == 0 {
+                            continue;
+                        }
+                        let not = if of.is_empty() { "" } else { "NOT " };
+                        let by = if of == " BY SOURCE" { of } else { "" };
+                        let when = if last { some(self) } else { format!(" AND {}", self.bool(1)) };
+                        let set = self.set();
+                        let then = match self.r.below(4) {
+                            0 => "DO NOTHING".into(),
+                            _ if of == "NOT " => format!("INSERT (id, g, n, p) VALUES ({}, {}, {}, 1.5)", self.int(1), self.text(), self.col(&["k", "n"])),
+                            1 => "DELETE".into(),
+                            _ if set.is_empty() => "DELETE".into(),
+                            _ => format!("UPDATE SET {set}"),
+                        };
+                        sql += &format!(" WHEN {not}MATCHED{by}{when} THEN {then}");
+                    }
+                }
+                if sql.contains("MATCHED") { sql } else { sql + " WHEN MATCHED THEN DELETE" }
             }
         }
-        if self.r.below(10) > 0 {
-            sql += &format!(" WHERE {}", self.bool(2));
-        }
-        sql
     }
 }
 
@@ -734,6 +787,10 @@ fn random_changes() {
     compare_changes(0xC4A9_6E55, |g| g.change());
 }
 #[test]
+fn random_changes_with_other_tables() {
+    compare_changes(0x3E26_E001, |g| g.joined_change());
+}
+#[test]
 fn random_inserts() {
     compare_changes(0x1A5E_27D3, |g| g.insert());
 }
@@ -756,9 +813,10 @@ fn random_new_tables() {
 }
 
 fn compare_changes(seed: u64, change: fn(&mut Gen) -> String) {
-    let mut r = Rng(seed);
+    let env = |n: &str| std::env::var(n).ok().and_then(|v| v.parse::<u64>().ok());
+    let mut r = Rng(seed ^ env("JSSDB_SEED").unwrap_or(0).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let (db, script) = setup(&mut r);
-    let changes: Vec<_> = (0..1000).map(|_| change(&mut Gen { r: &mut r, tables: vec![], windows: vec![] })).collect();
+    let changes: Vec<_> = (0..env("JSSDB_CASES").unwrap_or(1000)).map(|_| change(&mut Gen { r: &mut r, tables: vec![], windows: vec![] })).collect();
     let in_duckdb = |c: &String| format!("BEGIN;\n{c};\nSELECT * FROM t;\nROLLBACK");
     let Some(theirs) = duckdb(script, &changes.iter().map(in_duckdb).collect::<Vec<_>>()) else { return };
     let mut sizes = std::collections::BTreeSet::new();

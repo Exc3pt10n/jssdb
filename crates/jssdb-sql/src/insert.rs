@@ -1,7 +1,7 @@
 //! `INSERT`. The new rows are computed completely before any of them is stored, so the query may
 //! read the table itself.
 
-use crate::change::One;
+use crate::change::{One, rows_with};
 use crate::compile::{compile_rows, compile_values};
 use crate::parser::{self, InsertFrom, clip};
 use crate::types::Type;
@@ -38,23 +38,27 @@ fn one_row() -> Vec<Field> {
     vec![Field::new("x", DataType::Int64, false)]
 }
 
-pub(crate) fn compile_insert(insert: parser::Insert, catalog: &dyn Catalog) -> Res<Insert> {
-    let parser::Insert { table, pos, columns: names, from } = insert;
-    let schema = schema_of(catalog, &table, pos)?;
+/// Where the columns are that get a value. None of the others may forbid NULL.
+pub(crate) fn named_columns(pos: usize, names: Option<&[(usize, String)]>, schema: &Schema) -> Res<Vec<usize>> {
+    let Some(names) = names else { return Ok((0..schema.fields.len()).collect()) };
     let mut columns = Vec::new();
-    for (at, name) in names.iter().flatten() {
+    for (at, name) in names {
         match schema.index_of(name) {
             None => return semantic(*at, format!("unknown column '{}'", clip(name))),
             Some(i) if columns.contains(&i) => return semantic(*at, format!("column '{}' is named twice", clip(name))),
             Some(i) => columns.push(i),
         }
     }
-    if names.is_none() {
-        columns = (0..schema.fields.len()).collect();
-    }
     if let Some((_, f)) = schema.fields.iter().enumerate().find(|(i, f)| !f.nullable && !columns.contains(i)) {
         return semantic(pos, format!("column '{}' needs a value, since it cannot be NULL", clip(&f.name)));
     }
+    Ok(columns)
+}
+
+pub(crate) fn compile_insert(insert: parser::Insert, catalog: &dyn Catalog) -> Res<Insert> {
+    let parser::Insert { table, pos, columns: names, from } = insert;
+    let schema = schema_of(catalog, &table, pos)?;
+    let columns = named_columns(pos, names.as_deref(), schema)?;
     let types: Vec<_> = columns.iter().map(|i| Type::of(schema.fields[*i].ty, schema.fields[*i].meaning)).collect();
     let from = match from {
         InsertFrom::Select(at, s) => From::Query(compile_rows(at, &s, &types, catalog)?),
@@ -137,13 +141,6 @@ impl Insert {
                 rows
             }
         };
-        let width = schema.fields.len();
-        let whole = |row: Vec<Value>| {
-            let mut out = vec![Value::Null; width];
-            self.columns.iter().zip(row).for_each(|(c, v)| out[*c] = v);
-            out
-        };
-        let rows: Vec<_> = rows.into_iter().map(whole).collect();
-        Ok(Table::from_rows(schema.fields.clone(), &rows)?)
+        Ok(rows_with(schema, &self.columns, rows)?)
     }
 }

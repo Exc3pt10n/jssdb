@@ -5,7 +5,7 @@ use common::{changed, db, prepare};
 use jssdb_execution::{Backend, Limits, execute};
 use jssdb_sql::{ErrorKind, Statement, compile, compile_statement};
 use jssdb_storage::{Column, Database, Dictionary, LoadError, Room, Source, Table, Zones, load_csv};
-use jssdb_types::{Schema, Value};
+use jssdb_types::{DataType, Field, Schema, Value};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -73,12 +73,13 @@ fn what_is_refused() {
         ("DELETE FROM t RETURNING *", Unsupported, "RETURNING"),
         ("DELETE FROM t WHERE id = 1 RETURNING id", Unsupported, "RETURNING"),
         ("DELETE FROM t LIMIT 2", Unsupported, "LIMIT in DELETE"),
-        ("DELETE FROM t USING u WHERE t.id = u.id", Unsupported, "USING"),
-        ("DELETE FROM t WHERE id IN (SELECT id FROM u)", Unsupported, "subqueries in DELETE and UPDATE"),
-        ("DELETE FROM t WHERE b OR id = (SELECT max(id) FROM t)", Unsupported, "subqueries in DELETE and UPDATE"),
-        ("UPDATE t SET n = row_number() OVER (ORDER BY id)", Semantic, "window functions are not allowed in DELETE and UPDATE"),
-        ("DELETE FROM t WHERE count(*) OVER () > 1", Semantic, "window functions are not allowed in DELETE and UPDATE"),
-        ("UPDATE t SET n = 1 + (SELECT max(id) FROM u)", Unsupported, "subqueries in DELETE and UPDATE"),
+        ("DELETE FROM t USING u WHERE id = 1", Semantic, "'id' is ambiguous"),
+        ("DELETE FROM t USING t WHERE true", Semantic, "'t' is used twice"),
+        ("DELETE FROM t USING u RIGHT JOIN m ON u.id = m.id", Unsupported, "RIGHT or FULL JOIN behind a comma"),
+        ("DELETE FROM t WHERE b OR id IN (SELECT id FROM u)", Unsupported, "whole part of WHERE"),
+        ("UPDATE t SET n = row_number() OVER (ORDER BY id)", Semantic, "window functions are not allowed in DELETE, UPDATE and MERGE"),
+        ("DELETE FROM t WHERE count(*) OVER () > 1", Semantic, "window functions are not allowed in DELETE, UPDATE and MERGE"),
+        ("UPDATE t SET n = (SELECT id FROM u)", Unsupported, "may return several rows"),
         ("WITH a AS (SELECT id FROM t) DELETE FROM t", Syntax, "expected SELECT"),
         ("DELETE FROM a.t", Unsupported, "schema-qualified"),
         ("DELETE FROM t; DELETE FROM u", Syntax, "expected end"),
@@ -89,10 +90,23 @@ fn what_is_refused() {
         ("UPDATE t SET nope = 1", Semantic, "unknown column 'nope'"),
         ("UPDATE t SET n = nope", Semantic, "unknown column 'nope'"),
         ("UPDATE t SET n = 1, n = 2", Semantic, "set twice"),
-        ("UPDATE t SET n = max(n)", Semantic, "aggregates are not allowed in SET"),
+        ("UPDATE t SET n = max(n)", Semantic, "aggregates are not allowed here"),
         ("UPDATE t SET n = x", Unsupported, "CAST from f64 to i64"),
         ("UPDATE t SET n = 'a'", Unsupported, "CAST from utf8 to i64"),
-        ("UPDATE t SET n = 1 FROM u", Unsupported, "FROM in UPDATE"),
+        ("UPDATE t SET n = 1 FROM nope", Semantic, "unknown table 'nope'"),
+        ("UPDATE t SET n = 1 FROM u ORDER BY id", Unsupported, "ORDER in UPDATE"),
+        ("UPDATE t SET * = u FROM u", Unsupported, "name the columns"),
+        ("MERGE INTO t USING u ON t.id = u.id", Syntax, "expected WHEN"),
+        ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN INSERT VALUES (1)", Semantic, "can only be inserted"),
+        ("MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED THEN DELETE", Semantic, "can only be inserted"),
+        ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE WHEN MATCHED AND t.b THEN DELETE", Semantic, "never reached"),
+        ("MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED THEN INSERT (n) VALUES (1)", Semantic, "'id' needs a value"),
+        ("MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED THEN INSERT (id) VALUES (1, 2)", Semantic, "1 columns need a value, but there are 2"),
+        ("MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED THEN INSERT (id) VALUES (t.id)", Semantic, "'t.id'"),
+        ("MERGE INTO t USING u ON id = u.id WHEN NOT MATCHED THEN INSERT (id) VALUES (1)", Semantic, "'id' is ambiguous"),
+        ("MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED BY SOURCE THEN UPDATE SET n = u.id", Semantic, "'u.id'"),
+        ("MERGE INTO t USING u ON t.id = (SELECT max(id) FROM m) WHEN MATCHED THEN DELETE", Unsupported, "ON of MERGE"),
+        ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET n = sum(u.id)", Semantic, "aggregates are not allowed"),
         ("UPDATE e SET d = 'soon'", Semantic, "not a date"),
     ] {
         let e = compile_statement(sql, &db()).expect_err(sql);
@@ -109,6 +123,54 @@ fn what_is_refused() {
         ("UPDATE t SET n = 1 / (id - 1)", "zero"),
         ("DELETE FROM t WHERE 1 / (id - 1) = 1", "zero"),
         ("UPDATE t SET n = n * 9223372036854775807", "overflow"),
+    ] {
+        let e = prepare(&db(), sql).expect_err(sql).to_string();
+        assert!(e.contains(part), "{sql}\n{e}");
+    }
+}
+
+#[test]
+fn other_tables() {
+    // u has the ids 1, 3, 3 and 9 with w 1.0, 2.0, 3.0 and 4.0.
+    assert_eq!(ids("DELETE FROM t USING u WHERE t.id = u.id"), "2 4 5");
+    assert_eq!(ids("DELETE FROM t WHERE id IN (SELECT id FROM u)"), "2 4 5");
+    assert_eq!(ids("DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.id = t.id) AND n > 1"), "1 2 3");
+    assert_eq!(ids("DELETE FROM t a USING u JOIN m ON u.id = m.id WHERE a.id = m.id + 1"), "1 3 5");
+    // The table itself keeps its rows until the statement is done.
+    assert_eq!(ids("DELETE FROM t WHERE id = (SELECT max(id) FROM t) OR id < (SELECT count(*) FROM t) - 3"), "2 3 4");
+    assert_eq!(ids("DELETE FROM t USING t AS other WHERE t.g = other.g AND t.id > other.id"), "1 2 4");
+    assert_eq!(after("UPDATE t SET n = id + (SELECT max(id) FROM u), x = (SELECT count(*) FROM u WHERE u.id = t.id) WHERE id > 2")[2..],
+        ["3 a 12 2.0 NULL", "4 NULL 13 0.0 true", "5 b 14 0.0 false"]);
+    assert_eq!(after("UPDATE t SET x = w, n = n + u.id FROM u WHERE t.id = u.id AND w < 3")[3..], ["1 a 11 1.0 true", "3 a 33 2.0 NULL"]);
+    // Several rows that say the same are no problem.
+    assert_eq!(after("UPDATE t SET n = u.id FROM u WHERE t.id = u.id").len(), 5);
+    let e = prepare(&db(), "UPDATE t SET x = w FROM u WHERE t.id = u.id").unwrap_err().to_string();
+    assert!(e.contains("several rows with different values belong to one row of 't'"), "{e}");
+}
+
+#[test]
+fn merge() {
+    let all = "MERGE INTO t USING (SELECT id, min(w) AS w FROM u GROUP BY id) AS s ON t.id = s.id \
+               WHEN MATCHED AND w < 2 THEN DELETE WHEN MATCHED THEN UPDATE SET x = w, n = s.id \
+               WHEN NOT MATCHED THEN INSERT (id, x) VALUES (s.id, w) \
+               WHEN NOT MATCHED BY SOURCE AND t.id > 4 THEN UPDATE SET g = 'gone'";
+    assert_eq!(after(all), ["2 b NULL 1.5 false", "4 NULL 40 -2.0 true", "3 a 3 2.0 NULL", "5 gone 50 4.0 false", "9 NULL NULL 4.0 NULL"]);
+    assert_eq!(prepare(&db(), all).unwrap().1.rows(), 4);
+    assert_eq!(ids("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE"), "2 4 5");
+    assert_eq!(ids("MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED BY SOURCE THEN DELETE"), "1 3");
+    assert_eq!(ids("MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED BY TARGET AND w > 5 THEN DO NOTHING WHEN NOT MATCHED THEN INSERT VALUES (u.id, 'x', 1, 2, true)"), "1 2 3 4 5 9");
+    assert_eq!(ids("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED AND t.id = 1 THEN DO NOTHING WHEN MATCHED THEN DELETE"), "1 2 4 5");
+    assert_eq!(ids("MERGE INTO t USING u ON false WHEN NOT MATCHED THEN INSERT (id) VALUES (u.id + 10)"), "1 2 3 4 5 11 13 13 19");
+    // No key in ON, and nothing to do for a condition that is NULL.
+    assert_eq!(ids("MERGE INTO t USING u ON t.id > u.id AND u.id > 1 WHEN MATCHED AND NULL THEN DELETE WHEN NOT MATCHED BY SOURCE THEN DELETE"), "4 5");
+    // One row by its values, whether it is there or not.
+    let put = |id: i64| format!("MERGE INTO t USING (SELECT {id} AS id, 'new' AS g) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET g = s.g WHEN NOT MATCHED THEN INSERT (id, g) VALUES (s.id, s.g)");
+    assert_eq!(after(&put(3))[4], "3 new 30 NULL NULL");
+    assert_eq!(after(&put(6))[5], "6 new NULL NULL NULL");
+    for (sql, part) in [
+        ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET x = w", "several rows with different values"),
+        ("MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED THEN INSERT (id) VALUES (NULL)", "NULL in non-nullable column 'id'"),
+        ("MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED THEN INSERT (id) VALUES (1 / (u.id - 9))", "zero"),
     ] {
         let e = prepare(&db(), sql).expect_err(sql).to_string();
         assert!(e.contains(part), "{sql}\n{e}");
@@ -133,6 +195,33 @@ fn rows_across_pieces() {
     assert_eq!((all.removed.len(), all.rows()), (1, n));
 }
 
+/// With other tables the pieces have 2^22 rows.
+#[test]
+fn joins_across_pieces() {
+    let (n, edge) = ((1i64 << 22) + 1000, 1i64 << 22);
+    let ints = |v: Vec<i64>| Column::from_parts(jssdb_storage::ColumnData::Int64(v.into()), None, n as usize).unwrap();
+    let mut d = Database::default();
+    let fields = ["id", "k"].map(|n| Field::new(n, DataType::Int64, false)).to_vec();
+    d.insert("t", Table::new(Schema::new(fields), vec![ints((0..n).collect()), ints((0..n).map(|i| i % 3).collect())]).unwrap());
+    let ids = [7, edge - 1, edge, edge + 1, n, n + 1];
+    d.insert("u", load_csv(&format!("id:i64\n{}\n", ids.map(|i| i.to_string()).join("\n"))).unwrap());
+    let run = |sql: &str| {
+        let Statement::Change(c) = compile_statement(sql, &d).unwrap() else { panic!() };
+        c.prepare(&d, |p, d| execute(p, d, Backend::Vectorized(Default::default()), Limits::default()).map(|r| r.rows)).unwrap()
+    };
+    let edge = edge as usize;
+    let r = run("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED AND t.id > 7 THEN DELETE WHEN MATCHED THEN UPDATE SET k = -1 WHEN NOT MATCHED THEN INSERT VALUES (u.id, 0)");
+    // Rows at the edge are found once, and only those are new that are in no piece.
+    assert_eq!((r.removed, r.inserted), (vec![7..8, edge - 1..edge + 2], 2));
+    let mut added = common::table_rows(&r.added);
+    added.sort_by(|a, b| jssdb_execution::row_cmp(a, b));
+    assert_eq!(added, [(7, -1), (n, 0), (n + 1, 0)].map(|(i, k)| vec![Value::Int64(i), Value::Int64(k)]));
+    let r = run("DELETE FROM t WHERE id = (SELECT max(id) - 1 FROM t) OR id = (SELECT min(id) FROM t)");
+    assert_eq!(r.removed, [0..1, n as usize - 2..n as usize - 1]);
+    let r = run("MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED BY SOURCE THEN DELETE");
+    assert_eq!(r.removed, [0..7, 8..edge - 1, edge + 2..n as usize]);
+}
+
 /// `prepare` notices a table that has changed since, also if it has the same columns in another order.
 #[test]
 fn a_changed_schema_is_refused() {
@@ -142,8 +231,12 @@ fn a_changed_schema_is_refused() {
     let new = Table::new(Schema::new(fields), old.columns().iter().rev().cloned().collect()).unwrap();
     for sql in ["DELETE FROM t WHERE id = 1", "UPDATE t SET n = id"] {
         let Statement::Change(c) = compile_statement(sql, &d).unwrap() else { panic!() };
-        let run = |t: &Table| c.prepare(t, |p, d| execute(p, d, Backend::Reference, Limits::default()).map(|r| r.rows));
-        assert!(run(&new).unwrap_err().to_string().contains("'t' was changed"));
+        let run = |t: &Table| {
+            let mut d = Database::default();
+            d.insert("t", t.clone());
+            c.prepare(&d, |p, d| execute(p, d, Backend::Reference, Limits::default()).map(|r| r.rows))
+        };
+        assert!(run(&new).unwrap_err().to_string().contains("'t' is gone or was changed"));
         assert!(run(old).is_ok());
     }
 }
@@ -203,7 +296,9 @@ fn large_tables_are_changed_without_loading_them() {
         let Statement::Change(c) = compile_statement(sql, &d).unwrap() else { panic!() };
         let run = |t: &Table, bytes: usize| {
             let run = |p: &_, d: &_| execute(p, d, Backend::Vectorized(Default::default()), Limits::default()).map(|r| r.rows);
-            c.prepare_in(t, Room { bytes, dir: None }, run).unwrap()
+            let mut d = Database::default();
+            d.insert("t", t.clone());
+            c.prepare_in(&d, Room { bytes, dir: None }, run).unwrap()
         };
         let want = run(&whole, usize::MAX);
         for bytes in [0, 1 << 22, usize::MAX] {
