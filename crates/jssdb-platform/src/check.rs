@@ -854,7 +854,6 @@ impl Checker<'_> {
         }
     }
 
-    /// Whether a report can find a rate for each row, also for planned ones.
     fn lights(&mut self, file: &str, r: &Report) {
         for (name, l) in &r.lights {
             if !r.measures.iter().any(|m| m.0 == *name) && !r.computed.iter().any(|c| c.name == *name) {
@@ -868,6 +867,7 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether a report can find a rate for each row, also for planned ones.
     fn convert(&mut self, file: &str, r: &Report, columns: &Columns) {
         let (p, Some(c)) = (self.p, &r.convert) else { return };
         let Some(rates) = p.rates.get(&c.rates.0) else {
