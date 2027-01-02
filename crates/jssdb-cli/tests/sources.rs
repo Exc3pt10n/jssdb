@@ -648,7 +648,7 @@ fn mysql_is_a_source() {
 
     // The driver of MariaDB does not find the key itself if the server is a MySQL.
     let said = app(&["vorschlag", "PROJEKT", "jssdb_test.Auf trag", "--quelle", "erp"]);
-    assert!(!said.contains("keinen Primärschlüssel"), "{said}");
+    assert!(!said.contains("keinen eindeutigen Schlüssel"), "{said}");
     assert!(p.read("tabellen/auf_trag.yaml").contains("schluessel: [auftrags_nr, pos]"));
     let raw = p.read("tabellen/auf_trag_roh.yaml");
     assert!(raw.contains("betrag: {typ: \"dezimal(15,2)\"") && raw.contains("geaendert: {typ: \"zeitpunkt\""), "{raw}");
@@ -708,21 +708,28 @@ fn oracle_is_a_source() {
     let app = |args: &[&str]| p.run(password, &[&["app"], args].concat()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
     app(&["quelle", "PROJEKT", "erp", &format!("odbc:{address}")]);
     assert!(app(&["quelle", "PROJEKT", "erp"]).contains(&format!("{owner}.\"Jssdb test\"\n")));
-    let propose = || p.run(password, &["app", "vorschlag", "PROJEKT", &format!("{owner}.Jssdb test"), "--quelle", "erp"]);
     // Oracle takes some seconds until it reads a table as of one moment that has just been created.
-    let said = (0..20).find_map(|_| match propose() {
+    let readable = |p: &Project| (0..20).find_map(|_| match p.run(password, &["app", "vorschlag", "PROJEKT", &format!("{owner}.Jssdb test"), "--quelle", "erp"]) {
         Err(e) if e.contains("ORA-01466") => {
             std::thread::sleep(std::time::Duration::from_secs(1));
             None
         }
         done => Some(done.unwrap()),
     }).expect("the table stays unreadable");
-    assert!(!said.contains("keinen Primärschlüssel"), "{said}");
+    let said = readable(&p);
+    assert!(!said.contains("keinen eindeutigen Schlüssel"), "{said}");
     let raw = p.read("tabellen/jssdb_test_roh.yaml");
     p.write("tabellen/jssdb_test_roh.yaml", &raw.replace("betrag: {typ: \"gleitkomma\"", "betrag: {typ: \"dezimal(18,2)\""));
     app(&["ausfuehren", "PROJEKT"]);
     assert_eq!(p.query("SELECT ja, betrag, name, zeit, dauer, lang FROM jssdb_test_roh WHERE nr = 1"),
         ["true|9999999999999999.99|Grüße €|2026-12-31 23:30:00.5|+01 02:03:04.000000|x"]);
     assert_eq!(p.query("SELECT COUNT(*), COUNT(ja), SUM(CASE WHEN ja THEN 1 ELSE 0 END) FROM jssdb_test_roh"), ["3000|3000|1500"]);
+    // A key that Oracle does not check is none.
+    sql("ALTER TABLE \"Jssdb test\" MODIFY PRIMARY KEY DISABLE");
+    sql("INSERT INTO \"Jssdb test\" (\"Nr.\") VALUES (1)");
+    let p = Project::new("oracle-key");
+    p.run(password, &["app", "quelle", "PROJEKT", "erp", &format!("odbc:{address}")]).unwrap();
+    let said = readable(&p);
+    assert!(said.contains("keinen eindeutigen Schlüssel"), "{said}");
     sql("DROP TABLE \"Jssdb test\"");
 }

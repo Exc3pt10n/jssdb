@@ -268,21 +268,27 @@ impl Odbc {
             return self.connection.columns(catalog, schema, name).map_err(message);
         }
         // The function of its driver (23.26) gives wrong numbers there and sometimes ends the whole program.
-        let owner = schema.map_or(String::new(), |s| format!(" AND OWNER = {}", oracle_text(s)));
+        let owner = schema.map_or(String::new(), |s| format!(" AND OWNER = {}", quoted(s)));
         self.all(&format!("SELECT NULL, OWNER, TABLE_NAME, COLUMN_NAME, NULL, DATA_TYPE FROM ALL_TAB_COLUMNS \
-                           WHERE TABLE_NAME = {}{owner} ORDER BY OWNER, COLUMN_ID", oracle_text(name)))
+                           WHERE TABLE_NAME = {}{owner} ORDER BY OWNER, COLUMN_ID", quoted(name)))
     }
 
-    /// The columns of the primary key. Empty if the driver does not know, and then the values have to tell.
+    /// The columns of the primary key. Empty if the driver does not know, or if the database does not check
+    /// the key, as is common in warehouses. Then the values have to tell.
     fn primary_key(&self, catalog: Option<&str>, schema: Option<&str>, name: &str) -> Result<Vec<String>, String> {
         let first = |rows: Vec<Row>, at: usize| rows.into_iter().filter_map(|r| r.into_iter().nth(at).flatten()).collect::<Vec<_>>();
         if self.product == Product::Oracle {
-            let owner = oracle_text(schema.unwrap_or_default());
+            let owner = quoted(schema.unwrap_or_default());
             return Ok(first(self.all(&format!(
                 "SELECT k.COLUMN_NAME FROM ALL_CONSTRAINTS c JOIN ALL_CONS_COLUMNS k ON k.OWNER = c.OWNER AND k.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
-                 WHERE c.CONSTRAINT_TYPE = 'P' AND c.OWNER = {owner} AND c.TABLE_NAME = {} ORDER BY k.POSITION", oracle_text(name)))?, 0));
+                 WHERE c.CONSTRAINT_TYPE = 'P' AND c.STATUS = 'ENABLED' AND c.VALIDATED = 'VALIDATED' AND c.OWNER = {owner} AND c.TABLE_NAME = {} ORDER BY k.POSITION", quoted(name)))?, 0));
         }
         let key = first(self.connection.primary_key(catalog, schema, name).unwrap_or_default(), 3);
+        if self.product == Product::Db2 && !key.is_empty() {
+            let checked = self.all(&format!("SELECT ENFORCED FROM SYSCAT.TABCONST WHERE TYPE = 'P' AND TABSCHEMA = {} AND TABNAME = {}",
+                                            quoted(schema.unwrap_or_default()), quoted(name)));
+            return Ok(if checked.is_ok_and(|r| first(r, 0) == ["Y"]) { key } else { Vec::new() });
+        }
         // The driver of MariaDB finds none in MySQL 8 and later.
         let Some(c) = catalog.filter(|c| self.product == Product::MySql && key.is_empty() && ![*c, name].iter().any(|n| n.contains(['\'', '\\']))) else {
             return Ok(key);
@@ -308,8 +314,8 @@ impl Odbc {
     }
 }
 
-/// A text in the SQL of Oracle, where a backslash has no meaning.
-fn oracle_text(text: &str) -> String {
+/// A text in the SQL of Oracle and Db2, where a backslash has no meaning.
+fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 

@@ -897,6 +897,8 @@ Everything said above about copies, `neu_ab`, passwords and backups holds here t
 - On Linux take `libdb2o.so`, which IBM names for unixODBC: `Driver=/opt/ibm/clidriver/lib/libdb2o.so;Hostname=db.firma.de;Port=50000;Protocol=TCPIP;Database=ERP;UID=leser`. Tried was the one that comes with the server, not the separate package from IBM, and not Windows.
 - Passwords are as with Oracle: no `;`, and `Driver=` in the address.
 - Each table is read with what was committed then, so the tables of a run are not as of one moment. A locked table ends the run after a minute.
+- A primary key that is `NOT ENFORCED` is not used, because its values can occur twice. The same holds for one that is disabled or not validated in Oracle.
+- A query can change data there (`WITH x AS (SELECT * FROM FINAL TABLE (INSERT ...))`). JSSDB takes that back at the end of the run, but the rows are locked until then, so give JSSDB a user who may only read.
 - Not tried: Db2 for z/OS and for i. They need a license of their own from IBM, for the client or the server.
 
 1 million rows with four columns take about 5 seconds from Oracle until all tables are stored and 4 if nothing has changed, from Db2 6 and 4 (one run each, 4-core cloud machine, 2027-01-02).
