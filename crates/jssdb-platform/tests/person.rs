@@ -511,3 +511,29 @@ fn a_file_with_her_name_is_not_named_in_the_runs() {
     assert!(runs.contains("aber noch nicht überall") && runs.contains("gelöscht 1.csv"), "{runs}");
     assert!(!runs.contains("Erika"), "{runs}");
 }
+
+#[test]
+fn files_of_sap_lose_a_person_too() {
+    let list = "Liste                 1\n\n|   Kdnr|Name         |Monat|Betrag |\n-----------------\n|   4711|Erika Muster |    1|  10,00|\n|   4712|Otto Beispiel|    1|  20,00|\n|   4713|Ida Probe    |    1|  30,00|\n|*      |             |     |  60,00|\n";
+    let wide: Vec<u8> = "\u{feff}".encode_utf16().chain(list.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    for (i, bytes) in [list.as_bytes().to_vec(), list.replace('\n', "\r").into_bytes(), wide].into_iter().enumerate() {
+        let f = project(&format!("sap{i}"));
+        f.write("p/daten/liste.txt", bytes);
+        let fields = "{kdnr: {typ: ganzzahl, spalte: Kdnr}, name: {typ: text, spalte: Name}, monat: {typ: ganzzahl, spalte: Monat}, betrag: {typ: 'dezimal(15,2)', spalte: Betrag}}";
+        let raw = format!("tabelle: l_roh\nart: rohdaten\ndatei: daten/liste.txt\ntrennzeichen: '|'\ndezimalzeichen: ','\nkopfzeile: {}\nsummenzeilen: weglassen\nfelder: {fields}\n", if i == 1 { 2 } else { 3 });
+        // Without line feeds, lines without anything do not count.
+        f.write("p/tabellen/l_roh.yaml", &raw);
+        f.write("p/tabellen/l.yaml", "tabelle: l\nart: bestand\nschluessel: [kunde, monat]\nkennzahlen: {betrag: 'dezimal(15,2)'}\naus: umrechnungen/l.sql\n");
+        f.write("p/umrechnungen/l.sql", "SELECT kdnr AS kunde, monat, betrag FROM l_roh");
+        let out = f.ok(&["ausfuehren", "@p"]);
+        assert!(out.contains("1 Summenzeile weggelassen"), "{out}");
+        assert_eq!(f.query("SELECT COUNT(*), SUM(betrag) FROM l"), ["3|60.00"]);
+        f.delete(&["kunde=4711"]);
+        let left = f.read("p/daten/liste.txt");
+        assert!(!left.contains("Erika") && !left.contains("4711") && left.contains("Otto Beispiel") && !left.contains("|*"), "{left}");
+        // Read anew, the sum is not missed.
+        f.write("p/tabellen/l_roh.yaml", format!("{raw}leerzeichen: weglassen\n"));
+        f.ok(&["ausfuehren", "@p"]);
+        assert_eq!(f.query("SELECT COUNT(*), SUM(betrag) FROM l_roh"), ["2|50.00"]);
+    }
+}

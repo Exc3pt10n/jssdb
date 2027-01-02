@@ -1,11 +1,12 @@
 //! Reads deliveries of all kinds as lines of texts, which `csv` then turns into values.
 
 use crate::model::Project;
-use crate::csv::{Decoder, Format, Record, Splitter, decode, records};
+use crate::csv::{CELLS, Decoder, EITHER, Format, Note, Record, Splitter, decode, is_latin, is_wide, plain_number, records};
 use calamine::{Data, Reader, Sheets};
 use jssdb_types::Value;
 use jssdb_storage::{Room, Table};
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -142,7 +143,7 @@ impl Part {
 pub fn lines(file: &str, bytes: &[u8], part: &Part, format: &Format) -> Result<(Vec<Record>, Format), String> {
     let (lines, format) = match kind(file) {
         Kind::Csv => (records(&decode(bytes, format.latin)?, format.separator)?, *format),
-        Kind::Excel => return Ok((together(part, &mut Book::open(bytes)?)?, Format::default())),
+        Kind::Excel => return Ok((together(part, &mut Book::open(bytes)?)?, CELLS)),
         Kind::Parquet => (parquet(bytes)?, Format::default()),
     };
     Ok((from_head(lines, part)?, format))
@@ -177,6 +178,8 @@ fn together(part: &Part, book: &mut Book) -> Result<Vec<Record>, String> {
             lines.remove(0);
             if !places.iter().enumerate().all(|(i, p)| *p == Some(i)) || lines.first().is_some_and(|r| r.values.len() != places.len()) {
                 for r in &mut lines {
+                    let notes = std::mem::take(&mut r.notes).into_iter();
+                    r.notes = notes.flat_map(|(from, n)| places.iter().enumerate().filter(move |(_, p)| **p == Some(from)).map(move |(to, _)| (to, n))).collect();
                     r.values = places.iter().map(|p| p.and_then(|i| r.values.get(i).cloned()).unwrap_or_default()).collect();
                 }
             }
@@ -231,14 +234,17 @@ impl Look {
         match kind(&path.to_string_lossy()) {
             Kind::Csv if size > whole => {
                 let step = (size - PLACE_BYTES.min(size)) / (PLACES - 1);
-                for place in 0..PLACES {
+                let mut start = [0; 2];
+                file.read_exact(&mut start).map_err(wrong)?;
+                // Lines cannot be found in UTF-16 from the middle on.
+                for place in (0..PLACES).filter(|_| !is_wide(&start)) {
                     file.seek(SeekFrom::Start(place * step)).map_err(wrong)?;
                     let mut some = Vec::new();
                     file.by_ref().take(PLACE_BYTES).read_to_end(&mut some).map_err(wrong)?;
                     look.bytes.extend_from_slice(whole_lines(&some, place == 0));
                     look.first.get_or_insert(look.bytes.len());
                 }
-                if look.first != Some(0) {
+                if look.first.is_some_and(|n| n > 0) {
                     return Ok(look);
                 }
                 // Not even one line ended.
@@ -294,7 +300,7 @@ impl Look {
     pub fn lines(&self, file: &str, part: &Part, format: &Format) -> Result<(Vec<Record>, Format), String> {
         match &self.records {
             Some(r) => Ok((r.clone(), Format::default())),
-            None if kind(file) == Kind::Excel => Ok((together(part, &mut Book::Known(self.sheets()?))?, Format::default())),
+            None if kind(file) == Kind::Excel => Ok((together(part, &mut Book::Known(self.sheets()?))?, CELLS)),
             None => lines(file, &self.bytes, part, format),
         }
     }
@@ -330,7 +336,11 @@ pub fn each_line(
     path: &Path, part: &Part, format: &Format, room: Room, each: &mut dyn FnMut(Record, &Format) -> Result<(), String>,
 ) -> Result<(), String> {
     let wrong = |e: std::io::Error| format!("nicht lesbar: {e}");
-    let written = if kind(&path.to_string_lossy()) == Kind::Csv { *format } else { Format::default() };
+    let written = match kind(&path.to_string_lossy()) {
+        Kind::Csv => *format,
+        Kind::Excel => CELLS,
+        Kind::Parquet => Format::default(),
+    };
     let mut begun = false;
     let missing = || format!("die Zeile {} mit den Überschriften ist leer oder fehlt", part.header);
     let mut from_head = |r: Record| {
@@ -345,8 +355,9 @@ pub fn each_line(
     };
     match kind(&path.to_string_lossy()) {
         Kind::Csv => {
+            let latin = format.latin && is_latin_file(path).map_err(wrong)?;
             let mut file = File::open(path).map_err(wrong)?;
-            let (mut decoder, mut splitter) = (Decoder::new(format.latin), Splitter::new(format.separator));
+            let (mut decoder, mut splitter) = (Decoder::new(latin), Splitter::new(format.separator));
             let mut bytes = vec![0; 1 << 18];
             loop {
                 let n = match file.read(&mut bytes) {
@@ -371,9 +382,34 @@ pub fn each_line(
     if begun || part.header == 0 { Ok(()) } else { Err(missing()) }
 }
 
+/// Whether a file is not UTF-8 or UTF-16 all over, see `is_latin`. Mostly the first umlaut tells.
+fn is_latin_file(path: &Path) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let (mut bytes, mut rest) = (vec![0; 1 << 18], Vec::new());
+    loop {
+        let n = match file.read(&mut bytes) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            n => n?,
+        };
+        let is_start = rest.is_empty();
+        rest.extend_from_slice(&bytes[..n]);
+        if n == 0 {
+            return Ok(is_latin(&rest, true));
+        }
+        if is_start && is_wide(&rest) {
+            return Ok(false);
+        }
+        match std::str::from_utf8(&rest) {
+            Err(e) if e.error_len().is_some() => return Ok(true),
+            Err(e) => drop(rest.drain(..e.valid_up_to())),
+            Ok(_) => rest.clear(),
+        }
+    }
+}
+
 /// A workbook that is read, or one whose sheets are known.
 enum Book<'a> {
-    Open(Box<Sheets<Cursor<&'a [u8]>>>),
+    Open(Box<Sheets<Cursor<&'a [u8]>>>, &'a [u8]),
     Known(&'a [Sheet]),
 }
 
@@ -383,12 +419,21 @@ fn unreadable(e: &calamine::Error) -> String {
 
 impl Book<'_> {
     fn open(bytes: &[u8]) -> Result<Book<'_>, String> {
-        calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).map(|b| Book::Open(Box::new(b))).map_err(|e| unreadable(&e))
+        calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).map(|b| Book::Open(Box::new(b), bytes)).map_err(|e| {
+            let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1000)]).trim_start_matches('\u{feff}').trim_start().to_ascii_lowercase();
+            if start.starts_with('<') || start.starts_with("mime-version") {
+                return "die Datei heißt nur wie eine Excel-Datei und enthält eine Webseite, wie SAP sie manchmal so speichert. Öffne sie in Excel und speichere sie als .xlsx".into();
+            }
+            if !bytes.is_empty() && crate::csv::decode(bytes, true).is_ok() {
+                return "die Datei heißt nur wie eine Excel-Datei und enthält Text, wie SAP ihn manchmal so speichert. Gib ihr die Endung .csv, dann liest JSSDB sie".into();
+            }
+            unreadable(&e)
+        })
     }
 
     fn names(&self) -> Vec<String> {
         match self {
-            Book::Open(b) => b.sheet_names(),
+            Book::Open(b, _) => b.sheet_names(),
             Book::Known(all) => all.iter().map(|s| s.0.clone()).collect(),
         }
     }
@@ -396,15 +441,94 @@ impl Book<'_> {
     /// The lines of a sheet that are not empty.
     fn sheet(&mut self, name: &str) -> Result<Vec<Record>, String> {
         match self {
-            Book::Open(b) => {
+            Book::Open(b, bytes) => {
                 let range = b.worksheet_range(name).map_err(|e| unreadable(&e))?;
                 let first = range.start().map_or(0, |(row, _)| row as usize) + 1;
-                let rows = range.rows().enumerate().map(|(i, row)| Record { line: first + i, values: row.iter().map(cell).collect() });
+                let signs = signs(&range);
+                let mut open = HashMap::<u32, Vec<usize>>::new();
+                // Only other programs than Excel leave out a result, and then the cell has no value at all.
+                if let Sheets::Xlsx(book) = &mut **b
+                    && range.cells().any(|c| *c.2 == Data::Empty)
+                    && has_formulas(bytes)
+                {
+                    let wrong = |e: calamine::XlsxError| unreadable(&e.into());
+                    let mut cells = book.worksheet_cells_reader(name).map_err(wrong)?;
+                    while let Some(c) = cells.next_formula().map_err(wrong)? {
+                        let (at, left) = (c.get_position(), range.start().map_or(0, |s| s.1));
+                        if !c.get_value().is_empty() && range.get_value(at) == Some(&Data::Empty) {
+                            open.entry(at.0).or_default().push((at.1 - left) as usize);
+                        }
+                    }
+                }
+                let rows = range.rows().enumerate().map(|(i, row)| {
+                    let mut r = Record::new(first + i, row.iter().map(cell).collect());
+                    for (c, v) in row.iter().enumerate() {
+                        if let Data::String(s) = v && is_unclear(s) {
+                            r.notes.push((c, signs[c].map_or(Note::Unclear, Note::Decimal)));
+                        }
+                    }
+                    if !open.is_empty() {
+                        r.notes.extend(open.get(&((first + i - 1) as u32)).into_iter().flatten().map(|c| (*c, Note::Uncomputed)));
+                    }
+                    r
+                });
                 Ok(rows.filter(|r| r.values.iter().any(|v| !v.is_empty())).collect())
             }
             Book::Known(all) => all.iter().find(|s| s.0 == name).map_or_else(|| Ok(Vec::new()), |s| s.1.clone()),
         }
     }
+}
+
+/// Whether a text is a number with a point as decimal sign and another one with a comma.
+fn is_unclear(s: &str) -> bool {
+    let s = s.trim();
+    s.len() < 40 && s.contains([',', '.']) && s.starts_with(|c: char| c.is_ascii_digit() || "+-\u{2212}".contains(c))
+        && matches!((plain_number(s, ','), plain_number(s, '.')), (Some(a), Some(b)) if a != b)
+}
+
+/// The decimal sign of the texts in each column, if some of them can be read in one way only and all of these agree.
+fn signs(range: &calamine::Range<Data>) -> Vec<Option<char>> {
+    let mut found = vec![[false; 2]; range.width()];
+    for (_, c, v) in range.used_cells() {
+        let Data::String(s) = v else { continue };
+        let s = s.trim();
+        if s.len() < 40 && s.contains([',', '.']) && plain_number(s, EITHER).is_some() && !is_unclear(s) {
+            for (i, d) in [',', '.'].into_iter().enumerate() {
+                found[c][i] |= plain_number(s, d).is_some();
+            }
+        }
+    }
+    found.into_iter().map(|f| match f {
+        [true, false] => Some(','),
+        [false, true] => Some('.'),
+        _ => None,
+    }).collect()
+}
+
+/// Whether any sheet has formulas. Looking for those without a result takes as long as reading the sheets.
+fn has_formulas(bytes: &[u8]) -> bool {
+    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else { return true };
+    (0..zip.len()).any(|i| {
+        let Ok(mut file) = zip.by_index(i) else { return true };
+        if !file.name().is_ok_and(|n| n.contains("worksheets/")) {
+            return false;
+        }
+        let (mut piece, mut kept) = (vec![0; 1 << 16], 0);
+        loop {
+            match file.read(&mut piece[kept..]) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    let end = kept + n;
+                    if piece[..end].windows(3).any(|w| matches!(w, b"<f>" | b"<f " | b"<f/") || w == b":f>" || w == b":f ") {
+                        return true;
+                    }
+                    kept = end.min(2);
+                    piece.copy_within(end - kept..end, 0);
+                }
+                Err(_) => return true,
+            }
+        }
+    })
 }
 
 pub fn cell(c: &Data) -> String {
@@ -449,7 +573,7 @@ fn each_record(t: &Table, each: &mut dyn FnMut(Record) -> Result<(), String>) ->
 fn each_record_of(t: &Table, places: &[Range<usize>], each: &mut dyn FnMut(Record) -> Result<(), String>) -> Result<(), String> {
     const PIECE: usize = 1 << 13;
     let fields = &t.schema().fields;
-    each(Record { line: 1, values: fields.iter().map(|f| f.name.clone()).collect() })?;
+    each(Record::new(1, fields.iter().map(|f| f.name.clone()).collect()))?;
     let text = |(f, v): (&jssdb_types::Field, Value)| match v {
         Value::Null => String::new(),
         // Models have no time zones, so such times arrive in UTC, like those of a database.
@@ -462,7 +586,7 @@ fn each_record_of(t: &Table, places: &[Range<usize>], each: &mut dyn FnMut(Recor
         let from = rows.start;
         let columns = t.read_rows(&all, std::slice::from_ref(&rows)).map_err(|e| e.to_string())?;
         for r in 0..rows.len() {
-            each(Record { line: from + r + 2, values: fields.iter().zip(columns.iter().map(|c| c.get(r))).map(text).collect() })?;
+            each(Record::new(from + r + 2, fields.iter().zip(columns.iter().map(|c| c.get(r))).map(text).collect()))?;
         }
     }
     Ok(())

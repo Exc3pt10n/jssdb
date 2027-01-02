@@ -1,10 +1,12 @@
 //! The files of a project that name somebody: deliveries, which are written anew, and others, which people have to correct.
 
 use super::*;
-use crate::build::{checksums, file_checksum, holds, is_usable};
-use crate::csv::{decode, encode, value};
+use crate::build::{checksums, file_checksum, holds, is_usable, sum_lines};
+use crate::model::SumLines;
+use crate::csv::{Record, decode, decode_part, encode, is_latin, is_wide, trims, value, windows};
 use crate::source::{Found, Kind as Written, each_line, kind};
 use crate::users::{create_private, create_private_dir, patiently};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
@@ -106,15 +108,24 @@ fn delivery(p: &Project, db: &Database, g: &Gone, file: &str, tables: &[(&String
         return Ok(None);
     }
     let old = std::fs::read(&path).map_err(|e| e.reason())?;
-    let (mut new, mut rows) = (old.clone(), 0);
-    for (name, _) in tables {
-        match rewrite(p, g, name, &new) {
+    // Places of values can be replaced in files with one byte for a separator only.
+    let plain = if is_wide(&old) { decode(&old, false).map_or_else(|_| old.clone(), |t| format!("\u{feff}{t}").into_bytes()) } else { old.clone() };
+    let (mut new, mut rows) = (plain.clone(), 0);
+    for (name, f) in tables {
+        let t = &p.tables[*name];
+        // Without the lines about somebody the sums of a file are wrong, and would count as data or stop a run.
+        let without = rewrite(p, g, name, &new, &HashSet::new()).and_then(|(bytes, n, gone)| {
+            let sums = if gone && t.sums == SumLines::LeaveOut { sum_lines(t, f, &new)? } else { HashSet::new() };
+            if sums.is_empty() { Ok((bytes, n)) } else { rewrite(p, g, name, &new, &sums).map(|r| (r.0, r.1)) }
+        });
+        match without {
             Ok((bytes, n)) => (new, rows) = (bytes, n),
-            Err(_) if decode(&old, p.tables[*name].format.latin).is_ok_and(|t| g.without(&t).is_none()) => return Ok(None),
+            Err(_) if p.tables[*name].format.latin && !is_wide(&old) && g.without(&windows(&old)).is_none() => return Ok(None),
+            Err(_) if decode(&old, false).is_ok_and(|t| g.without(&t).is_none()) => return Ok(None),
             Err(_) => return as_a_whole(),
         }
     }
-    if new == old {
+    if new == plain {
         return Ok(None);
     }
     if rows == 0 {
@@ -189,13 +200,13 @@ fn has_rows(p: &Project, g: &Gone, name: &str, path: &Path) -> Result<bool, Stri
     let t = &p.tables[name];
     let (mut found, mut columns) = (false, None);
     each_line(path, &t.part, &t.format, Database::default().loading_room(), &mut |line, format| {
-        let Some(h) = &columns else {
-            columns = Some(head(p, g, name, &line.values));
+        let Some((h, trims)) = &columns else {
+            columns = Some((head(p, g, name, &line.values), trims(t, &line, format)));
             return Ok(());
         };
         found |= line.values.iter().any(|v| g.without(v).is_some());
         for (i, group, f) in h.iter().flat_map(|h| &h.keys) {
-            let v = line.values.get(*i).and_then(|v| value(v, f.ty, format)).unwrap_or(Value::Null);
+            let v = line.values.get(*i).and_then(|v| value(if *trims { v.trim() } else { v }, f.ty, format)).unwrap_or(Value::Null);
             found |= v != Value::Null && g.find(group, &f.ty.field("", true).show(&v)).is_some();
         }
         Ok(())
@@ -221,8 +232,9 @@ fn split(bytes: &[u8], separator: u8) -> Vec<Line> {
             b'"' if quoted => quoted = false,
             _ if quoted => {}
             b'"' if i == cell => quoted = true,
-            b'\n' => {
-                let end = if i > cell && bytes[i - 1] == b'\r' { i - 1 } else { i };
+            b'\r' if matches!(bytes.get(i + 1), Some(b'\n' | b'\r')) => {}
+            b'\n' | b'\r' => {
+                let end = bytes[cell..i].iter().rposition(|b| *b != b'\r').map_or(cell, |n| cell + n + 1);
                 cells.push(cell..end);
                 out.push(Line { all: start..i + 1, cells: std::mem::take(&mut cells) });
                 (start, cell) = (i + 1, i + 1);
@@ -242,13 +254,14 @@ fn split(bytes: &[u8], separator: u8) -> Vec<Line> {
     out
 }
 
-/// A file without the lines about somebody, or with others in their place, and how many lines with data it has.
-fn rewrite(p: &Project, g: &Gone, name: &str, bytes: &[u8]) -> Result<(Vec<u8>, usize), String> {
+/// A file without the lines about somebody and without `sums`, or with others in their place. Also how many lines with
+/// data it has, and whether some are gone.
+fn rewrite(p: &Project, g: &Gone, name: &str, bytes: &[u8], sums: &HashSet<usize>) -> Result<(Vec<u8>, usize, bool), String> {
     let t = &p.tables[name];
-    let (latin, separator) = (t.format.latin, t.format.separator as u8);
+    let (latin, separator) = (is_latin(bytes, t.format.latin), t.format.separator as u8);
     decode(bytes, latin)?;
     let text = |r: &Range<usize>| -> Result<String, String> {
-        let raw = decode(&bytes[r.clone()], latin)?;
+        let raw = decode_part(&bytes[r.clone()], latin)?;
         Ok(match raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
             Some(s) => s.replace("\"\"", "\""),
             None => raw,
@@ -259,23 +272,27 @@ fn rewrite(p: &Project, g: &Gone, name: &str, bytes: &[u8]) -> Result<(Vec<u8>, 
         encode(&if quote { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.into() }, latin)
     };
     let (mut out, mut done, mut rows, mut line, mut columns) = (Vec::new(), 0, 0, 1, None);
+    let (mut trim, mut gone) = (false, false);
     for l in split(bytes, separator) {
         let number = line;
-        line += bytes[l.all.clone()].iter().filter(|b| **b == b'\n').count();
+        // As `csv::Splitter` counts them.
+        let all = &bytes[l.all.clone()];
+        line += all.iter().filter(|b| **b == b'\n').count() + usize::from(all.ends_with(b"\r"));
         let cells = l.cells.iter().map(text).collect::<Result<Vec<_>, _>>()?;
         if cells.iter().all(String::is_empty) {
             continue;
         }
         let mut new = cells.clone();
         if number >= t.part.header && columns.is_none() {
+            trim = trims(t, &Record::new(number, cells.clone()), &t.format);
             columns = Some(head(p, g, name, &cells).ok_or("die Überschriften fehlen")?);
             continue;
         }
         let Some(h) = &columns else { continue };
-        let mut fate = super::Fate::Same;
+        let mut fate = if sums.contains(&number) { super::Fate::Gone } else { super::Fate::Same };
         for (i, group, f) in &h.keys {
             let field = f.ty.field("", true);
-            let v = cells.get(*i).and_then(|v| value(v, f.ty, &t.format)).unwrap_or(Value::Null);
+            let v = cells.get(*i).and_then(|v| value(if trim { v.trim() } else { v }, f.ty, &t.format)).unwrap_or(Value::Null);
             let Some(e) = Some(&v).filter(|v| **v != Value::Null).and_then(|v| g.find(group, &field.show(v))) else { continue };
             if !e.sums {
                 fate = super::Fate::Gone;
@@ -289,6 +306,7 @@ fn rewrite(p: &Project, g: &Gone, name: &str, bytes: &[u8]) -> Result<(Vec<u8>, 
             fate = super::Fate::Changed;
         }
         if fate == super::Fate::Gone {
+            gone = true;
             out.extend(&bytes[done..l.all.start]);
             done = l.all.end;
             continue;
@@ -307,7 +325,7 @@ fn rewrite(p: &Project, g: &Gone, name: &str, bytes: &[u8]) -> Result<(Vec<u8>, 
         }
     }
     out.extend(&bytes[done..]);
-    Ok((out, rows))
+    Ok((out, rows, gone))
 }
 
 /// All files of the project that are no deliveries, and not those that are looked after otherwise.
@@ -338,7 +356,7 @@ fn others(p: &Project, deliveries: &BTreeSet<String>) -> Result<Vec<String>, Str
 fn has_words(path: &Path, g: &Gone) -> bool {
     let says = |bytes: &[u8]| {
         let utf8 = String::from_utf8_lossy(bytes);
-        utf8.lines().any(|l| g.without(l).is_some()) || bytes.iter().any(|b| *b > 127) && std::str::from_utf8(bytes).is_err() && decode(bytes, true).is_ok_and(|t| t.lines().any(|l| g.without(l).is_some()))
+        utf8.lines().any(|l| g.without(l).is_some()) || bytes.iter().any(|b| *b > 127) && std::str::from_utf8(bytes).is_err() && windows(bytes).lines().any(|l| g.without(l).is_some())
     };
     if path.file_name().is_some_and(|n| g.without(&n.to_string_lossy()).is_some()) {
         return true;

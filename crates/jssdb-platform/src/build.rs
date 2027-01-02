@@ -278,6 +278,12 @@ fn definition(t: &Table, schema: &[Field]) -> String {
     if t.whole {
         text += " whole";
     }
+    if t.sums == crate::model::SumLines::LeaveOut {
+        text += " without sums";
+    }
+    if t.trims {
+        text += " trimmed";
+    }
     if t.order.is_some() || t.deleted.is_some() {
         text += &format!(" {:?}", [&t.order, &t.deleted].map(|c| c.as_ref().map(|c| &c.0)));
     }
@@ -481,6 +487,11 @@ fn load_raw(
         }
     }
     c.warnings.extend(notes.warnings);
+    match notes.left_out {
+        0 => {}
+        1 => c.note += ", 1 Summenzeile weggelassen",
+        n => c.note += &format!(", {n} Summenzeilen weggelassen"),
+    }
     c.work = Work { read: Some(notes.read as i64), aside: notes.aside as i64, ..Work::default() };
     Ok(c)
 }
@@ -492,6 +503,26 @@ struct Notes {
     /// Rows that came from the source, with those that were set aside.
     read: usize,
     aside: usize,
+    /// Lines with the sum of others that were not loaded.
+    left_out: usize,
+}
+
+impl Notes {
+    /// Take in what there is to say about a file, and return the lines that do not fit.
+    fn hear(&mut self, p: &Project, from: &str, name: &str, o: csv::Outcome) -> Vec<csv::Bad> {
+        self.left_out += o.left_out.len();
+        self.warnings.extend(o.warnings.into_iter().map(|w| format!("{from}: {w}")));
+        // A query may leave them out already.
+        let is_known = |f: &crate::untidy::Found| f.label.as_ref().is_some_and(|l| {
+            let text = format!("'{}'", l.replace('\'', "''"));
+            p.tables.iter().any(|(n, t)| n != name && t.sql.1.contains(&text))
+        });
+        let kept: Vec<_> = o.kept.into_iter().filter(|f| !is_known(f)).collect();
+        if !kept.is_empty() {
+            self.warnings.push(format!("{from}: {}", csv::says_sums(&kept)));
+        }
+        o.bad
+    }
 }
 
 /// Remember lines that do not fit, or stop because of them. They replace those of the same delivery.
@@ -758,6 +789,16 @@ pub fn is_usable(t: &Table, file: &Found, bytes: &[u8]) -> Result<bool, String> 
     Ok(any)
 }
 
+/// The numbers of the lines of a file that are left out because they have the sum of others.
+pub fn sum_lines(t: &Table, file: &Found, bytes: &[u8]) -> Result<HashSet<usize>, String> {
+    let (lines, format) = source::lines(&file.name, bytes, &t.part, &t.format)?;
+    let mut lines = lines.into_iter();
+    let Some(head) = lines.next() else { return Ok(HashSet::new()) };
+    let mut reading = csv::Reading::new(&head, &format, t, &file.star)?;
+    lines.try_for_each(|l| reading.line(l, &mut |_| Ok(())))?;
+    Ok(reading.finish()?.left_out.into_iter().collect())
+}
+
 /// The checksum that the rows of this file have, and the one that they will have once it has other bytes.
 pub fn checksums(p: &Project, t: &Table, file: Found, new: &[u8]) -> Result<[String; 2], String> {
     let d = deliver(p, t, file)?;
@@ -816,7 +857,8 @@ fn replace_delivery(
         return done("die Datei ist unverändert".into(), version, last, old.rows(), What::Nothing);
     }
     let mut all = Gather::new(fields, room);
-    let (rows, bad) = depot.read(t, &mut d, room, &mut |r| all.push(r))?;
+    let (rows, said) = depot.read(t, &mut d, room, &mut |r| all.push(r))?;
+    let bad = notes.hear(p, from, name, said);
     if rows == 0 {
         let why = bad.first().map_or(String::new(), |b| format!(". {b}"));
         return Err(format!("{from}: die Datei hat keine brauchbaren Zeilen und würde alles in {name} löschen{why}"));
@@ -896,8 +938,9 @@ fn load_files(
     let same_model = old.is_some_and(|t| t.schema().fields == fields && basis.is_some_and(|b| b.definition == new_definition && b.rows == t.rows() as i64));
 
     let mut read = |depot: &mut Depot, d: &mut Delivered, number: i64, into: &mut Gather| -> Result<usize, String> {
-        let (rows, bad) = depot.read(t, d, room, &mut |r| into.push(r))?;
+        let (rows, said) = depot.read(t, d, room, &mut |r| into.push(r))?;
         let from = &d.file.name;
+        let bad = notes.hear(p, from, name, said);
         if let (true, true, Some(first)) = (many, rows == 0, bad.first()) {
             return Err(format!("{from}: keine Zeile ist brauchbar. {first}"));
         }

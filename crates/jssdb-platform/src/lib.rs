@@ -84,6 +84,7 @@ mod total;
 mod tries;
 mod twice;
 mod unpack;
+mod untidy;
 mod unused;
 mod transport;
 mod updates;

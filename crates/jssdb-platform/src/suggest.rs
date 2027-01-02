@@ -3,7 +3,7 @@
 
 use crate::changes;
 use crate::connect::{Described, Texts};
-use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, value};
+use crate::csv::{self, DateFormat, EITHER, Format, Note, Record, decode, plain_number, records, value};
 use crate::database::ident;
 use crate::extend;
 use crate::meaning::{Fresh, alike, are_values_of, comparable, matches};
@@ -13,6 +13,7 @@ use crate::sap;
 use crate::stream::{self, Message};
 use crate::sheets;
 use crate::source::{Look, Kind as FileKind, Part, SHEET, fits, kind as file_kind};
+use crate::untidy::{self, Found as Sum, Odd, Said, Sums, Verdict};
 use crate::yaml::quote;
 use jssdb_types::{Meaning, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -229,7 +230,12 @@ fn names_something(name: &str) -> bool {
         "konto", "kostenstelle", "kostenart", "auftrag", "beleg", "position", "pos", "filiale", "kunde", "artikel", "lieferant", "rechnung",
         "werk", "account", "order", "customer",
     ];
-    ["jahr", "year"].contains(&name) || THINGS.contains(&name) || name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
+    // As lists of SAP call them.
+    const SAP: [&str; 19] = [
+        "bukr", "buchungskreis", "kreditor", "debitor", "sachkonto", "hauptbuchkonto", "vkorg", "verkaufsorganisation", "vtweg", "gsbe", "gsber", "geschaeftsbereich",
+        "kokrs", "kostenrechnungskreis", "lort", "lgort", "lagerort", "profitcenter", "prctr",
+    ];
+    ["jahr", "year"].contains(&name) || THINGS.contains(&name) || SAP.contains(&name) || name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
 }
 
 /// Whether a name speaks of a year, as `baujahr` does. `umsatz_lfd_jahr` does too, so only the values tell.
@@ -365,7 +371,8 @@ fn number_type(values: &[&str], format: &Format) -> Option<Type> {
         let v = v.trim().trim_start_matches('-');
         v.len() > 1 && v.starts_with('0') && v.as_bytes()[1].is_ascii_digit()
     };
-    if values.iter().any(leading_zero) || may_be_codes(values, format) {
+    // Numbers that Excel has shortened are those of articles, not amounts.
+    if values.iter().any(leading_zero) || may_be_codes(values, format) || values.iter().any(|v| untidy::is_shortened(v)) {
         return None;
     }
     if all(values, Type::INTEGER, format) {
@@ -383,12 +390,15 @@ fn number_type(values: &[&str], format: &Format) -> Option<Type> {
 
 pub(crate) fn date_type(values: &[&str], format: &Format) -> Option<Type> {
     let time = Type { ty: Type::INTEGER.ty, meaning: Meaning::Timestamp };
-    [Type::DATE, time].into_iter().find(|t| all(values, *t, format))
+    // No days at all are more likely to be codes.
+    [Type::DATE, time].into_iter().find(|t| all(values, *t, format) && values.iter().any(|v| value(v, *t, format) != Some(Value::Null)))
 }
+
+const NEEDS_ROWS: &str = "die Datei braucht eine Zeile mit Überschriften und mindestens eine Zeile mit Werten";
 
 fn enough(records: &[Record]) -> Result<(), String> {
     match records.len() {
-        0 | 1 => Err("die Datei braucht eine Zeile mit Überschriften und mindestens eine Zeile mit Werten".into()),
+        0 | 1 => Err(NEEDS_ROWS.into()),
         _ => Ok(()),
     }
 }
@@ -414,18 +424,15 @@ pub(crate) fn detect(file: &str, sheet: Option<String>, look: &Look, questions: 
             // A line break within a value may have been taken for the end of a line.
             questions.truncate(before);
         }
-        let (format, records) = done?;
+        let (format, header, records) = done?;
+        part.header = header;
         return Ok((format, part, records));
     }
     let (mut records, format) = look.lines(file, &part, &Format::default())?;
     enough(&records)?;
-    // Titles above a table fill fewer cells than its headings.
-    let filled = |r: &Record| r.values.iter().filter(|v| !v.is_empty()).count();
-    let most = records.iter().take(20).map(filled).max().unwrap_or(0);
-    let head = records.iter().position(|r| filled(r) == most).unwrap_or(0);
+    let head = heading(&records, &format);
     if head > 0 {
-        let is_value = |v: &String| !v.trim().is_empty() && (plain_number(v.trim(), format.decimal).is_some() || date_type(&[v], &format).is_some());
-        if filled(&records[head - 1]) > 1 && records[head].values.iter().any(is_value) {
+        if filled_in(&records[head - 1]) > 1 && records[head].values.iter().any(|v| is_value(v, &format)) {
             questions.push(format!("Die Überschriften stehen vielleicht in mehreren Zeilen, denn in Zeile {} stehen schon Werte, und die Zeile darüber hat mehrere Einträge. \
                                     JSSDB braucht genau eine Zeile mit Überschriften, sonst fehlt eine mit Daten. Schreib sie in der Datei in eine Zeile", records[head].line));
         }
@@ -434,39 +441,130 @@ pub(crate) fn detect(file: &str, sheet: Option<String>, look: &Look, questions: 
         records.drain(..head);
         enough(&records)?;
     }
+    settle_cells(&mut records, questions);
+    tidy(&mut records, &format, questions);
     // Columns without any content are only formatted.
-    let used: Vec<bool> = (0..records[0].values.len()).map(|i| records.iter().any(|r| !r.values[i].trim().is_empty())).collect();
-    for r in &mut records {
-        let mut used = used.iter();
-        r.values.retain(|_| used.next().is_some_and(|u| *u));
-    }
+    keep_columns(&mut records, |records, i| records.iter().any(|r| !r.values[i].trim().is_empty()));
+    enough(&records)?;
     Ok((format, part, records))
 }
 
+fn filled_in(r: &Record) -> usize {
+    r.values.iter().filter(|v| !v.trim().is_empty()).count()
+}
+
+fn is_value(v: &str, format: &Format) -> bool {
+    let v = v.trim();
+    !v.is_empty() && ([',', '.'].iter().any(|d| plain_number(v, *d).is_some()) || date_type(&[v], format).is_some())
+}
+
+/// Where the headings are. Titles above a table fill fewer cells than these.
+fn heading(records: &[Record], format: &Format) -> usize {
+    let some = &records[..records.len().min(20)];
+    let most = some.iter().map(filled_in).max().unwrap_or(0);
+    // One column may lack its heading.
+    let is_head = |i: usize| {
+        let (r, next) = (&some[i], some.get(i + 1));
+        let n = filled_in(r);
+        n == most || n > 1 && n + 1 == most && !r.values.iter().any(|v| is_value(v, format)) && next.is_some_and(|n| filled_in(n) == most && n.values.iter().any(|v| is_value(v, format)))
+    };
+    (0..some.len()).find(|i| is_head(*i)).unwrap_or(0)
+}
+
+fn keep_columns(records: &mut [Record], keep: impl Fn(&[Record], usize) -> bool) {
+    let used: Vec<bool> = (0..records[0].values.len()).map(|i| keep(records, i)).collect();
+    if used.iter().all(|u| *u) {
+        return;
+    }
+    for r in records {
+        let mut used = used.iter();
+        r.values.retain(|_| used.next().is_some_and(|u| *u));
+    }
+}
+
+/// Writes texts such as 1.234 in cells as the numbers that they are, and asks about those that could be two.
+fn settle_cells(records: &mut [Record], questions: &mut Vec<String>) {
+    let mut asked = HashSet::new();
+    let (head, rows) = records.split_at_mut(1);
+    // A column with other texts is not made of numbers.
+    let is_amount: Vec<bool> = (0..head[0].values.len()).map(|i| rows.iter().all(|r| r.values[i].trim().is_empty() || r.note(i).is_some() || plain_number(r.values[i].trim(), EITHER).is_some())).collect();
+    for r in rows {
+        for (i, note) in std::mem::take(&mut r.notes) {
+            let heading = head[0].values[i].trim();
+            match note {
+                Note::Uncomputed if asked.insert((i, false)) => questions.push(format!(
+                    "In der Spalte \"{heading}\" stehen Formeln, deren Ergebnis nicht in der Datei steht, zuerst in Zeile {}. Der Lauf bricht dort ab. Öffne die Datei in Excel und speichere sie neu", r.line)),
+                Note::Unclear if is_amount[i] => {
+                    if asked.insert((i, true)) {
+                        questions.push(format!("In der Spalte \"{heading}\" stehen Zahlen als Text, zum Beispiel \"{}\" in Zeile {}, und nichts sagt, ob Punkt oder Komma das Dezimalzeichen ist. Deshalb nehme ich die ganze \
+                                                Spalte als Text, und im Bericht fehlt sie als Kennzahl. Mach in Excel Zahlen daraus, mit Daten, Text in Spalten, und schlage dann neu vor", r.values[i].trim(), r.line));
+                    }
+                    // So nobody takes it for the number 1.234 of a cell.
+                    r.values[i] = r.values[i].replace('.', ",");
+                }
+                Note::Decimal(d) if is_amount[i] => {
+                    let number = plain_number(r.values[i].trim(), d).unwrap_or_default();
+                    if asked.insert((i, true)) {
+                        questions.push(format!("In der Spalte \"{heading}\" stehen Zahlen als Text. Andere dort haben ein {} als Dezimalzeichen, {} in Zeile {} ist also {}. Stimmt das?",
+                            if d == ',' { "Komma" } else { "Punkt" }, r.values[i].trim(), r.line, number.replace('.', ",")));
+                    }
+                    r.values[i] = number;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Takes out what is no data: lines around a list, headings that come again, and columns without a heading.
+fn tidy(records: &mut Vec<Record>, format: &Format, questions: &mut Vec<String>) {
+    let head = records[0].clone();
+    let before = records.len();
+    let mut first = true;
+    records.retain(|r| std::mem::take(&mut first) || !untidy::is_rule(r) && !untidy::is_head(r, &head));
+    if untidy::is_list(&head, format.separator) {
+        records.iter_mut().flat_map(|r| &mut r.values).for_each(|v| *v = v.trim().into());
+    } else if records.len() < before && records.len() > 1 {
+        questions.push(format!("Zeilen, die nur die Überschriften wiederholen, überspringe ich ({}). Stimmt das?", before - records.len()));
+    }
+    for (i, _) in head.values.iter().enumerate().filter(|(_, h)| h.trim().is_empty()) {
+        if let Some((r, v)) = records.iter().skip(1).find_map(|r| Some((r, r.values.get(i)?)).filter(|(_, v)| !v.trim().is_empty() && Said::of(v).is_none())) {
+            questions.push(format!("Spalte {} hat keine Überschrift, aber Werte, zum Beispiel \"{}\" in Zeile {}. Ich lasse sie weg. Wird sie gebraucht, dann gib ihr in der Datei eine Überschrift", i + 1, v.trim(), r.line));
+        }
+    }
+}
+
 /// How the file is written, its records, and what remains unclear.
-fn detect_csv(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Vec<Record>), String> {
-    let mut format = Format { latin: std::str::from_utf8(bytes).is_err(), ..Format::default() };
-    if format.latin {
-        questions.push("Die Datei ist kein UTF-8. Ich nehme windows-1252 an. Sind die Umlaute richtig?".into());
+fn detect_csv(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, usize, Vec<Record>), String> {
+    let mut format = Format { latin: csv::is_latin(bytes, true), ..Format::default() };
+    if bytes.starts_with(b"PK\x03\x04") {
+        return Err("die Datei ist keine CSV-Datei, sondern gepackt, vermutlich eine Arbeitsmappe aus Excel. Dann gib ihr die Endung .xlsx".into());
     }
     let text = decode(bytes, format.latin)?;
-    // The separator that cuts all records into the same number of values, the more the better.
-    let cut = |separator| -> Option<(usize, char, Vec<Record>)> {
-        let r = records(&text, separator).ok()?;
-        let width = r.first()?.values.len();
-        // A heading with separators in it means that some line has too many or too few values.
-        let alone = width > 1 || !r[0].values[0].contains([';', ',', '\t', '|']);
-        (alone && r.iter().all(|r| r.values.len() == width)).then_some((width, separator, r))
-    };
-    let best = [';', ',', '\t', '|'].into_iter().rev().filter_map(cut).max_by_key(|c| c.0);
-    let Some((width, separator, records)) = best else {
-        return Err("die Zeilen haben verschieden viele Werte, egal ob ; , | oder ein Tabulator trennt".into());
-    };
+    if format.latin {
+        let example = text.split(|c: char| !c.is_alphanumeric() && c.is_ascii()).find(|w| !w.is_ascii()).unwrap_or("");
+        questions.push(format!("Die Datei ist kein UTF-8. Ich nehme windows-1252 an, dann steht dort zum Beispiel \"{example}\". Sind die Umlaute richtig?"));
+    }
+    let Cut { separator, header, records, misfits } = cut(&text)?;
+    let width = records[0].values.len();
     if width == 1 {
         questions.push("Ich finde nur eine Spalte. Ist das richtig, oder trennt ein ungewöhnliches Zeichen die Werte?".into());
     }
-    enough(&records)?;
+    if let Some((line, n)) = misfits.first() {
+        let more = if misfits.len() > 1 { format!(" und {} weitere", misfits.len() - 1) } else { String::new() };
+        questions.push(format!("Zeile {line}{more} hat andere Spalten als die Überschriften ({n} Werte statt {width}). Der erste Lauf bricht dort ab, damit nichts unbemerkt fehlt. Steht das Trennzeichen in einem Text? Dann gehört \
+                                der Text in Anführungszeichen. Sind solche Zeilen keine Daten, etwa ein Vermerk am Ende, dann überspringt sie 'falsche_zeilen: aussortieren'"));
+    }
+    if header > 0 && !text.trim_start_matches('\u{feff}').starts_with("sep=") {
+        questions.push(format!("Die Überschriften stehen vermutlich in Zeile {header}, darüber ein Titel. Stimmt das?"));
+    }
     format.separator = separator;
+    let mut records = records;
+    tidy(&mut records, &format, questions);
+    // Those without a heading may still say which lines are sums.
+    keep_columns(&mut records, |records, i| records.iter().any(|r| !r.values[i].trim().is_empty()));
+    let (width, records) = (records[0].values.len(), records);
+    enough(&records)?;
     let columns: Vec<_> = (0..width).map(|i| filled(&records, i)).filter(|c| !c.is_empty()).collect();
 
     let numbers = |decimal| {
@@ -485,6 +583,9 @@ fn detect_csv(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Vec<
     // Other columns say nothing about one that somebody has written in another way.
     for i in 0..width {
         let (heading, values) = (records[0].values[i].trim(), filled(&records, i));
+        if heading.is_empty() {
+            continue;
+        }
         let (ours, theirs) = (number_type(&values, &format).is_some(), values.iter().all(|v| plain_number(v.trim(), other).is_some()));
         if ours && theirs && let Some(v) = values.iter().find(|v| unclear(v)) {
             questions.push(format!("Zahlen wie {v} in der Spalte \"{heading}\" sind mehrdeutig. Ich nehme ein {sign} als Dezimalzeichen an, {v} ist also {}. Stimmt das?",
@@ -509,7 +610,95 @@ fn detect_csv(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Vec<
     if dates(format.date) > 0 && other.is_some_and(|o| dates(o) == dates(format.date)) {
         questions.push("Bei den Daten mit / ist unklar, ob zuerst der Tag oder der Monat steht. Ich nehme den Tag an. Stimmt das?".into());
     }
-    Ok((format, records))
+    Ok((format, header, records))
+}
+
+/// The lines of a CSV file, cut at the separator that fits best.
+struct Cut {
+    separator: char,
+    /// The number of the line with the headings, or 0 if it is the first one.
+    header: usize,
+    records: Vec<Record>,
+    /// Lines with other columns, and how many.
+    misfits: Vec<(usize, usize)>,
+}
+
+fn cut(text: &str) -> Result<Cut, String> {
+    const DIFFERENT: &str = "die Zeilen haben verschieden viele Werte, egal ob ; , | oder ein Tabulator trennt";
+    if text.trim().is_empty() {
+        return Err("die Datei ist leer".into());
+    }
+    let mut failed = None;
+    // Excel can write the separator into the first line.
+    let named = text.strip_prefix("sep=").and_then(|t| t.chars().next()).filter(|c| c.is_ascii() && !matches!(c, '\r' | '\n' | '"'));
+    let candidates: Vec<char> = named.map_or_else(|| vec!['|', '\t', ',', ';'], |n| vec![n]);
+    let mut best: Option<((bool, usize), Cut)> = None;
+    for separator in candidates {
+        let all = match records(text, separator) {
+            Ok(r) => r,
+            Err(e) => {
+                failed.get_or_insert(e);
+                continue;
+            }
+        };
+        let data: Vec<&Record> = all.iter().skip(usize::from(named.is_some())).filter(|r| !untidy::is_rule(r)).collect();
+        let Some(first) = data.first() else { continue };
+        // Most lines have the columns of the table. A title above it has others, or nothing in them.
+        let mut widths = HashMap::<usize, usize>::new();
+        data.iter().for_each(|r| *widths.entry(r.values.len()).or_default() += 1);
+        let usual = widths.iter().max_by_key(|(w, n)| (**n, **w)).map_or(0, |w| *w.0);
+        let fits = |head: &Record, r: &Record| untidy::fit(&mut r.clone(), head);
+        let plain = |r: &Record| !r.values.iter().any(|v| is_value(v, &Format::default()));
+        let is_head = |i: &usize| {
+            let (r, next) = (data[*i], data.get(i + 1));
+            let n = filled_in(r);
+            r.values.len() >= 2 && n >= 2 && n * 2 > r.values.len() && plain(r) && next.is_some_and(|x| fits(r, x))
+        };
+        let clean = |i: usize| data[i + 1..].iter().all(|r| fits(data[i], r));
+        let start = if data.len() > 1 && first.values.len() == usual && filled_in(first) * 2 > usual && clean(0) {
+            0
+        } else {
+            match (0..data.len().min(20)).find(is_head) {
+                Some(i) => i,
+                None => continue,
+            }
+        };
+        let head = data[start];
+        let width = head.values.len();
+        // A heading with separators in it means that some line has too many or too few values.
+        if width == 1 && head.values[0].contains([';', ',', '\t', '|']) {
+            continue;
+        }
+        // Commas in sentences cut a text into two pieces, too.
+        if start > 0 && named.is_none() && separator == ',' && (width < 3 || data.len() - start < 3) {
+            continue;
+        }
+        let is_list = untidy::is_list(head, separator);
+        let (mut kept, mut misfits) = (vec![head.clone()], Vec::new());
+        for r in &data[start + 1..] {
+            let mut r = (*r).clone();
+            let n = r.values.len();
+            if untidy::fit(&mut r, head) {
+                kept.push(r);
+            } else if !(is_list && n == 1) {
+                misfits.push((r.line, n));
+            }
+        }
+        if misfits.len() > ((data.len() - start) / 10).max(1) || kept.len() < 2 {
+            continue;
+        }
+        // With a line before it that is empty, the number has to be said only if something else stands there.
+        let header = if start > 0 || named.is_some() || all[0].line != head.line { head.line } else { 0 };
+        let rank = (misfits.is_empty() || width > 1, width);
+        if best.as_ref().is_none_or(|b| rank >= b.0) {
+            best = Some((rank, Cut { separator, header, records: kept, misfits }));
+        }
+    }
+    best.map(|b| b.1).ok_or_else(|| match (failed, text.lines().filter(|l| !l.trim().is_empty()).count()) {
+        (_, 1) => NEEDS_ROWS.into(),
+        (Some(e), _) => e,
+        _ => DIFFERENT.into(),
+    })
 }
 
 /// The values of a column that are not empty.
@@ -603,9 +792,12 @@ pub fn suggest_from(p: &Project, (name, own): (&str, bool), file: &str, sheet: O
                 }
             }
         }
-        if let Some(no_sum) = sum_row(&mut records, &format, questions) {
+        let left_out = look.is_complete() && sum_lines(&mut records, &format, questions);
+        if left_out {
+        } else if let Some(no_sum) = sum_row(&mut records, &format, questions) {
             sums = Some(no_sum).filter(|s| !s.is_empty());
         }
+        keep_columns(&mut records, |records, i| !records[0].values[i].trim().is_empty());
         if cloud.is_none() && let Some((known, t)) = same_columns(p, &records, &format) {
             let then = if fits(&t.file, file).is_some() {
                 format!("Dann lösche die neuen Dateien des Modells wieder, aber nicht {file}, und führe das Projekt aus")
@@ -672,6 +864,14 @@ pub fn suggest_from(p: &Project, (name, own): (&str, bool), file: &str, sheet: O
         if part.header > 0 {
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
+        if left_out {
+            raw.push_str("summenzeilen: weglassen\n");
+        }
+        if let Some((heading, v)) = spaced(&records, &format) {
+            raw.push_str("leerzeichen: weglassen\n");
+            questions.push(format!("In \"{}\" haben Werte Leerzeichen am Rand, zum Beispiel \"{v}\". Ich lasse sie überall weg, sonst wären es andere Werte als ohne. Stimmt das?", heading.trim()));
+            records[1..].iter_mut().flat_map(|r| &mut r.values).filter(|v| v.trim().len() < v.len()).for_each(|v| *v = v.trim().into());
+        }
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
         let star = star.or(cloud.and_then(|c| c.star));
         Ok(Found { raw, format, records, folders, types, key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star, own_field, only: [only.map(|o| o.sql), sums].into_iter().flatten().reduce(|a, b| format!("({a}) AND ({b})")), since: None, log: None })
@@ -698,7 +898,7 @@ fn widen(p: &Project, name: &str, file: &str, look: &Look) -> Result<Option<Sugg
         }
     }
     let Some((raw, t, records, format, new)) = found.filter(|f| !f.4.is_empty()) else { return Ok(None) };
-    let only = records.iter().map(|r| Record { line: r.line, values: new.iter().map(|i| r.values[*i].clone()).collect() }).collect();
+    let only = records.iter().map(|r| Record::new(r.line, new.iter().map(|i| r.values[*i].clone()).collect())).collect();
     let found = Found { raw: String::new(), folders: Vec::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, stream: None, turned: None, star: None, own_field: String::new(), only: None, since: None, log: None };
     let mut s = Suggestion::default();
     s.questions.extend(only_some(look, found.records.len()));
@@ -791,7 +991,7 @@ pub fn sap_part(file: &str, look: &Look) -> Option<sap::Part> {
 fn same_columns<'a>(p: &'a Project, records: &[Record], format: &Format) -> Option<(&'a String, &'a Table)> {
     let names = |but: &[usize]| -> HashSet<&str> {
         let all = records[0].values.iter().enumerate().filter(|(i, _)| !but.contains(i));
-        all.map(|(_, h)| h.trim()).filter(|h| *h != SHEET).collect()
+        all.map(|(_, h)| h.trim()).filter(|h| !h.is_empty() && *h != SHEET).collect()
     };
     let (there, without) = (names(&[]), names(&month_sums(records, format)));
     p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw && t.origin.is_none()).find(|(_, t)| {
@@ -827,7 +1027,7 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
         });
         let head = s.table.columns.iter().map(|c| c.0.clone()).collect();
         let rows = s.rows.into_iter().map(|r| r.into_iter().map(Option::unwrap_or_default).collect());
-        let records = std::iter::once(head).chain(rows).enumerate().map(|(i, values)| Record { line: i + 1, values }).collect();
+        let records = std::iter::once(head).chain(rows).enumerate().map(|(i, values)| Record::new(i + 1, values)).collect();
         Ok(Found {
             raw: match &s.log {
                 Some(table) => format!("quelle: {}\naenderungen_von: {}\n", s.source, quote(table)),
@@ -902,7 +1102,7 @@ pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), me
         let list = sample.list.map_or(String::new(), |l| format!("zeilen_aus: {}\n", quote(&l)));
         let (types, heads): (Vec<_>, Vec<_>) = sample.columns.iter().map(|c| (c.1, c.0.clone())).unzip();
         let about = sample.columns.iter().filter_map(|c| Some((c.0.clone(), c.2?))).collect();
-        let records = std::iter::once(heads).chain(sample.rows).enumerate().map(|(i, values)| Record { line: i + 1, values }).collect();
+        let records = std::iter::once(heads).chain(sample.rows).enumerate().map(|(i, values)| Record::new(i + 1, values)).collect();
         Ok(Found {
             folders: Vec::new(),
             raw: format!("quelle: {source}\n{of}: {}\n{}{list}", quote(topic), told.lines),
@@ -1077,11 +1277,11 @@ fn turn(records: &mut Vec<Record>, format: &Format, year: Option<&str>, only_yea
     let code = |m: u32, y: Option<u32>| y.or(named_year).map_or(m, |y| y * 100 + m);
     let said = |m: u32, y: Option<u32>| if from_name { m } else { code(m, y) };
     let list: Vec<_> = months.iter().map(|(i, m, y)| format!("{}: {}", quote(head[*i].trim()), said(*m, *y))).collect();
-    let mut out = vec![Record { line: records[0].line, values: others.iter().map(|i| head[*i].clone()).chain([MONTH.into(), VALUE.into()]).collect() }];
+    let mut out = vec![Record::new(records[0].line, others.iter().map(|i| head[*i].clone()).chain([MONTH.into(), VALUE.into()]).collect())];
     for r in &records[1..] {
         for (i, m, y) in &months {
             let values = others.iter().map(|i| r.values[*i].clone()).chain([code(*m, *y).to_string(), r.values[*i].clone()]).collect();
-            out.push(Record { line: r.line, values });
+            out.push(Record::new(r.line, values));
         }
     }
     *records = out;
@@ -1781,7 +1981,18 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
         };
         if ty == Type::TEXT && found.types.get(i).copied().flatten().is_none() {
             let told = questions.iter().any(|q| q.contains(&format!("In der Spalte \"{}\" ist das Dezimalzeichen", heading.trim())));
+            let told = told || questions.iter().any(|q| q.starts_with(&format!("In der Spalte \"{}\" stehen Zahlen als Text", heading.trim())));
             questions.extend(nearly_numbers(heading.trim(), &values, format).filter(|_| !told));
+        }
+        for (odd, v) in [Odd::Shortened, Odd::Failed, Odd::Garbled, Odd::Narrow].into_iter().filter_map(|o| Some((o, values.iter().find(|v| Odd::of(v) == Some(o))?))) {
+            questions.push(odd.says(heading, &format!("\"{}\"", v.trim())));
+        }
+        // Days as Excel counts them, from 2000 to 2100.
+        let speaks_of_days = raw.split('_').any(|p| p.ends_with("datum") || p == "date" || p == "tag");
+        let counted = ty == Type::INTEGER && speaks_of_days && values.iter().all(|v| v.trim().parse().is_ok_and(|n: i64| (36_526..73_051).contains(&n)));
+        if counted && let Ok(n) = values[0].trim().parse::<i64>() {
+            questions.push(format!("In \"{}\" stehen Zahlen wie {n}. So zählt Excel die Tage, gemeint ist wohl {}. Ich nehme sie als Zahl, und im Bericht fehlt die Zeit. Formatiere die Spalte in Excel als Datum und speichere die Datei neu",
+                heading.trim(), jssdb_types::time::format_date(n - 25_569)));
         }
         if i == 0 && ty == Type::TEXT && values.len() < records.len() - 1 && found.raw.starts_with("datei:") && !records[1].values[0].trim().is_empty() {
             questions.push(format!("In der ersten Spalte \"{}\" sind {} Zeilen leer. Gilt dort der Wert darüber, etwa weil Zellen verbunden sind? JSSDB lässt sie leer, \
@@ -1810,7 +2021,7 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
 
         let plain = ty == Type::INTEGER;
         let known = p.traits.get(&wanted).is_some_and(|t| t.ty == ty);
-        let sure = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || month || plain && (names_something(&raw) || names_year(&raw) && are_years(&values));
+        let sure = known || counted || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || month || plain && (names_something(&raw) || names_year(&raw) && are_years(&values));
         // Sales of the current year can happen to look like years.
         if plain && !known && !names_something(&raw) && names_year(&raw) && raw.contains('_') && are_years(&values) {
             questions.push(format!("In \"{}\" sehen alle Zahlen wie Jahre aus. Ich halte sie für Jahre, nicht für Mengen. Stimmt das?", heading.trim()));
@@ -1843,6 +2054,63 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
     columns
 }
 
+/// A text with spaces around it, and its heading.
+fn spaced(records: &[Record], format: &Format) -> Option<(String, String)> {
+    (0..records[0].values.len()).find_map(|i| {
+        let values = filled(records, i);
+        let v = values.iter().find(|v| Odd::of(v) == Some(Odd::Spaces))?;
+        // Numbers and days are read without them anyway.
+        (date_type(&values, format).is_none() && number_type(&values, format).is_none()).then(|| (records[0].values[i].clone(), v.to_string()))
+    })
+}
+
+/// Takes out lines with the sum of others, and says so.
+fn sum_lines(records: &mut Vec<Record>, format: &Format, questions: &mut Vec<String>) -> bool {
+    let width = records[0].values.len();
+    let said = |r: &Record| r.values.iter().find_map(|v| Some((Said::of(v)?, v.clone())));
+    let all: Vec<Option<(Said, String)>> = records.iter().map(said).collect();
+    // What is a number does not depend on lines that are none of the data.
+    let column = |i: usize| -> Option<Type> {
+        let values: Vec<&str> = records.iter().zip(&all).skip(1).filter(|(_, s)| s.is_none()).map(|(r, _)| r.values[i].as_str()).filter(|v| !v.trim().is_empty()).collect();
+        if values.is_empty() || date_type(&values, format).is_some() { None } else { number_type(&values, format) }
+    };
+    let types: Vec<Option<Type>> = (0..width).map(column).collect();
+    let (numbers, traits): (Vec<usize>, Vec<usize>) = (0..width).partition(|i| types[*i].is_some());
+    if numbers.is_empty() {
+        return false;
+    }
+    let mut sums = Sums::new(numbers.len());
+    let mut found: Vec<Sum> = Vec::new();
+    for (r, said) in records.iter().zip(&all).skip(1) {
+        let units = |i: &usize| types[*i].and_then(|ty| untidy::units(&value(&r.values[*i], ty, format)?, ty.meaning));
+        let line = untidy::Line {
+            line: r.line, said: said.as_ref().map(|(s, v)| (*s, v.as_str())), numbers: numbers.iter().map(units).collect(), traits: traits.len(),
+            empty: traits.iter().filter(|i| r.values[**i].trim().is_empty()).count(),
+        };
+        if sums.look(&line) == Verdict::Sum {
+            found.push(Sum { line: r.line, label: said.as_ref().map(|s| s.1.trim().into()) });
+        }
+    }
+    let (above, others) = sums.finish();
+    if let Some((f, _)) = above.iter().find(|f| !f.1) {
+        questions.push(format!("{} steht über den Zeilen, deren Summe sie ist, und zählt doppelt. Weglassen kann JSSDB so etwas nicht. Lösche diese Zeilen in der Datei, oder speichere sie ohne Ergebniszeilen",
+            csv::lines(std::slice::from_ref(f))));
+        return false;
+    }
+    found.extend(above.into_iter().map(|f| f.0));
+    // With a name that is no sum the run would stop. `sum_row` looks at the last one.
+    if found.is_empty() || !others.is_empty() {
+        return false;
+    }
+    found.sort_by_key(|f| f.line);
+    questions.push(format!("{} {} wohl die Summe der anderen. Ich lasse sie beim Laden weg, auch in späteren Dateien, sonst zählte alles doppelt. Stimmt das?",
+        csv::lines(&found), if found.len() == 1 { "ist" } else { "sind jeweils" }));
+    let gone: HashSet<usize> = found.iter().map(|f| f.line).collect();
+    let mut first = true;
+    records.retain(|r| std::mem::take(&mut first) || !gone.contains(&r.line));
+    true
+}
+
 /// Takes out a last row with the sum of all others. Returns the condition that keeps it out of the table, which is
 /// empty if the run refuses the row anyway.
 fn sum_row(records: &mut Vec<Record>, format: &Format, questions: &mut Vec<String>) -> Option<String> {
@@ -1853,6 +2121,9 @@ fn sum_row(records: &mut Vec<Record>, format: &Format, questions: &mut Vec<Strin
     let last = records.last()?;
     let at = last.values.iter().position(|v| WORDS.contains(&v.trim().trim_end_matches(':').to_lowercase().as_str()))?;
     let (word, line, heading) = (last.values[at].clone(), last.line, records[0].values[at].trim().to_string());
+    if heading.is_empty() {
+        return None;
+    }
     // A name that occurs more often is something else.
     if records[1..records.len() - 1].iter().any(|r| r.values[at] == word) {
         return None;

@@ -5523,7 +5523,7 @@ fn untidy_files_are_understood_or_asked_about() {
     assert_eq!(f.query("SELECT telefon, artikel, code FROM posten_roh ORDER BY telefon LIMIT 1"), ["+49 170 123 456|123 456|100-"]);
 
     let (f, out) = propose("untidy-sum", "Artikel;Menge;Betrag\nA;1;1,50\nB;2;2,50\nSumme;3;4,00\n");
-    assert!(out.contains("Zeile 4 ist wohl die Summe der anderen"), "{out}");
+    assert!(out.contains("Zeile 4 (\"Summe\") ist wohl die Summe der anderen"), "{out}");
     f.ok(&["ausfuehren", "@p"]);
     assert_eq!(f.query("SELECT COUNT(*), SUM(betrag) FROM posten"), ["2|4.00"]);
 
