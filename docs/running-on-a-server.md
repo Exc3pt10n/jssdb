@@ -43,7 +43,7 @@ Then replace the line in `/etc/jssdb/verkauf.conf`, and run `systemctl restart j
 OPTIONEN="--adresse 0.0.0.0 --port 443 --zertifikat /etc/jssdb/kette.pem --schluessel /etc/jssdb/schluessel.pem"
 ```
 
-Without a certificate a developer with an account on the server can use a tunnel: `ssh -L 4080:127.0.0.1:4080 server.firma.de`, and then `http://localhost:4080` in the browser and for `ausliefern`.
+Without a certificate a developer with an account on the server can use a tunnel: `ssh -L 4080:127.0.0.1:4080 server.firma.de`, and then `http://localhost:4080` in the browser and for `ausliefern`. If 4080 is taken on the own computer, for example by a project there, use another number in front, `ssh -L 4090:127.0.0.1:4080 ...`, and `http://localhost:4090`.
 
 ### A second backup on another machine
 

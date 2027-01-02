@@ -11,6 +11,8 @@ After=network-online.target remote-fs.target
 User=jssdb
 Group=jssdb
 UMask=0077
+# So the page names the commands of jssdb-server.
+Environment=JSSDB_SERVER=1
 EnvironmentFile=/etc/jssdb/%i.conf
 ExecStart=/opt/jssdb/aktuell/bin/jssdb app starten /var/lib/jssdb/%i --sicherungen /var/backups/jssdb $OPTIONEN
 Restart=on-failure

@@ -1150,8 +1150,8 @@ fn say_missing(all: &[String], out: &mut dyn Write) -> Done {
     all.iter().try_for_each(|m| say(out, &format!("  {}", if in_package() { m.replace("\n    jssdb app ", "\n    jssdb-server app ") } else { m.clone() })))
 }
 
-/// Whether `jssdb-server app` of the package for Linux runs this, so that the commands to go on with are its own.
-fn in_package() -> bool {
+/// Whether the package for Linux runs this, as `jssdb-server app` or as the service, so that the commands to go on with are its own.
+pub(crate) fn in_package() -> bool {
     std::env::var_os("JSSDB_SERVER").is_some()
 }
 

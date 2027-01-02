@@ -1381,7 +1381,16 @@ fn the_browser_is_served_and_other_pages_are_not() {
     ] {
         assert!(ask("POST", "/api/planung", &headers, cell).starts_with("HTTP/1.1 403"), "{headers}");
     }
-    assert!(ask("GET", mask, "Host: example.org\r\n", "").starts_with("HTTP/1.1 403"));
+    for name in ["example.org", "localhost.example.org:4080", "localhost:80.example.org", "localhost:", "localhost:+80"] {
+        assert!(ask("GET", mask, &format!("Host: {name}\r\n"), "").starts_with("HTTP/1.1 403"), "{name}");
+    }
+    // Through a tunnel of SSH the browser may use another port, but a page on another port is not this one.
+    assert!(ask("GET", mask, "Host: localhost:4999\r\n", "").contains("200 OK"));
+    let tunnel = |origin: &str| ask("POST", "/api/sperren", &format!("Host: localhost:4999\r\nOrigin: {origin}\r\nX-JSSDB: 1\r\n"), &format!("{at}&sperren=nein&merkmal=202702"));
+    assert!(tunnel("http://localhost:4999").contains("200 OK"));
+    for other in ["http://localhost:3000", "http://127.0.0.1:4999", "https://localhost:4999", "null"] {
+        assert!(tunnel(other).starts_with("HTTP/1.1 403"), "{other}");
+    }
 
     // The model changes while the server runs.
     f.change("p/berichte/absatz_bericht.yaml", "kennzahlen: [menge", "kennzahlen: [mege");

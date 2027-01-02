@@ -34,6 +34,7 @@ use crate::tls::Tls;
 use crate::upload::{self, Sent, Uploads};
 use crate::workbook;
 use crate::newer::newer;
+use crate::command::in_package;
 use crate::company::{self, Company, Failed, Way};
 use crate::openid::BACK;
 use crate::users::{Sessions, Users, user_name};
@@ -1499,11 +1500,12 @@ impl Web {
                 && r.header("origin").is_none_or(|o| own.as_deref() == Some(o))
                 && (r.method == "GET" || r.header("x-jssdb") == Some("1"));
         }
-        let names = [format!("127.0.0.1:{}", self.addr.port()), format!("localhost:{}", self.addr.port())];
-        let host = r.header("host").is_some_and(|h| names.iter().any(|n| n == h));
-        let origin = r.header("origin").is_none_or(|o| names.iter().any(|n| o == format!("http://{n}")));
+        // Any port: through a tunnel of SSH the browser may use another one than this server. A page on another
+        // port of this computer still cannot send requests here, because its origin is not the host.
+        let Some(host) = r.header("host").filter(|h| is_this_computer(h)) else { return false };
+        let origin = r.header("origin").is_none_or(|o| o.strip_prefix("http://") == Some(host));
         // A page elsewhere cannot send this header without asking first, and gets no permission.
-        host && origin && (r.method == "GET" || r.header("x-jssdb") == Some("1"))
+        origin && (r.method == "GET" || r.header("x-jssdb") == Some("1"))
     }
 
     fn answer(&self, r: &Request) -> Result<Response, Failure> {
@@ -2388,7 +2390,7 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"farben\":\"{}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        "{{\"zustand\":\"{state}\",\"farben\":\"{}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"paket\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
         colours(p),
         text(&name),
         person.company,
@@ -2398,6 +2400,8 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         rights.load(),
         !person.token.is_empty() && p.tables.iter().any(|(n, t)| upload::takes(t) && rights.upload(n)),
         if rights.load() { backup } else { "null" },
+        // The pages name commands for the server, and those of the package for Linux need the project.
+        if rights.load() && in_package() { text(&admin::project_name(&p.root)) } else { "null".into() },
         // For those who can do something about it.
         newer().filter(|_| matches!(rights, Rights::Everything)).map_or("null".into(), |(n, page)| list([text(&n), text(&page)])),
         list(p.overviews.iter().filter_map(tiles)),
@@ -2408,6 +2412,12 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
             areas("berichte", "bericht", p.reports.keys().filter(|n| rights.report(p, n) != Reach::Nothing).collect()),
             areas("planungen", "planung", p.plannings.keys().filter(|n| rights.planning(p, n) != Reach::Nothing).collect()),
         ].concat().join(","))
+}
+
+/// Whether `host` from a request names this computer itself, with a port or without.
+fn is_this_computer(host: &str) -> bool {
+    let (name, port) = host.split_once(':').unwrap_or((host, "80"));
+    ["127.0.0.1", "localhost"].contains(&name) && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
 /// The colours that the project chose for its pages.
