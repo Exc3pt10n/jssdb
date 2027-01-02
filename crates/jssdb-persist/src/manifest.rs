@@ -4,7 +4,7 @@
 use crate::change::{LogEntry, put_ranges, ranges};
 use crate::dir::Dir;
 use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
-use crate::format::{put_list, put_string, put_value, read_columns, total_size, write_plain};
+use crate::format::{put_list, put_string, put_value, read_columns, total_size, write_column};
 use crate::piece::write_packed;
 use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log};
@@ -527,10 +527,11 @@ impl Manifest {
     fn put_rows(out: &mut Vec<u8>, batch: &Table) {
         out.extend((batch.rows() as u64).to_le_bytes());
         let rows = batch.rows();
-        // Loading a column here and not below is done on several threads, too.
-        let layouts = each_column(batch.columns().iter().collect(), rows, |c| Ok(Layout::plain(c))).expect("nothing fails");
+        let plain = |c: &Column| Ok(c.dictionary_decode().unwrap_or_else(|| c.clone()));
+        let plain = each_column(batch.columns().iter().collect(), rows, plain).expect("nothing fails");
+        let layouts: Vec<Layout> = plain.iter().map(Layout::of).collect();
         layouts.iter().for_each(|l| l.put(out));
-        let sizes: Vec<usize> = batch.columns().iter().zip(&layouts).map(|(c, l)| l.size(c.data_type(), rows as u64).expect("is in memory") as usize).collect();
+        let sizes: Vec<usize> = plain.iter().zip(&layouts).map(|(c, l)| l.size(c.data_type(), rows as u64).expect("is in memory") as usize).collect();
         let (from, all) = (out.len(), sizes.iter().sum::<usize>());
         if out.capacity() - from < all {
             // Unlike those of `resize`, these zeros cost nothing. The values replace them on several threads.
@@ -542,15 +543,13 @@ impl Manifest {
         }
         let mut rest = &mut out[from..];
         let mut places = Vec::new();
-        for (c, size) in batch.columns().iter().zip(sizes) {
+        for (c, size) in plain.iter().zip(sizes) {
             let (place, more) = rest.split_at_mut(size);
             places.push((c, place));
             rest = more;
         }
-        // The largest first, so that no thread has to wait for it at the end.
-        places.sort_by_key(|(_, place)| std::cmp::Reverse(place.len()));
         let write = |(c, mut place): (&Column, &mut [u8])| {
-            write_plain(c, &mut place).expect("has room in memory");
+            write_column(c, &mut place).expect("has room in memory");
             assert!(place.is_empty(), "a column takes what its layout says");
             Ok(())
         };

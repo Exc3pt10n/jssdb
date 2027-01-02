@@ -30,13 +30,15 @@ So the goal is not reached. All 72 results agree with DuckDB's.
 
 ### Why `update_a_month` stays above twice DuckDB's time
 
-It changes two of eleven columns in 212,000 neighboring rows. On 2 January 2027 it took 53 ms, DuckDB 22 (cloud, 4 cores, 7 runs, twice).
+It changes two of eleven columns in 212,000 neighboring rows. On 2 January 2027 it took 59 ms, DuckDB 22 (cloud, 4 cores, median of 5 rounds of 5 runs).
 
 - **The log gets all columns of a changed row**, 8 bytes per number, here 18 MB. Writing and syncing that takes about 14 ms on this machine, 4 MB take 3 ms.
   The sync stays, because a confirmed change has to survive a power cut. All columns stay as well, because rows of a
   [damaged table](storage-design.md#damaged-table-files) are recovered from them.
 - **An idea for the next change of the format:** pack the rows of large entries as in [table files](storage-design.md#compressed-table-files). In a trial these 18 MB became 3.6 MB, and
-  packing took about as long as encoding them does now. The estimate is 40 ms in all, which was not measured. Logs and the backups of them would be smaller, too. It is not worth a new format by itself: older programs could not open such a log.
+  packing took about as long as encoding them does now. That might save about 13 ms, an estimate that was not measured. Logs and the backups of them would be smaller, too. It is not worth a new format by itself: older programs could not open such a log.
+- **Tried and left out:** joining the new rows once at the end, writing text straight from its dictionary, and checksums on several threads. All three together gained 5 % here and 1 % in
+  `merge_large` and `update_from_table`, less than the runs scatter.
 
 ## The areas
 

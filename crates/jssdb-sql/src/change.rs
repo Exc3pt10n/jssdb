@@ -316,9 +316,7 @@ impl Change {
         let size = if joined { JOINED_PIECE } else { PIECE };
 
         let mut removed: Vec<Range<usize>> = Vec::new();
-        // The new rows of some pieces, and how many bytes they take. Together they become a table only once.
-        let (mut pending, mut held) = (Vec::new(), 0);
-        let bytes = |t: &Table| t.columns().iter().map(Column::heap_bytes).sum::<usize>();
+        let mut added = table.select(&[])?;
         let spool = Spool::new(Room { bytes: 0, ..room });
         let mut parts: Vec<Vec<Part>> = table.columns().iter().map(|_| vec![]).collect();
         // Counted from the start of a piece, so that all pieces share them.
@@ -349,14 +347,15 @@ impl Change {
             found.iter_mut().for_each(|r| *r = r.start + from..r.end + from);
             if self.kind != ChangeKind::Delete {
                 let new = self.new_rows(table, &results, rows, from, &found)?;
-                if new.rows() > 0 {
-                    held += bytes(&new);
-                    pending.push(new);
+                if added.rows() == 0 {
+                    added = new;
+                } else {
+                    added.append(&new)?;
                 }
-                // Joining them needs the space twice, and the rows found so far take some too.
-                if held > room.bytes / 4 {
-                    pending.drain(..).try_for_each(|t: Table| spool.put_table(&t, &mut parts))?;
-                    held = 0;
+                // `append` needs the space twice, and the rows found so far take some too.
+                if added.columns().iter().map(Column::heap_bytes).sum::<usize>() > room.bytes / 4 {
+                    spool.put_table(&added, &mut parts)?;
+                    added = table.select(&[])?;
                 }
             }
             // A range may go on in the next piece.
@@ -373,14 +372,12 @@ impl Change {
             }
         }
         table.check_remove(&removed)?;
-        let mut pending = pending.into_iter();
-        let mut added = pending.next().map_or_else(|| table.select(&[]), Ok)?;
-        added.append_all(pending.as_slice())?;
         let mut inserted = 0;
         if let Some((plan, columns)) = &self.adds {
             let plan = validate(plan.clone(), &others)?;
             let new = whole_rows(db, &self.table, &self.schema, columns, run(&plan, &others)?.into())?;
             inserted = new.rows();
+            let bytes = |t: &Table| t.columns().iter().map(Column::heap_bytes).sum::<usize>();
             if added.rows() == 0 {
                 added = new;
             } else if new.columns().iter().all(Column::is_loaded) && bytes(&added).saturating_add(bytes(&new)) <= room.bytes / 4 {
