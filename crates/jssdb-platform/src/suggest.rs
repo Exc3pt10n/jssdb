@@ -515,21 +515,36 @@ pub struct Sample {
 
 /// Propose a model for a file that will be at `file` in the project, with tables called after `name`. With `own`
 /// somebody has chosen it, because the file shall get a model of its own.
-pub fn suggest(p: &Project, (name, own): (&str, bool), file: &str, sheet: Option<String>, look: &Look) -> Result<Suggestion, String> {
+pub fn suggest(p: &Project, name: (&str, bool), file: &str, sheet: Option<String>, look: &Look) -> Result<Suggestion, String> {
+    suggest_from(p, name, file, sheet, look, None)
+}
+
+/// What is known about a file in the cloud beside its content.
+pub struct InCloud<'a> {
+    /// The name of the source.
+    pub source: &'a str,
+    /// What tells the names of the files apart, if the pattern has one `*`.
+    pub star: Option<Type>,
+    /// Columns that folders like `jahr=2027` stand for: the heading, which `*` it is, its type and the value of this file.
+    pub folders: Vec<(String, usize, Type, String)>,
+}
+
+/// See `suggest`. In the cloud `file` can be a pattern.
+pub fn suggest_from(p: &Project, (name, own): (&str, bool), file: &str, sheet: Option<String>, look: &Look, cloud: Option<InCloud>) -> Result<Suggestion, String> {
     let book = if file_kind(file) == FileKind::Excel { Some(sheets::Group::of(sheet.as_deref(), look)?) } else { None };
     let sheet = book.as_ref().map_or(sheet, |b| b.sheet.clone());
-    if let Some(s) = book.as_ref().filter(|_| !own).map(|b| sheets::join(p, file, look, b)).transpose()?.flatten() {
+    if let Some(s) = book.as_ref().filter(|_| !own && cloud.is_none()).map(|b| sheets::join(p, file, look, b)).transpose()?.flatten() {
         return Ok(s);
     }
     // The next delivery of a table that is there already needs no model of its own.
-    if p.tables.contains_key(name) {
+    if p.tables.contains_key(name) && cloud.is_none() {
         let (_, _, records) = detect(file, sheet.clone(), look, &mut Vec::new())?;
         if let Some((known, t)) = same_columns(p, &records[0]).filter(|(_, t)| t.file == file || fits(&t.file, file).is_some()) {
             return Err(format!("die Datei ist eine weitere Lieferung der Tabelle '{known}'. Lege sie als {file} ab, falls sie dort noch nicht liegt, \
                                 und führe das Projekt aus. Für ein eigenes Modell gib mit --name einen anderen Namen an ({})", t.file));
         }
     }
-    if let Some(s) = widen(p, name, file, look)? {
+    if cloud.is_none() && let Some(s) = widen(p, name, file, look)? {
         return Ok(s);
     }
     propose(p, name, &title(name, look.stem()), |questions| {
@@ -557,7 +572,7 @@ pub fn suggest(p: &Project, (name, own): (&str, bool), file: &str, sheet: Option
                 }
             }
         }
-        if let Some((known, t)) = same_columns(p, &records[0]) {
+        if cloud.is_none() && let Some((known, t)) = same_columns(p, &records[0]) {
             let then = if fits(&t.file, file).is_some() {
                 format!("Dann lösche die neuen Dateien des Modells wieder, aber nicht {file}, und führe das Projekt aus")
             } else if t.file.contains('*') {
@@ -581,6 +596,19 @@ pub fn suggest(p: &Project, (name, own): (&str, bool), file: &str, sheet: Option
                                     Reihenfolge ihrer Namen. Stimmt das?"));
         }
         let mut raw = format!("datei: {}\n", quote(pattern.as_deref().unwrap_or(file)));
+        let (mut types, mut folders) = (Vec::new(), Vec::new());
+        if let Some(c) = &cloud {
+            raw.insert_str(0, &format!("quelle: {}\n", c.source));
+            types.resize(records[0].values.len(), None);
+            for (heading, number, ty, value) in &c.folders {
+                // Some programs write the value into the file as well.
+                if !records[0].values.iter().any(|h| h.trim().eq_ignore_ascii_case(heading)) {
+                    records.iter_mut().enumerate().for_each(|(i, r)| r.values.push(if i == 0 { heading.clone() } else { value.clone() }));
+                    types.push(Some(*ty));
+                    folders.push((heading.clone(), *number));
+                }
+            }
+        }
         let encoding = if format.latin { "windows-1252" } else { "utf-8" };
         if file_kind(file) == FileKind::Csv {
             let _ = write!(
@@ -596,7 +624,8 @@ pub fn suggest(p: &Project, (name, own): (&str, bool), file: &str, sheet: Option
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
-        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star, own_field, only: only.map(|o| o.sql) })
+        let star = star.or(cloud.and_then(|c| c.star));
+        Ok(Found { raw, format, records, folders, types, key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star, own_field, only: only.map(|o| o.sql) })
     })
 }
 
@@ -621,7 +650,7 @@ fn widen(p: &Project, name: &str, file: &str, look: &Look) -> Result<Option<Sugg
     }
     let Some((raw, t, records, format, new)) = found.filter(|f| !f.4.is_empty()) else { return Ok(None) };
     let only = records.iter().map(|r| Record { line: r.line, values: new.iter().map(|i| r.values[*i].clone()).collect() }).collect();
-    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, stream: None, turned: None, star: None, own_field: String::new(), only: None };
+    let found = Found { raw: String::new(), folders: Vec::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, stream: None, turned: None, star: None, own_field: String::new(), only: None };
     let mut s = Suggestion::default();
     s.questions.extend(only_some(look, found.records.len()));
     let filled = extend::filled_by(p, raw);
@@ -742,6 +771,7 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
             query: Some((file, s.table.sql)),
             turned: None,
             stream: None,
+            folders: Vec::new(),
             star: None,
             own_field: String::new(),
             only: None,
@@ -767,6 +797,7 @@ pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), me
         let about = sample.columns.iter().filter_map(|c| Some((c.0.clone(), c.2?))).collect();
         let records = std::iter::once(heads).chain(sample.rows).enumerate().map(|(i, values)| Record { line: i + 1, values }).collect();
         Ok(Found {
+            folders: Vec::new(),
             raw: format!("quelle: {source}\n{of}: {}\n{list}", quote(topic)),
             format: Format::default(),
             records,
@@ -801,6 +832,8 @@ struct Found {
     stream: Option<HashMap<String, &'static str>>,
     /// If the table reads several files: the type of what tells their names apart.
     star: Option<Type>,
+    /// Headings that are in the names of folders and not in the file, and which `*` stands for them.
+    folders: Vec<(String, usize)>,
     /// A line for a field of the `Rohdaten` that nobody needs in the table.
     own_field: String,
     /// Which rows the table gets.
@@ -1208,6 +1241,10 @@ fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<Stri
         }
         if let Some(about) = found.stream.as_ref().and_then(|a| a.get(&c.heading)) {
             let _ = writeln!(raw, "  {}: {{typ: {}, aus_nachricht: {about}}}", c.raw, quote(&c.ty.name()));
+            continue;
+        }
+        if let Some((_, number)) = found.folders.iter().find(|f| f.0 == c.heading) {
+            let _ = writeln!(raw, "  {}: {{typ: {}, aus_dateiname: {number}}}", c.raw, quote(&c.ty.name()));
             continue;
         }
         if c.heading == SHEET {

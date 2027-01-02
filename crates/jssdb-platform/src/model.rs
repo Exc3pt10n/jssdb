@@ -127,11 +127,11 @@ pub struct Turn {
     pub columns: Vec<(String, jssdb_types::Value)>,
 }
 
-/// A database that `Rohdaten` come from, instead of a file.
+/// A source that `Rohdaten` come from, instead of a file in the project.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Origin {
     pub source: String,
-    /// The file with the query for the source, and the query.
+    /// The file with the query for the source, and the query. Empty for files in the cloud.
     pub sql: (String, String),
     /// Load only rows that are new by this column, one of the `felder`. Otherwise the table is a
     /// copy of what the query yields.
@@ -208,6 +208,8 @@ pub struct Field {
     pub heading: String,
     /// The value is what the `*` in the name of the file stands for; only for `Rohdaten`.
     pub from_name: bool,
+    /// Which `*` it is, counted from 0. Only names in the cloud can have several.
+    pub star: usize,
     /// `aus_nachricht`: something about the message instead of a part of it; only for streams.
     pub message: Option<About>,
     /// What people read instead of the name; empty without one.
@@ -243,7 +245,8 @@ pub struct Table {
     pub file: String,
     pub part: crate::source::Part,
     pub turn: Option<Turn>,
-    /// `Rohdaten` from a database. Then there is no file.
+    /// `Rohdaten` from a database, a stream or the cloud. Only for the cloud there is a `file`, which is there and not
+    /// in the project.
     pub origin: Option<Origin>,
     /// Columns of the file, or the `Kennzahlen`.
     pub fields: Vec<Field>,
@@ -1616,7 +1619,18 @@ impl Reader<'_> {
             let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
             inner.only(known);
             let ty = inner.ty("typ");
-            let from_name = inner.one_of("aus_dateiname", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            let number = inner.text("aus_dateiname").and_then(|(t, line)| {
+                let n = match t.as_str() {
+                    "ja" => Some(1),
+                    "nein" => Some(0),
+                    t => t.parse().ok().filter(|n| *n > 0),
+                };
+                if n.is_none() {
+                    inner.problem(line, "'aus_dateiname' muss ja oder nein sein, oder bei mehreren * in 'datei' die Nummer des *, etwa 2");
+                }
+                n
+            });
+            let (from_name, star) = number.map_or((false, 0), |n: usize| (n > 0, n.saturating_sub(1)));
             if let Some(n) = inner.get("spalte").filter(|_| from_name) {
                 inner.problem(n.line, "'spalte' und 'aus_dateiname' gehen nicht zusammen");
             }
@@ -1660,7 +1674,7 @@ impl Reader<'_> {
             let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
             let update = update.unwrap_or(Update::Overwrite);
             if let Some(ty) = ty {
-                fields.push(Field { name, ty, line, heading, label, about, from_name, message, update, unit, unit_of, total, places });
+                fields.push(Field { name, ty, line, heading, label, about, from_name, star, message, update, unit, unit_of, total, places });
             }
         }
         fields
@@ -2249,7 +2263,8 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         deleted: None,
     };
     if kind == Kind::Raw {
-        let from_database = r.get("quelle").is_some();
+        let from_cloud = r.get("quelle").is_some() && r.get("datei").is_some() && ["abfrage", "thema", "entitaet"].iter().all(|k| r.get(k).is_none());
+        let from_database = r.get("quelle").is_some() && !from_cloud;
         let from_stream = from_database && (r.get("thema").is_some() || r.get("entitaet").is_some());
         if from_stream {
             r.only(&["tabelle", "beschreibung", "art", "quelle", if r.get("entitaet").is_some() { "entitaet" } else { "thema" }, "zeilen_aus", "felder", "falsche_zeilen", "hoechstens_alt"]);
@@ -2303,10 +2318,24 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
             }
         }
         t.turn = read_turn(r, &t.fields);
+        if from_cloud {
+            let (source, line) = r.required("quelle")?;
+            check_source(r, &source, line);
+            t.origin = Some(Origin { source, sql: Default::default(), since: None, topic: None });
+        }
         let (file, line) = r.required("datei")?;
-        t.file = inside(r, file, line)?;
+        t.file = if from_cloud { file } else { inside(r, file, line)? };
         let stars = t.file.matches('*').count();
-        if stars > 1 || stars == 1 && !t.file.rsplit('/').next().unwrap_or("").contains('*') {
+        if from_cloud {
+            if t.file.split('/').any(|p| p.is_empty() || p.matches('*').count() > 1) || t.file.contains("://") {
+                r.problem(line, "'datei' ist mit 'quelle' ein Pfad unterhalb ihrer Adresse, etwa umsatz/*.csv oder umsatz/jahr=*/*.parquet. Jeder Teil darf ein * enthalten");
+            }
+            for f in t.fields.iter().filter(|f| f.from_name && f.star >= stars.max(1)) {
+                r.problem(f.line, format!("'{}' kommt aus dem {}. * in 'datei', dort stehen aber nur {stars}", f.name, f.star + 1));
+            }
+        } else if let Some(f) = t.fields.iter().find(|f| f.star > 0) {
+            r.problem(f.line, "mehrere * gibt es nur in 'datei' einer Quelle in der Cloud. Hier muss es 'aus_dateiname: ja' heißen");
+        } else if stars > 1 || stars == 1 && !t.file.rsplit('/').next().unwrap_or("").contains('*') {
             r.problem(line, "'datei' darf ein einziges * enthalten, und nur im Namen der Datei, etwa daten/absatz_*.csv");
         }
         if let Some(f) = t.fields.iter().find(|f| f.from_name && stars == 0) {
@@ -2407,13 +2436,17 @@ fn read_sql(root: &Path, r: &mut Reader, key: &str) -> Option<(String, String)> 
     }
 }
 
-fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
-    let (source, line) = r.required("quelle")?;
-    if !is_name(&source) {
+fn check_source(r: &mut Reader, source: &str, line: usize) {
+    if !is_name(source) {
         // Not quoted, because somebody may have put an address with a password here.
         r.problem(line, "'quelle' ist nur ein Name aus Kleinbuchstaben, Ziffern und _. Adresse und Passwort gehören nicht in das Modell, \
                          sondern werden eingerichtet mit: jssdb app quelle PROJEKT NAME ADRESSE");
     }
+}
+
+fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
+    let (source, line) = r.required("quelle")?;
+    check_source(r, &source, line);
     let service = r.get("entitaet").is_some();
     let key = if service { "entitaet" } else { "thema" };
     if let Some((name, line)) = r.text(key) {

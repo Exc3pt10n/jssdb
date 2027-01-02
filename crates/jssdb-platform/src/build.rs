@@ -2,7 +2,8 @@
 //! one step. A table takes in only new deliveries as long as nothing else has changed that it depends on.
 
 pub use self::gather::Gather;
-use self::stream::{AllPositions, Known, POSITIONS, load_stream, position_rows, read_positions};
+use self::depot::{Delivered, Depot, Memory, deliver, listed};
+use self::stream::{AllPositions, POSITIONS, load_stream, position_rows, read_positions};
 use crate::carry;
 use crate::disk::not_stored;
 use crate::review;
@@ -27,6 +28,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 mod buckets;
+mod depot;
 mod gather;
 mod repeated;
 pub use repeated::adds_up;
@@ -280,11 +282,14 @@ fn definition(t: &Table, schema: &[Field]) -> String {
 /// FNV-1a with 128 bits. Recognizes content that was delivered before; it is no protection
 /// against someone who makes up a file with the same sum.
 fn hash(bytes: &[u8]) -> u128 {
-    hash_on(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d, bytes)
+    hash_on(FIRST, bytes)
 }
 
+/// The sum of nothing, to go on from with `hash_on`.
+pub const FIRST: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+
 /// Go on with more bytes.
-fn hash_on(hash: u128, bytes: &[u8]) -> u128 {
+pub fn hash_on(hash: u128, bytes: &[u8]) -> u128 {
     let mix = |h: u128, b: &u8| (h ^ u128::from(*b)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
     bytes.iter().fold(hash, mix)
 }
@@ -443,11 +448,15 @@ fn load_raw(
 ) -> Result<Change, String> {
     let mut notes = Notes::default();
     let mut c = match &t.origin {
-        Some(o) if let Some(topic) = &o.topic => load_stream(p, (name, t), o, topic, old, &mut notes, Known { bases, errors, links, positions })?,
-        Some(o) => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links, room)?,
-        None => load_delivery(p, name, t, old, bases, errors, &mut notes, room)?,
+        Some(o) if let Some(topic) = &o.topic => load_stream(p, (name, t), o, topic, old, &mut notes, stream::Known { bases, errors, links, positions })?,
+        Some(o) if t.file.is_empty() => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links, room)?,
+        _ => {
+            let (c, memory) = load_delivery(p, name, t, old, bases, errors, &mut notes, Depot::of(p, name, t, links, positions.get(name), room)?, room)?;
+            positions.extend(memory.map(|m| (name.to_string(), m)));
+            c
+        }
     };
-    if let (None, false) = (&t.origin, t.whole) {
+    if !t.file.is_empty() && !t.whole {
         // With a changed model all deliveries are new.
         let (before, added) = match &c.what {
             What::Nothing => (None, None),
@@ -650,48 +659,6 @@ fn load_from_database(
     done(note.into(), version + 1, next, table.rows(), What::All(table))
 }
 
-/// A file with its checksums: the one that its rows get, and the one of its content alone.
-struct Delivered {
-    file: Found,
-    path: PathBuf,
-    /// Its size and when it was changed.
-    state: (u64, Option<SystemTime>),
-    sums: [String; 2],
-}
-
-fn state(path: &Path) -> std::io::Result<(u64, Option<SystemTime>)> {
-    std::fs::metadata(path).map(|m| (m.len(), m.modified().ok()))
-}
-
-impl Delivered {
-    /// Pass the rows on, and say how many there were and which lines do not fit.
-    fn read(&self, t: &Table, room: Room, each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(usize, Vec<csv::Bad>), String> {
-        let from = &self.file.name;
-        let mut reading: Option<csv::Reading> = None;
-        let mut rows = 0;
-        let mut one = |row| {
-            rows += 1;
-            each(row)
-        };
-        // A Parquet file is taken as a whole before its rows become ours.
-        let room = Room { bytes: room.bytes / 4, ..room };
-        source::each_line(&self.path, &t.part, &t.format, room, &mut |line, format| match &mut reading {
-            Some(r) => r.line(line, &mut one),
-            None => {
-                reading = Some(csv::Reading::new(&line, format, t, &self.file.star)?);
-                Ok(())
-            }
-        })
-        .map_err(|e| format!("{from}: {e}"))?;
-        // The checksum would belong to another content.
-        if state(&self.path).ok() != Some(self.state) {
-            return Err(format!("{from}: die Datei wurde geändert, während sie gelesen wurde"));
-        }
-        let reading = reading.ok_or_else(|| format!("{from}: die Datei ist leer"))?;
-        Ok((rows, reading.bad))
-    }
-}
-
 /// The `checksum` of all bytes of a file.
 pub fn file_checksum(path: &Path) -> std::io::Result<String> {
     let mut from = std::fs::File::open(path)?;
@@ -756,7 +723,7 @@ fn known_checksum(path: &Path, way: String, compute: impl FnOnce() -> Result<Str
 /// Whether the rows of a file that is there are in the database, so that the file can go.
 pub fn holds(p: &Project, name: &str, file: Found, db: &Database) -> Result<bool, String> {
     let Some(old) = db.table(name) else { return Ok(false) };
-    Ok(before_change(&deliver(p, &p.tables[name], file)?, &deliveries(old)?, &BTreeMap::<i64, ()>::new()).is_some())
+    Ok(before_change(&deliver(p, &p.tables[name], file)?, &by_sum(&deliveries(old)?), &BTreeMap::<i64, ()>::new()).is_some())
 }
 
 /// Whether any line of a file can be loaded.
@@ -786,43 +753,28 @@ pub fn checksums(p: &Project, t: &Table, file: Found, new: &[u8]) -> Result<[Str
     Ok([d.sums[0].clone(), if named { named_sum(&content, &d.file.star) } else { content }])
 }
 
-fn deliver(p: &Project, t: &Table, file: Found) -> Result<Delivered, String> {
-    let path = p.place_of(&file);
-    let wrong = |e: std::io::Error| format!("{}: nicht lesbar: {e}", file.name);
-    let state = state(&path).map_err(wrong)?;
-    let content = match source::kind(&file.name) {
-        // Excel writes other bytes each time it saves. What counts is the content of the sheet.
-        source::Kind::Excel => sheets_checksum(&path, &file.name, &t.part, &t.format),
-        _ => known_checksum(&path, String::new(), || file_checksum(&path).map_err(wrong)),
-    }?;
-    // Under another name the same content means something else.
-    let named = t.fields.iter().any(|f| f.from_name);
-    let sum = if named { named_sum(&content, &file.star) } else { content.clone() };
-    Ok(Delivered { file, path, state, sums: [sum, content] })
-}
-
 fn sheets_checksum(path: &Path, name: &str, part: &source::Part, format: &csv::Format) -> Result<String, String> {
-    known_checksum(path, format!("{:?}", (part, format)), || {
-        let bytes = std::fs::read(path).map_err(|e| format!("{name}: nicht lesbar: {e}"))?;
-        let (lines, _) = source::lines(name, &bytes, part, format).map_err(|e| format!("{name}: {e}"))?;
-        Ok(checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes()))
-    })
+    let bytes = std::fs::read(path).map_err(|e| format!("{name}: nicht lesbar: {e}"))?;
+    let (lines, _) = source::lines(name, &bytes, part, format).map_err(|e| format!("{name}: {e}"))?;
+    Ok(checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes()))
 }
 
 /// Which delivery a workbook was when the table read fewer of its sheets. Without this, its rows would be there twice.
-fn with_fewer_sheets(d: &Delivered, t: &Table, known: &[(Range<usize>, i64, String)]) -> Option<i64> {
+fn with_fewer_sheets(d: &Delivered, t: &Table, known: &Known) -> Option<i64> {
+    // One in the cloud that is known need not be looked at.
+    let path = d.path()?;
     let named = t.fields.iter().any(|f| f.from_name);
     let sum = |part: source::Part| {
-        let content = sheets_checksum(&d.path, &d.file.name, &part, &t.format).ok()?;
+        let content = sheets_checksum(path, &d.file.name, &part, &t.format).ok()?;
         Some(if named { named_sum(&content, &d.file.star) } else { content })
     };
-    t.part.before().into_iter().filter_map(sum).find_map(|sum| known.iter().find(|k| k.2 == sum).map(|k| k.1))
+    t.part.before().into_iter().filter_map(sum).find_map(|sum| known.get(sum.as_str())?.first().copied())
 }
 
 /// A file that has everything takes the place of all that came before. Of several the last one counts.
 #[allow(clippy::too_many_arguments)]
 fn replace_delivery(
-    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes, room: Room,
+    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes, depot: &mut Depot, room: Room,
 ) -> Result<Change, String> {
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let new_definition = definition(t, &fields);
@@ -836,20 +788,22 @@ fn replace_delivery(
         bases.insert(name.into(), Basis { definition: new_definition.clone(), version, delivery, reads: String::new(), rows: after as i64 });
         Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), work: Work::default(), what })
     };
-    let Some(file) = p.deliveries(&t.file)?.pop() else {
+    let (mut files, warnings) = depot.files(t)?;
+    notes.warnings.extend(warnings);
+    let Some(file) = files.pop() else {
         return match old {
             Some(old) if same => done("keine Datei da, die letzte Lieferung bleibt".into(), version, last, old.rows(), What::Nothing),
             Some(_) => Err(format!("{}: die Beschreibung hat sich geändert, deshalb wird die Datei noch einmal gebraucht, aber es gibt sie nicht", t.file)),
             None => Err(format!("{}: die Datei gibt es nicht", t.file)),
         };
     };
-    let d = deliver(p, t, file)?;
-    let from = &d.file.name;
+    let mut d = depot.deliver(t, file)?;
+    let from = &d.file.name.clone();
     if let (Some(old), true) = (old, same && known.last().is_some_and(|k| k.2 == d.sums[0])) {
         return done("die Datei ist unverändert".into(), version, last, old.rows(), What::Nothing);
     }
     let mut all = Gather::new(fields, room);
-    let (rows, bad) = d.read(t, room, &mut |r| all.push(r))?;
+    let (rows, bad) = depot.read(t, &mut d, room, &mut |r| all.push(r))?;
     if rows == 0 {
         let why = bad.first().map_or(String::new(), |b| format!(". {b}"));
         return Err(format!("{from}: die Datei hat keine brauchbaren Zeilen und würde alles in {name} löschen{why}"));
@@ -866,15 +820,24 @@ fn replace_delivery(
     done(note, version + 1, number, table.rows(), What::All(table))
 }
 
+/// The numbers of the deliveries with each checksum.
+type Known<'a> = HashMap<&'a str, Vec<i64>>;
+
+fn by_sum(known: &Deliveries) -> Known<'_> {
+    let mut out = Known::new();
+    known.iter().for_each(|k| out.entry(k.2.as_str()).or_default().push(k.1));
+    out
+}
+
 /// Which delivery a file was when the model was another one, which may have looked at a different
 /// part of its name, or at none. Only deliveries that no other file has taken yet.
-fn before_change<T>(d: &Delivered, known: &[(Range<usize>, i64, String)], taken: &BTreeMap<i64, T>) -> Option<i64> {
-    let free = |sum: &String| known.iter().find(|k| k.2 == *sum && !taken.contains_key(&k.1)).map(|k| k.1);
+fn before_change<T>(d: &Delivered, known: &Known, taken: &BTreeMap<i64, T>) -> Option<i64> {
+    let free = |sum: &String| known.get(sum.as_str())?.iter().find(|n| !taken.contains_key(n)).copied();
     let name = d.file.name.rsplit('/').next().unwrap_or("");
     let ends: Vec<_> = name.char_indices().map(|c| c.0).chain([name.len()]).collect();
     // Long parts first, because a short one is more likely to be in the names of other files too.
     let parts = (0..ends.len()).rev().flat_map(|n| ends.iter().zip(&ends[n..]).map(|(a, b)| &name[*a..*b]));
-    d.sums.iter().find_map(free).or_else(|| parts.map(|part| named_sum(&d.sums[1], part)).find_map(|sum| free(&sum)))
+    d.before.iter().chain(&d.sums).find_map(free).or_else(|| parts.map(|part| named_sum(&d.sums[1], part)).find_map(|sum| free(&sum)))
 }
 
 fn named_sum(content: &str, star: &str) -> String {
@@ -883,17 +846,26 @@ fn named_sum(content: &str, star: &str) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn load_delivery(
-    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes, room: Room,
+    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes, mut depot: Depot, room: Room,
+) -> Result<(Change, Option<Memory>), String> {
+    let change = load_files(p, name, t, old, bases, errors, notes, &mut depot, room)?;
+    Ok((change, depot.memory(t)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_files(
+    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes, depot: &mut Depot, room: Room,
 ) -> Result<Change, String> {
     if crate::person::is_unfinished(p)? {
         return Err("das Löschen einer Person ist noch nicht zu Ende, und bis dahin passen Dateien und Tabellen vielleicht nicht zusammen. Lade noch einmal".into());
     }
     if t.whole {
-        return replace_delivery(p, name, t, old, bases, errors, notes, room);
+        return replace_delivery(p, name, t, old, bases, errors, notes, depot, room);
     }
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let many = t.file.contains('*');
-    let files = p.deliveries(&t.file)?;
+    let (files, warnings) = depot.files(t)?;
+    notes.warnings.extend(warnings);
     if files.is_empty() && old.is_none() {
         return Err(match many {
             true => format!("{}: dazu gibt es keine Datei", t.file),
@@ -902,6 +874,7 @@ fn load_delivery(
     }
     let before = old.map(Stored::rows);
     let known = old.map(deliveries).transpose()?.unwrap_or_default();
+    let by_sum = by_sum(&known);
     let new_definition = definition(t, &fields);
     let basis = bases.get(name).cloned();
     let version = basis.as_ref().map_or(1, |b| b.version);
@@ -909,9 +882,9 @@ fn load_delivery(
     let again = basis.as_ref().is_some_and(|b| b.definition.is_empty());
     let same_model = old.is_some_and(|t| t.schema().fields == fields && basis.is_some_and(|b| b.definition == new_definition && b.rows == t.rows() as i64));
 
-    let mut read = |d: &Delivered, number: i64, into: &mut Gather| -> Result<usize, String> {
+    let mut read = |depot: &mut Depot, d: &mut Delivered, number: i64, into: &mut Gather| -> Result<usize, String> {
+        let (rows, bad) = depot.read(t, d, room, &mut |r| into.push(r))?;
         let from = &d.file.name;
-        let (rows, bad) = d.read(t, room, &mut |r| into.push(r))?;
         if let (true, true, Some(first)) = (many, rows == 0, bad.first()) {
             return Err(format!("{from}: keine Zeile ist brauchbar. {first}"));
         }
@@ -926,15 +899,16 @@ fn load_delivery(
     let mut there: BTreeMap<i64, Option<Delivered>> = BTreeMap::new();
     let mut sums = HashSet::new();
     for file in files {
-        let d = deliver(p, t, file)?;
-        let named = |sum: &String| known.iter().find(|k| k.2 == *sum).map(|k| k.1);
-        let same = if same_model { None } else { before_change(&d, &known, &there) }.or_else(|| named(&d.sums[0]));
-        let same = same.or_else(|| if same_model || !t.part.told { None } else { with_fewer_sheets(&d, t, &known).filter(|n| !there.contains_key(n)) });
+        let mut d = depot.deliver(t, file)?;
+        let named = |sum: &String| by_sum.get(sum.as_str())?.first().copied();
+        let same = if same_model { None } else { before_change(&d, &by_sum, &there) }.or_else(|| named(&d.sums[0]));
+        let same = same.or_else(|| if same_model || !t.part.told { None } else { with_fewer_sheets(&d, t, &by_sum).filter(|n| !there.contains_key(n)) });
         if let Some(number) = same {
+            d.leave();
             there.insert(number, (!same_model).then_some(d));
-        } else if sums.insert(d.sums[0].clone()) {
+        } else if sums.insert(d.sums[0].clone()) && !(same_model && d.is_empty) {
             // A file without rows leaves no trace, so it is no delivery.
-            if read(&d, next, &mut new)? > 0 {
+            if read(depot, &mut d, next, &mut new)? > 0 {
                 loaded.push(d.file.name);
                 next += 1;
             }
@@ -949,7 +923,7 @@ fn load_delivery(
         0 | 1 => format!("Lieferung {first}"),
         n => format!("Lieferungen {first} bis {}", first + n as i64 - 1),
     };
-    let note = if many && !loaded.is_empty() { format!("{note}: {}", loaded.join(", ")) } else { note };
+    let note = if many && !loaded.is_empty() { format!("{note}: {}", listed(&loaded)) } else { note };
     let Some(old) = old else {
         let table = new.finish()?;
         return done(if many { note } else { "erste Lieferung".into() }, version + 1, table.rows(), What::All(table));
@@ -977,9 +951,10 @@ fn load_delivery(
     // The model has changed. What the files still hold is read anew, the rest must fit.
     let new = new.finish()?;
     let mut all = Gather::new(fields.clone(), Room { bytes: room.bytes.saturating_sub(held(&new, room)), ..room });
+    depot.will_read(known.iter().filter_map(|k| Some(there.get(&k.1)?.as_ref()?.file.name.clone())));
     for (range, number, _) in &known {
-        if let Some(Some(d)) = there.get(number) {
-            read(d, *number, &mut all)?;
+        if let Some(Some(d)) = there.get_mut(number) {
+            read(depot, d, *number, &mut all)?;
             continue;
         }
         for f in &old.schema().fields {

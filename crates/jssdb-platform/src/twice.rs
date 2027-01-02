@@ -1,6 +1,7 @@
 //! What a model seems to have twice. Two tables for the same thing, or a figure that two tables
 //! compute in different ways, lead to reports that contradict each other.
 
+use crate::cloud::stars;
 use crate::database::origins;
 use crate::extend::{choose_others, pieces, recipes};
 use crate::meaning::{comparable, same_sense, similar};
@@ -49,7 +50,8 @@ fn sources(p: &Project) -> Vec<Problem> {
     let same = |a: &Table, b: &Table| match (&a.origin, &b.origin) {
         (Some(x), Some(y)) => {
             let words = |s: &str| pieces(s).into_iter().map(|(at, _)| s[at].to_lowercase()).collect::<Vec<_>>();
-            x.source == y.source && x.topic == y.topic && words(&x.sql.1) == words(&y.sql.1)
+            let files = a.part == b.part && (a.file == b.file || stars(&a.file, &b.file).is_some() || stars(&b.file, &a.file).is_some());
+            x.source == y.source && x.topic == y.topic && files && words(&x.sql.1) == words(&y.sql.1)
         }
         (None, None) => a.part == b.part && (a.file.eq_ignore_ascii_case(&b.file) || fits(&a.file, &b.file).is_some() || fits(&b.file, &a.file).is_some()),
         _ => false,

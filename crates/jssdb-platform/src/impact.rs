@@ -30,7 +30,7 @@ fn plain(all: &[(String, usize)]) -> Vec<&str> {
 fn same_field(a: &Field, b: &Field) -> bool {
     let of = |f: &Field| f.unit_of.as_ref().map(|u| u.0.clone());
     let total = |f: &Field| f.total.as_ref().map(|t| (t.fold, t.over.as_ref().map(|o| o.0.clone())));
-    (a.ty, a.update, a.from_name, &a.heading, &a.unit, of(a), total(a)) == (b.ty, b.update, b.from_name, &b.heading, &b.unit, of(b), total(b))
+    (a.ty, a.update, (a.from_name, a.star), &a.heading, &a.unit, of(a), total(a)) == (b.ty, b.update, (b.from_name, b.star), &b.heading, &b.unit, of(b), total(b))
 }
 
 fn table(a: &Table, b: &Table) -> Diff {

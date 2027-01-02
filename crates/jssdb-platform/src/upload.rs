@@ -202,7 +202,7 @@ const UNKNOWN: &str = "diese hochgeladene Datei gibt es nicht mehr. Lade sie noc
 
 /// The tables that take in files.
 pub fn takes(t: &Table) -> bool {
-    t.kind == Kind::Raw && !t.file.is_empty()
+    t.kind == Kind::Raw && t.origin.is_none() && !t.file.is_empty()
 }
 
 /// Whether this can be the last part of a path, on any system.
