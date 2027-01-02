@@ -25,7 +25,6 @@ fn unsupported_constructs_are_named() {
         ("SELECT DISTINCT ON (g) g FROM t", "DISTINCT ON"),
         ("SELECT t.id FROM t, m RIGHT JOIN u ON m.id = u.id", "RIGHT or FULL JOIN behind a comma"),
         ("SELECT t.id FROM t, m FULL JOIN u ON m.id = u.id", "RIGHT or FULL JOIN behind a comma"),
-        ("SELECT id FROM t JOIN u USING (id)", "USING"),
         ("SELECT id FROM t WHERE id = (SELECT id FROM u EXCEPT SELECT id FROM u)", "several rows"),
         ("WITH RECURSIVE a AS (SELECT id FROM t EXCEPT SELECT id FROM a) SELECT id FROM a", "is not SELECT ... UNION"),
         ("SELECT id FROM t WHERE id = (SELECT id FROM u UNION SELECT id FROM u)", "several rows"),
@@ -102,7 +101,7 @@ fn unsupported_constructs_are_named() {
         ("SELECT weekday(d) FROM e", "EXTRACT(ISODOW FROM t) is 1 on Mondays"),
         ("SELECT getdate()", "NOW() the point in time"),
         ("SELECT date_sub('day', d, d) FROM e", "without INTERVAL"),
-        ("SELECT date_part(g, d) FROM e, t", "unit that is no string literal"),
+        ("SELECT date_part('ye' || 'ar', d) FROM e", "unit that is no string literal"),
         ("SELECT concat_ws(g, g) FROM t", "a separator that is no string literal"),
         ("SELECT CAST(n AS DECIMAL(38,2)) % 7 FROM t", "more than 18 digits"),
         ("SELECT d + INTERVAL '1 month' FROM e", "whole number"),
@@ -375,6 +374,7 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT g, id FROM t EXCEPT ALL SELECT g, w FROM u INTERSECT SELECT g, id FROM t EXCEPT (SELECT g, id FROM u ORDER BY 1 LIMIT 2) ORDER BY id",
         "SELECT count(*) FROM (SELECT id FROM t UNION SELECT id FROM u) q WHERE id IN (SELECT n FROM t UNION ALL SELECT id FROM m)",
         "SELECT DISTINCT g, n + 1 AS m, b FROM t WHERE id IN (SELECT DISTINCT id FROM u) ORDER BY m DESC, 1 LIMIT 2",
+        "SELECT id, g, a.g AS h, count(w) FROM t a FULL JOIN u b USING (id, g) JOIN m USING (id) WHERE id > 1 AND a.n < 50 GROUP BY id, g, a.g ORDER BY g, id",
         "SELECT p * (1 - r), sum(CASE WHEN p > 0.05 THEN p ELSE 0 END) / sum(p), CAST(id AS DECIMAL(9,2)) FROM m WHERE r BETWEEN 0.06 - 0.01 AND 1 GROUP BY p, r, id HAVING avg(r) < 2e0",
     ];
     let changes = [

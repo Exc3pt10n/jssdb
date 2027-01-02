@@ -75,7 +75,7 @@ pub struct Select {
 impl Select {
     /// `SELECT * FROM input`.
     pub fn all_of(input: Input, pos: usize) -> Select {
-        let from = Source { input, name: None, columns: vec![], pos, on: None, join: Join::Inner };
+        let from = Source { input, name: None, columns: vec![], pos, on: None, join: Join::Inner, using: vec![], apart: true };
         let items = vec![Item::Star { table: None, pos }];
         Select { distinct: false, items, from: vec![from], filter: None, group: vec![], having: None, qualify: None, order: vec![], limit: None, offset: 0 }
     }
@@ -98,7 +98,16 @@ pub struct Source {
     pub pos: usize,
     pub on: Option<Ast>,
     pub join: Join,
+    /// Columns that it has in common with the sources it is joined to. `on` says that they are equal.
+    pub using: Vec<(usize, String)>,
+    /// It is not joined to those before it, but stands behind a comma or first.
+    pub apart: bool,
 }
+
+/// In place of a table in the conditions that USING stands for: the sources before the joined one, and itself.
+/// No statement can write these.
+pub const BEFORE: &str = "\0before";
+pub const HERE: &str = "\0here";
 
 /// How a source is joined to those before it. All but `Inner` have a condition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1694,7 +1703,7 @@ impl Parser<'_> {
                 return syntax(*pos, "SELECT * needs FROM");
             }
             let input = Input::Table(ONE_ROW.into());
-            from.push(Source { input, name: None, columns: vec![], pos: at, on: None, join: Join::Inner });
+            from.push(Source { input, name: None, columns: vec![], pos: at, on: None, join: Join::Inner, using: vec![], apart: true });
         } else {
             self.advance();
             from.push(self.source()?);
@@ -1729,7 +1738,7 @@ impl Parser<'_> {
             }
             if self.word("CROSS") {
                 self.need_word("JOIN")?;
-                from.push(self.source()?);
+                from.push(Source { apart: false, ..self.source()? });
                 continue;
             }
             let at = self.pos();
@@ -1747,9 +1756,30 @@ impl Parser<'_> {
             } else if !self.word("JOIN") {
                 return Ok(());
             }
-            let mut s = self.source()?;
-            self.need_word("ON")?;
-            s.on = Some(self.expr()?);
+            let mut s = Source { apart: false, ..self.source()? };
+            if self.word("USING") {
+                let pos = self.pos();
+                self.need_sym("(")?;
+                let mut equal = Vec::new();
+                loop {
+                    let at = self.pos();
+                    let name = self.ident("a column name")?;
+                    if s.using.iter().any(|(_, n)| *n == name) {
+                        return semantic(at, format!("column '{}' is named twice", clip(&name)));
+                    }
+                    let side = |p: &Self, side: &str| p.node(at, Kind::Column { table: Some(side.into()), name: name.clone() });
+                    equal.push(self.node(at, Kind::Compare(CmpOp::Eq, side(self, BEFORE)?.into(), side(self, HERE)?.into()))?);
+                    s.using.push((at, name));
+                    if !self.sym(",") {
+                        break;
+                    }
+                }
+                self.need_sym(")")?;
+                s.on = Some(if equal.len() == 1 { equal.remove(0) } else { self.node(pos, Kind::And(equal))? });
+            } else {
+                self.need_word("ON")?;
+                s.on = Some(self.expr()?);
+            }
             s.join = outer.unwrap_or(Join::Inner);
             from.push(s);
         }
@@ -1838,7 +1868,7 @@ impl Parser<'_> {
                 if i < columns.len() { columns[i] = c } else { columns.push(c) }
             }
         }
-        Ok(Source { input, name, columns, pos, on: None, join: Join::Inner })
+        Ok(Source { input, name, columns, pos, on: None, join: Join::Inner, using: vec![], apart: true })
     }
 
     fn order(&mut self) -> Res<Order> {

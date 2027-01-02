@@ -105,3 +105,24 @@ fn select_without_from() {
     assert!(error("SELECT *").message.contains("SELECT * needs FROM"));
     assert!(error("SELECT id").message.contains("unknown column 'id'"));
 }
+
+#[test]
+fn joins_by_columns_of_the_same_name() {
+    assert_eq!(names("SELECT * FROM t JOIN u USING (id)"), ["id", "g", "n", "x", "b", "g_1", "w"]);
+    assert_eq!(rows("SELECT id, g, t.n, w FROM t JOIN u USING (id, g)"), ["1 a 10 1.0"]);
+    assert_eq!(rows("SELECT id, t.id, u.id, w FROM t FULL JOIN u USING (id) WHERE id > 3 ORDER BY 1"), ["4 4 NULL NULL", "5 5 NULL NULL", "9 NULL 9 4.0"]);
+    assert_eq!(rows("SELECT id, p, w FROM t JOIN u USING (id) JOIN m USING (id) ORDER BY w"), ["1 10.50 1.0", "3 10.50 2.0", "3 10.50 3.0"]);
+    // Behind a comma only what is joined there counts.
+    assert_eq!(rows("SELECT t.id, u.id FROM t, u JOIN m USING (id) WHERE t.id = 2 ORDER BY u.id"), ["2 1", "2 3", "2 3"]);
+    for (sql, says) in [
+        ("SELECT 1 FROM t JOIN u USING (w)", "USING needs a column 'w' in a table before JOIN, too"),
+        ("SELECT 1 FROM t JOIN u USING (n)", "USING needs a column 'n' in the table behind JOIN, too"),
+        ("SELECT 1 FROM t JOIN u USING (id, id)", "'id' is named twice"),
+        ("SELECT 1 FROM t JOIN u ON t.id = u.id JOIN m USING (id)", "'id' is ambiguous in the tables before JOIN; write ON"),
+        ("SELECT g FROM t JOIN u USING (id)", "column 'g' is ambiguous"),
+        ("SELECT id, count(*) FROM t FULL JOIN u USING (id) GROUP BY t.id", "'id' must appear in GROUP BY"),
+    ] {
+        let m = error(sql).message;
+        assert!(m.contains(says), "{sql}: {m}");
+    }
+}

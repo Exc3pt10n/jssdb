@@ -1,4 +1,4 @@
-use crate::parser::{Ast, Calendar, Directions, Distance, Edge, Func, Function, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
+use crate::parser::{Ast, BEFORE, Calendar, Directions, Distance, Edge, Func, Function, HERE, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CallFn, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, LongFn, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, Share, SortKey, TextFn, WindowFunc, Windowed, ZoneFn, build};
 use crate::lexer::lex;
@@ -74,7 +74,7 @@ pub fn compile_rows(at: usize, select: &Select, types: &[Type], catalog: &dyn Ca
 /// Constant expressions of the given types, each with its size.
 pub fn compile_values(rows: &[(usize, Vec<Ast>)], types: &[Type], catalog: &dyn Catalog) -> Res<Vec<Vec<(Expr, usize)>>> {
     let mut c = Compiler::new(catalog);
-    let scope = Scope { tables: vec![], columns: vec![], parent: None };
+    let scope = Scope { tables: vec![], columns: vec![], merged: vec![], parent: None };
     let mut out = Vec::new();
     for (at, row) in rows {
         if row.len() != types.len() {
@@ -110,9 +110,25 @@ struct Column {
     at: usize,
 }
 
+/// Columns that USING has made one.
+struct Merged {
+    /// The source behind which USING stands.
+    source: usize,
+    name: String,
+    /// The value is the first of these columns that is not NULL.
+    value: Vec<usize>,
+    /// The same for the sources before.
+    before: Vec<usize>,
+    here: usize,
+    /// All columns that the name no longer stands for alone.
+    parts: Vec<usize>,
+}
+
 struct Scope<'p> {
     tables: Vec<Option<String>>,
     columns: Vec<Column>,
+    /// Later ones can contain earlier ones.
+    merged: Vec<Merged>,
     /// Of the query around a subquery, whose rows the subquery's WHERE may refer to.
     parent: Option<&'p Scope<'p>>,
 }
@@ -578,7 +594,7 @@ fn late_key(conditions: &[Condition], source: usize, placed: &BTreeSet<usize>) -
 /// The sources that an expression refers to. Unknown names are reported when it is bound.
 fn sources(a: &Ast, scope: &Scope, tables: usize) -> BTreeSet<usize> {
     let mut found = BTreeSet::new();
-    for_each_column(a, &mut |t, n| found.extend(scope.resolve(a.pos, t, n, tables).ok().map(|c| c.source)));
+    for_each_column(a, &mut |t, n| found.extend(scope.resolve(a.pos, t, n, tables).unwrap_or_default().into_iter().map(|i| scope.columns[i].source)));
     found
 }
 
@@ -613,10 +629,10 @@ impl Scope<'_> {
     fn sides(&self, a: &Ast) -> (bool, bool) {
         let (mut own, mut outer) = (false, false);
         for_each_column(a, &mut |t, n| {
-            if self.matches(t, n, self.tables.len()).next().is_some() {
+            if self.has(t, n, self.tables.len()) {
                 own = true;
             } else {
-                outer |= self.parent.is_some_and(|p| p.matches(t, n, p.tables.len()).next().is_some());
+                outer |= self.parent.is_some_and(|p| p.has(t, n, p.tables.len()));
             }
         });
         (own, outer)
@@ -631,16 +647,78 @@ impl Scope<'_> {
         (0..self.columns.len()).filter(move |i| hit(&self.columns[*i]))
     }
 
-    fn resolve(&self, at: usize, table: Option<&str>, name: &str, tables: usize) -> Res<&Column> {
-        let mut hits = self.matches(table, name, tables);
+    /// Those of the first `tables` sources that no later one contains.
+    fn merges(&self, tables: usize) -> Vec<&Merged> {
+        let mut found: Vec<&Merged> = Vec::new();
+        for m in self.merged.iter().rev().filter(|m| m.source < tables) {
+            if !found.iter().any(|f| f.parts.contains(&m.here)) {
+                found.push(m);
+            }
+        }
+        found
+    }
+
+    /// What a name can stand for. Each time it is the first of some columns that is not NULL, and mostly there is only one.
+    fn meanings(&self, table: Option<&str>, name: &str, tables: usize) -> Vec<Vec<usize>> {
+        let of = |m: &&Merged| m.name == name;
+        if let Some(side @ (BEFORE | HERE)) = table {
+            let m = self.merged.iter().filter(|m| m.source + 1 == tables).find(of);
+            return m.map(|m| if side == HERE { vec![m.here] } else { m.before.clone() }).into_iter().collect();
+        }
+        let merges = if table.is_none() && !self.merged.is_empty() { self.merges(tables) } else { vec![] };
+        let single = self.matches(table, name, tables).filter(|i| !merges.iter().any(|m| m.parts.contains(i))).map(|i| vec![i]);
+        merges.iter().copied().filter(of).map(|m| m.value.clone()).chain(single).collect()
+    }
+
+    fn has(&self, table: Option<&str>, name: &str, tables: usize) -> bool {
+        self.matches(table, name, tables).next().is_some()
+    }
+
+    /// Make one column of each pair that USING names.
+    fn merge(&mut self, s: &Select) -> Res<()> {
+        for (source, src) in s.from.iter().enumerate().filter(|(_, src)| !src.using.is_empty()) {
+            let first = (0..source).rev().find(|i| s.from[*i].apart).unwrap_or(0);
+            let mut new = Vec::new();
+            for (pos, name) in &src.using {
+                let lacks = |which: &str| semantic(*pos, format!("USING needs a column '{}' {which}", clip(name)));
+                let Some(here) = self.matches(None, name, source + 1).find(|i| self.columns[*i].source == source) else {
+                    return lacks("in the table behind JOIN, too");
+                };
+                let mut before = self.meanings(None, name, source);
+                before.retain(|m| self.columns[m[0]].source >= first);
+                let before = match before.len() {
+                    0 => return lacks("in a table before JOIN, too"),
+                    1 => before.remove(0),
+                    _ => return semantic(*pos, format!("column '{}' is ambiguous in the tables before JOIN; write ON", clip(name))),
+                };
+                let value = match src.join {
+                    Join::Inner | Join::Left => before.clone(),
+                    Join::Right => vec![here],
+                    Join::Full => before.iter().copied().chain([here]).collect(),
+                };
+                let within = self.merges(source).into_iter().find(|m| m.name == *name && m.value == before);
+                let parts = within.map_or(before.clone(), |m| m.parts.clone()).into_iter().chain([here]).collect();
+                new.push(Merged { source, name: name.clone(), value, before, here, parts });
+            }
+            for m in new {
+                m.before.iter().chain([&m.here]).for_each(|i| self.columns[*i].used = true);
+                self.merged.push(m);
+            }
+        }
+        Ok(())
+    }
+
+    /// The columns that the name stands for, see `meanings`.
+    fn resolve(&self, at: usize, table: Option<&str>, name: &str, tables: usize) -> Res<Vec<usize>> {
+        let mut hits = self.meanings(table, name, tables).into_iter();
         match (hits.next(), hits.next()) {
-            (Some(i), None) => Ok(&self.columns[i]),
+            (Some(found), None) => Ok(found),
             (Some(_), Some(_)) => {
                 semantic(at, format!("column {} is ambiguous; qualify it", show(table, name)))
             }
             _ => {
                 let mut around = std::iter::successors(self.parent, |p| p.parent);
-                if around.any(|p| p.matches(table, name, p.tables.len()).next().is_some()) {
+                if around.any(|p| p.has(table, name, p.tables.len())) {
                     let m = "of an outer query; only WHERE may refer to it, and only one level up";
                     return unsupported(at, format!("here the column {} {m}", show(table, name)));
                 }
@@ -668,11 +746,12 @@ impl Compiler<'_> {
     /// FROM and WHERE. Returns also the parts of WHERE that refer to the query around this one.
     /// The rows have the columns that SELECT names only if `selected`.
     fn rows<'s, 'p>(&mut self, s: &'s Select, parent: Option<&'p Scope<'p>>, selected: bool) -> Res<(Rows, Scope<'p>, Vec<&'s Ast>)> {
-        let mut scope = Scope { tables: vec![], columns: vec![], parent };
+        let mut scope = Scope { tables: vec![], columns: vec![], merged: vec![], parent };
         let mut inputs = Vec::new();
         for src in &s.from {
             inputs.push(self.open(src, &mut scope)?);
         }
+        scope.merge(s)?;
         self.mark_used(s, &mut scope, selected)?;
         let (rows, correlated) = self.join(s, inputs, &mut scope)?;
         Ok((rows, scope, correlated))
@@ -1679,7 +1758,7 @@ impl Compiler<'_> {
             let names = unused(&[], r.columns.len() + r.hidden);
             let y = x.map(|_| self.only(pos, r.columns)).transpose()?;
             let y = y.map(|(_, ty)| Bound { expr: build::col(0), ty: Some(ty), fallible: false, size: 1, param: None });
-            (Rows { node: r.node, names }, Scope { tables: vec![], columns: vec![], parent: None }, y)
+            (Rows { node: r.node, names }, Scope { tables: vec![], columns: vec![], merged: vec![], parent: None }, y)
         };
         // `x NOT IN (s)` is NULL and not true if x is NULL or a value of s is, unless s is empty.
         let mut unknown = None;
@@ -1765,7 +1844,7 @@ impl Compiler<'_> {
                 continue;
             }
             // An aggregate cannot be a key, so a column of that name is meant.
-            if ast.has_aggregate && scope.matches(None, name, s.from.len()).next().is_some() {
+            if ast.has_aggregate && scope.has(None, name, s.from.len()) {
                 continue;
             }
             let b = item(self, ast)?;
@@ -1776,7 +1855,7 @@ impl Compiler<'_> {
         }
         match found {
             None => self.bind(g, &mut rows("GROUP BY")),
-            Some(f) if scope.matches(None, name, s.from.len()).next().is_none() => Ok(f),
+            Some(f) if !scope.has(None, name, s.from.len()) => Ok(f),
             Some(f) => {
                 let column = self.bind(g, &mut rows("GROUP BY"))?;
                 if same(&column.expr, &f.expr) {
@@ -1803,9 +1882,15 @@ impl Compiler<'_> {
                         let t = clip(table.as_deref().unwrap_or_default());
                         return semantic(*pos, format!("unknown table '{t}'"));
                     }
-                    for c in &scope.columns {
+                    // A merged column stands where the first of its parts does.
+                    let merges = if table.is_none() { scope.merges(scope.tables.len()) } else { vec![] };
+                    for (i, c) in scope.columns.iter().enumerate() {
                         if table.is_none() || scope.tables[c.source] == *table {
-                            let bound = self.column(*pos, c, ctx)?;
+                            let merged = merges.iter().find(|m| m.parts.contains(&i));
+                            if merged.is_some_and(|m| m.parts[0] != i) {
+                                continue;
+                            }
+                            let bound = self.first(*pos, merged.map_or(&[i], |m| &m.value), scope, ctx)?;
                             out.push(Output { name: c.name.clone(), named: false, bound });
                         }
                     }
@@ -1861,6 +1946,23 @@ impl Compiler<'_> {
         }
     }
 
+    /// The first of these columns that is not NULL, seen from the current context.
+    fn first(&mut self, pos: usize, found: &[usize], scope: &Scope, ctx: &mut Context) -> Res<Bound> {
+        if let [one] = found {
+            return self.column(pos, &scope.columns[*one], ctx);
+        }
+        let mut rows = Context::Rows { scope, tables: scope.tables.len(), clause: "SELECT" };
+        let all = found.iter().map(|i| self.column(pos, &scope.columns[*i], &mut rows)).collect::<Res<Vec<_>>>()?;
+        let there = |b: &Bound| Bound { expr: build::not(build::is_null(b.expr.clone())), ty: Some(Type::Bool), size: 3, ..b.clone() };
+        let b = choose(pos, all[..all.len() - 1].iter().map(there).collect(), all)?;
+        self.spend(pos, b.size)?;
+        let Context::Groups { keys, .. } = ctx else { return Ok(b) };
+        match keys.iter().position(|k| same(&k.expr, &b.expr)) {
+            Some(i) => Ok(Bound { expr: build::col(i), size: 1, ..b }),
+            None => semantic(pos, format!("column '{}' must appear in GROUP BY or inside an aggregate", clip(&scope.columns[found[0]].name))),
+        }
+    }
+
     /// A column of the rows below, seen from the current context.
     fn column(&mut self, pos: usize, c: &Column, ctx: &mut Context) -> Res<Bound> {
         self.spend(pos, 1)?;
@@ -1908,20 +2010,20 @@ impl Compiler<'_> {
             Kind::Column { table, name } => {
                 let (scope, tables) = match ctx {
                     Context::Both { scope, width } => {
-                        let here = scope.matches(table.as_deref(), name, scope.tables.len()).next().is_some();
+                        let here = scope.has(table.as_deref(), name, scope.tables.len());
                         let (from, by) = match scope.parent {
                             Some(p) if !here => (p, 0),
                             _ => (*scope, *width),
                         };
                         self.spend(pos, 1 + from.columns.len() / 16)?;
-                        let c = from.resolve(pos, table.as_deref(), name, from.tables.len())?;
-                        return Ok(moved(self.column(pos, c, ctx)?, by));
+                        let found = from.resolve(pos, table.as_deref(), name, from.tables.len())?;
+                        return Ok(moved(self.first(pos, &found, from, ctx)?, by));
                     }
                     Context::Rows { scope, tables, .. } => (*scope, *tables),
                     Context::Groups { scope, .. } => (*scope, scope.tables.len()),
                 };
                 self.spend(pos, scope.columns.len() / 16)?;
-                if table.is_none() && !self.aliases.is_empty() && scope.matches(None, name, tables).next().is_none() {
+                if table.is_none() && !self.aliases.is_empty() && !scope.has(None, name, tables) {
                     self.spend(pos, 1 + self.aliases.len() / 8)?;
                     let mut hits = self.aliases.iter().filter(|a| a.0 == *name).map(|a| a.1.clone());
                     if let (Some(b), None) = (hits.next(), hits.next()) {
@@ -1929,8 +2031,8 @@ impl Compiler<'_> {
                         return Ok(b);
                     }
                 }
-                let c = scope.resolve(pos, table.as_deref(), name, tables)?;
-                self.column(pos, c, ctx)?
+                let found = scope.resolve(pos, table.as_deref(), name, tables)?;
+                self.first(pos, &found, scope, ctx)?
             }
             Kind::Literal(v) => {
                 let size = weight(v);

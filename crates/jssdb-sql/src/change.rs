@@ -151,7 +151,7 @@ impl<'a> Target<'a> {
     /// The table itself in `FROM`, or else the piece of it that is searched.
     pub fn source(&self, whole: bool) -> Source {
         let input = Input::Table(if whole { &self.table } else { &self.piece }.clone());
-        Source { input, name: Some(self.alias.clone()), columns: vec![], pos: self.pos, on: None, join: Join::Inner }
+        Source { input, name: Some(self.alias.clone()), columns: vec![], pos: self.pos, on: None, join: Join::Inner, using: vec![], apart: true }
     }
 
     /// The query for the numbers of some rows and for `values`, perhaps together with other rows.

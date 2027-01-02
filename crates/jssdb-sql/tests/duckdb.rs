@@ -383,7 +383,8 @@ impl Gen<'_> {
                     "t a FULL JOIN u b ON a.id = b.k AND a.n > b.n LEFT JOIN t c ON c.id = b.id",
                     "t a LEFT JOIN u b ON a.id = b.k FULL JOIN t c ON c.id = b.id AND a.x > c.x",
                     "t a FULL JOIN u b ON a.id = b.k FULL JOIN t c ON c.id = a.k",
-                    "t a CROSS JOIN u b RIGHT JOIN t c ON c.id = b.id AND c.k = a.id"]).into()
+                    "t a CROSS JOIN u b RIGHT JOIN t c ON c.id = b.id AND c.k = a.id",
+                    "t a JOIN u b USING (id) LEFT JOIN t c USING (id)", "t a JOIN u b USING (id, k) LEFT JOIN t c USING (k)", "t a FULL JOIN u b USING (k) JOIN t c ON c.id = b.id"]).into()
             }
             2 => {
                 self.tables = vec!["s"];
@@ -854,6 +855,18 @@ fn fixed_queries() {
         "SELECT * FROM t",
         "SELECT id, id, n AS id_1 FROM t",
         "SELECT * FROM t JOIN u ON t.id = u.id",
+        "SELECT * FROM t JOIN u USING (id)",
+        "SELECT * FROM t LEFT JOIN u USING (id, k)",
+        "SELECT * FROM t RIGHT JOIN u USING (k)",
+        "SELECT * FROM t FULL JOIN u USING (k, id)",
+        "SELECT u.*, id, t.id, u.id FROM t FULL JOIN u USING (id)",
+        "SELECT * FROM t JOIN u USING (id) LEFT JOIN t c USING (id)",
+        "SELECT * FROM t FULL JOIN u USING (id) FULL JOIN (SELECT id + 3 AS id, k AS z FROM t) c USING (id)",
+        "SELECT * FROM t RIGHT JOIN u USING (id) LEFT JOIN t c USING (id)",
+        "SELECT id, count(*), count(t.n), sum(u.n) FROM t FULL JOIN u USING (id) GROUP BY id HAVING id > 2",
+        "SELECT k + 1 AS j, max(id) FROM t FULL JOIN u USING (k, id) WHERE id % 2 = 1 GROUP BY k ORDER BY k",
+        "SELECT id, sum(count(*)) OVER (ORDER BY id) FROM t RIGHT JOIN u USING (id) GROUP BY id",
+        "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM u JOIN t c USING (id) WHERE id = t.k)",
         "SELECT * FROM t RIGHT JOIN u ON t.id = u.k",
         "SELECT * FROM t FULL JOIN u ON t.id = u.k",
         "SELECT count(*) FROM t FULL JOIN u ON t.id = u.k + 5",
