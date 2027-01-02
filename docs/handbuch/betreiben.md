@@ -55,6 +55,7 @@ Wer mit der Rolle `alles` angemeldet ist, findet im Menü **Verwaltung**. Unter 
 
 - **Vor jeder Änderung fragt die Seite nach deinem eigenen Passwort.** So kann niemand an deinem offenen Browser Nutzer ändern. Jede Änderung und jedes falsche Passwort dabei steht im Protokoll.
 - **Dich selbst änderst du dort nicht,** nur dein Passwort. So bleibt immer jemand mit der Rolle `alles` übrig.
+- **Was darf diese Person, und warum?** Klick auf ihren Namen. Die Seite zeigt jeden Bericht und jede Planung: welche Zeilen die Person sieht und ändert, welche Kennzahlen verborgen sind und durch welche Rolle. Darunter steht, was sie nicht sieht und woran das liegt, zum Beispiel weil keine Rolle es erlaubt. So findest du auch heraus, warum jemand einen Bericht vermisst.
 - **Was eine Rolle erlaubt, zeigt die Seite nur an.** Rollen gehören zum Modell: Ändere sie mit AICA und liefere sie aus.
 - **Mit dem Firmenkonto** kommen die Rollen aus den Gruppen der Firma. Die Seite zeigt, welche Gruppe welche Rollen bekommt und wer sich schon angemeldet hat. Nutzer ändern kann nur, wer mit einem eigenen Passwort von JSSDB angemeldet ist.
 - **Wer Stände freigeben darf** ([E-Q-P](pc-und-server.md)), ändert dort keine Nutzer, und niemand gibt dieser Person dort ein neues Passwort. Sonst könnte sich jemand ein zweites Konto verschaffen und die eigene Arbeit freigeben. Das geht nur mit `jssdb app nutzer` auf dem Server. Mit `--auch-eigene` gilt der erste Teil nicht.

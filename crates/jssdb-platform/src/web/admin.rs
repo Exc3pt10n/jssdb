@@ -162,6 +162,7 @@ impl Web {
         match (r.method.as_str(), &r.path[PATH.len()..]) {
             ("GET", "zustand") => Ok(self.condition()),
             ("GET", "nutzer") => self.list_users(&person),
+            ("GET", "rechte") => self.explain_rights(r),
             ("POST", "nutzer") => self.manage_user(r, &person),
             ("GET", "sicherungen") => Ok(self.list_backups()),
             ("GET", "staende") => self.list_shipped(),

@@ -307,6 +307,7 @@ dialog .knoepfe { display: flex; gap: 8px; margin-top: 16px; }
 .verwaltung .fakten { margin: 0 0 16px; }
 .verwaltung .fakten dd { font-size: 16px; }
 .verwaltung .rahmen { margin-bottom: 12px; }
+.verwaltung td p, .verwaltung th p { margin: 0; }
 .verwaltung .text { white-space: pre-line; }
 .stand.offen::before { content: "○"; color: var(--leise); }
 .knopfreihe { display: flex; gap: 6px; }

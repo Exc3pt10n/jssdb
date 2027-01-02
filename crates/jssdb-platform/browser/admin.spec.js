@@ -56,6 +56,22 @@ test("an administrator creates a user, changes their roles and deletes them", as
   await expect(rows(page).first()).toContainText("Nutzer 'eva' gelöscht");
 });
 
+test("a click on a name shows what the person may and why", async ({ platform }) => {
+  const page = await platform.signIn("adam", "#verwaltung/nutzer");
+  await page.getByRole("link", { name: "nora" }).click();
+  const content = page.locator("#inhalt");
+  await expect(content).toContainText("Was nora darf");
+  const row = (text) => rows(page).filter({ hasText: text });
+  await expect(row("Umsatz nach Produkt")).toContainText("nur ein Teil der Zeilen");
+  await expect(row("Umsatz nach Produkt")).toContainText("Region: Nord (Rolle nord)");
+  await expect(row("Umsatz nach Produkt")).toContainText("Margenquote (%): wird aus Verborgenem berechnet. Das verbirgt die Rolle nord");
+  await expect(row("Umsatzplan").getByRole("cell").nth(1)).toHaveText("nein");
+  await expect(row("Daten laden")).toContainText("Keine Rolle erlaubt es");
+  await page.getByRole("link", { name: "Zurück zu allen Nutzern" }).click();
+  await page.getByRole("link", { name: "adam" }).click();
+  await expect(content).toContainText("Die Rolle alles erlaubt alles");
+});
+
 test("nobody else gets into the administration", async ({ platform }) => {
   const page = await platform.signIn("lea");
   await expect(page.getByRole("link", { name: "Verwaltung" })).toBeHidden();

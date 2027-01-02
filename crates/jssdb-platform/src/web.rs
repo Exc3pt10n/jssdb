@@ -1,6 +1,7 @@
 //! Reports and planning forms in a browser.
 
 mod admin;
+mod rights;
 mod settings;
 
 use crate::answers::Answers;

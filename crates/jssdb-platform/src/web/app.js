@@ -261,7 +261,7 @@ async function openPage() {
   } else if (kind === "freigabe") {
     await showRelease(name === "alles" ? "" : name, mine);
   } else if (kind === "verwaltung") {
-    await showAdmin(name, mine);
+    await showAdmin(name, mine, version);
   } else if (kind === "protokoll") {
     await showProtocol(name, mine);
   } else if (kind === "uebersicht") {
