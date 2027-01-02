@@ -271,7 +271,7 @@ struct Going {
     /// How many were older than asked for, and the oldest.
     older: (usize, i64),
     /// By what names an entry, if there are pages: all of it. And how many names came twice.
-    named: HashMap<String, String>,
+    named: HashMap<String, (String, usize)>,
     twice: usize,
     /// Why more pages are there than were read.
     short: Option<String>,
@@ -284,8 +284,11 @@ struct Known {
     at: i64,
     form: Form,
     /// What was last in each entry. Those without a name of their own are named by what is in them.
-    entries: HashMap<String, String>,
+    /// More than one if they came in the same run, such as lines with the `id` of their order.
+    entries: Entries,
 }
+
+type Entries = HashMap<String, HashSet<String>>;
 
 /// How a table knows where it is.
 const WHOLE: &str = "alles";
@@ -297,12 +300,15 @@ const GOING: &str = "weiter";
 
 impl Known {
     fn read(from: &Positions) -> Option<Known> {
-        let entries = from.get(SEEN)?.split(' ').filter(|s| !s.is_empty()).map(|s| s.split_once(':').unwrap_or((s, s))).map(|(n, p)| (n.into(), p.into())).collect();
+        let mut entries = Entries::new();
+        for (name, print) in from.get(SEEN)?.split(' ').filter(|s| !s.is_empty()).map(|s| s.split_once(':').unwrap_or((s, s))) {
+            entries.entry(name.into()).or_default().insert(print.into());
+        }
         Some(Known { at: from.get(AT)?.parse().ok()?, form: Form::named(from.get(FORM)?)?, entries })
     }
 
     fn positions(&self) -> Positions {
-        let mut all: Vec<_> = self.entries.iter().map(|(n, p)| if n == p { n.clone() } else { format!("{n}:{p}") }).collect();
+        let mut all: Vec<_> = self.entries.iter().flat_map(|(n, all)| all.iter().map(move |p| (n, p))).map(|(n, p)| if n == p { n.clone() } else { format!("{n}:{p}") }).collect();
         all.sort_unstable();
         [(AT, self.at.to_string()), (FORM, self.form.name().into()), (SEEN, all.join(" "))].map(|(k, v)| (k.to_string(), v)).into()
     }
@@ -475,7 +481,8 @@ impl Rest {
             Pages::Mark { more: Some(m), .. } | Pages::Last { more: Some(m), .. } => find(&a.body, m) == Some(&Json::Bool(false)),
             _ => false,
         };
-        let all = total(&a.body).filter(|t| t.1 > g.entries as u64).map(|(at, n)| format!("{at}: {n}"));
+        // A later run asks for a part, and some services count all the same.
+        let all = total(&a.body).filter(|t| t.1 > g.entries as u64 && !(over && g.from.is_some())).map(|(at, n)| format!("{at}: {n}"));
         g.short = all.or_else(|| more_pages(&a, count).filter(|_| g.pages == 1 && !over));
         if let Some(what) = &g.short {
             out.warnings.push(format!("'{}' hat wohl weitere Seiten ({what}), gelesen sind {} Einträge auf {} Seiten. Stimmen die Pfade in 'seiten'?", g.request.path, g.entries, g.pages));
@@ -501,7 +508,8 @@ impl Rest {
             g.entries += 1;
             if request.pages.is_some() && let Some(name) = name.clone() {
                 let all = print_all(entry);
-                if let Some(before) = g.named.insert(name, all.clone()) {
+                // On one page it is no entry that moved, but a name that several share.
+                if let Some((before, _)) = g.named.insert(name, (all.clone(), g.pages)).filter(|b| b.1 != g.pages) {
                     g.twice += 1;
                     if before == all {
                         continue;
@@ -524,7 +532,7 @@ impl Rest {
                         g.older = (g.older.0 + 1, g.older.1.min(at.unwrap_or(i64::MAX)));
                         return true;
                     }
-                    k.entries.get(&who) == Some(&print)
+                    k.entries.get(&who).is_some_and(|all| all.contains(&print))
                 });
                 if at.is_none_or(|at| g.from.as_ref().is_none_or(|k| at >= k.at)) {
                     g.seen.push((at, who, print));
@@ -1007,11 +1015,26 @@ impl Rest {
             next_known(ask, plan.overlap, g).map_or_else(Positions::new, |k| k.positions())
         } else {
             // What is missing may come next time, so that asks from the same time on.
-            let prints = g.seen.into_iter().map(|s| (s.1, s.2));
-            g.from.map_or_else(Positions::new, |k| Known { entries: k.entries.into_iter().chain(prints).collect(), ..k }.positions())
+            let seen = last_of(g.seen.into_iter());
+            g.from.map_or_else(Positions::new, |mut k| {
+                for (name, mut prints) in seen {
+                    // Of several with one name, some may be among the missing.
+                    let old = k.entries.remove(&name).filter(|old| old.len() > 1);
+                    prints.extend(old.unwrap_or_default());
+                    k.entries.insert(name, prints);
+                }
+                k.positions()
+            })
         };
         Ok(out)
     }
+}
+
+/// What was in each entry of a run.
+fn last_of(seen: impl Iterator<Item = (Option<i64>, String, String)>) -> Entries {
+    let mut all = Entries::new();
+    seen.for_each(|(_, name, print)| _ = all.entry(name).or_default().insert(print));
+    all
 }
 
 /// From when on the next run asks, and what it knows of that already.
@@ -1039,8 +1062,8 @@ fn next_known(ask: &Ask, overlap: u32, g: Going) -> Option<Known> {
         _ => (at, form),
     };
     // What came before may be left out this time, but can come again.
-    let mut entries = g.from.filter(|k| k.at == at).map_or_else(HashMap::new, |k| k.entries);
-    entries.extend(g.seen.into_iter().filter(|(t, ..)| t.is_none_or(|t| t >= at)).map(|s| (s.1, s.2)));
+    let mut entries = g.from.filter(|k| k.at == at).map_or_else(Entries::new, |k| k.entries);
+    entries.extend(last_of(g.seen.into_iter().filter(|(t, ..)| t.is_none_or(|t| t >= at))));
     Some(Known { at, form, entries })
 }
 

@@ -49,7 +49,7 @@ If the entries have names instead of places, as in `{"rates": {"2026-12-01": {"U
 
 `solange` is a path to `true` or `false` in the answer; at `false` there are no more pages. It goes with `merker` and `letzte`.
 
-If the answer shows that there are more pages than `seiten` found, for example because of a wrong path, the run warns, and with `neu_ab` the next one asks from the same time on again.
+If the answer shows that there are more pages than `seiten` found, for example because of a wrong path, the run warns, and with `neu_ab` the next one asks from the same time on again. Some services always give the number of all entries, even if asked only for the new ones. Then each later run warns and asks for more than it has to, but loses nothing. `solange` prevents that if the answer has such a value.
 
 - **Without `seiten` only the first page is read.** A run warns if the answer shows that there are more. Not every service shows it, so compare the number of rows once.
 - **Ask for a fixed order in `abruf`,** best ascending by number, such as `orderby=id&order=asc`. While pages are read, entries can move from one to the next, and some services order entries with the same time differently each time. Then some come twice and others not at all. WordPress did that in the trial below. If an entry with the same `id` comes on two pages, the run warns, and with `neu_ab` the next one asks from the same time on again.

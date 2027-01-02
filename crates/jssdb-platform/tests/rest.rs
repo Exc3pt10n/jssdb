@@ -333,6 +333,25 @@ fn equal_entries_of_a_day_are_told_apart() {
 }
 
 #[test]
+fn entries_may_share_a_number() {
+    let g = Service::start();
+    for pages in ["", "seiten: {versatz: offset}\n"] {
+        let f = Folder::new("shared", &g);
+        let line = |n: i64, name: &str| (n, name.to_string(), 1.0, "2026-12-01T10:00:00Z".to_string());
+        g.state().orders = vec![line(1, "x"), line(1, "y")];
+        f.table(&format!("abruf: {}\n{pages}neu_ab: {{feld: stand, parameter: since}}\n{FIELDS}", if pages.is_empty() { "all" } else { "offset" }));
+        let out = f.loads("vollständig gelesen, 2 Zeilen");
+        assert!(!out.contains("auf zwei Seiten"), "{out}");
+        f.loads("keine neuen Änderungen");
+        f.loads("keine neuen Änderungen");
+        g.state().orders[0].1 = "z".into();
+        f.loads("1 Änderungen");
+        f.loads("keine neuen Änderungen");
+        f.holds("SELECT kunde FROM bestellung_roh ORDER BY kunde", &["x", "y", "z"]);
+    }
+}
+
+#[test]
 fn a_secret_at_the_cut_of_a_message_stays_hidden() {
     let g = Service::start();
     let f = Folder::new("cut", &g);
