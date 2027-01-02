@@ -3,6 +3,7 @@
 //! Where the service is and how to sign in stays on this computer.
 
 use crate::connect::{Access, Trust};
+use crate::exact;
 use crate::model::{Field, Origin, Type};
 use crate::stream::{About, Message, Positions, Read, Stream, find, sample, text, typed};
 pub use crate::web_client::is_method;
@@ -380,7 +381,7 @@ impl Rest {
             let told = match status {
                 200..=299 if body.trim().is_empty() => return Ok(Answer { head, body: Json::Null }),
                 200..=299 => {
-                    let v: Json = serde_json::from_str(body.trim_start_matches('\u{feff}')).map_err(|e| format!("{place}: die Antwort ist kein JSON: {e}"))?;
+                    let v = exact::json(body.trim_start_matches('\u{feff}')).map_err(|e| format!("{place}: die Antwort ist kein JSON: {e}"))?;
                     if r.graphql && v.get("errors").is_some_and(|e| !e.is_null() && e.as_array().is_none_or(|a| !a.is_empty())) {
                         return Err(self.hidden(format!("der Dienst meldet Fehler{}", why(&body))));
                     }

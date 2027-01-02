@@ -1813,11 +1813,6 @@ fn months_side_by_side_become_rows() {
     assert!(out.contains("Das Jahr 2026 kommt aus dem Namen"), "{out}");
     let again = f.ok(&["vorschlag", "@q", "@Kosten_2026.csv"]) + &f.ok(&["vorschlag", "@q", "@Kosten_2026.csv", "--name", "zwei"]);
     assert!(again.contains("dieselben Spalten wie die Tabelle 'kosten_roh'"), "{again}");
-    f.change("p/tabellen/kosten_roh.yaml", "  summe: {typ: \"dezimal(15,2)\", spalte: \"Summe\"}\n", "");
-    f.change("p/umrechnungen/kosten.sql", "  \"summe\",\n", "");
-    f.change("p/tabellen/kosten.yaml", "  summe: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben, bezeichnung: \"Summe\"}\n", "");
-    f.change("p/berichte/kosten_bericht.yaml", "[summe, wert]", "[wert]");
-    f.change("p/planungen/kosten_planung.yaml", "kennzahl: summe", "kennzahl: wert");
     f.ok(&["ausfuehren", "@p"]);
     let all = "SELECT stelle, monat, wert FROM kosten ORDER BY stelle, monat";
     assert_eq!(f.query(all), ["K1|202601|1000.50", "K1|202602|2.00", "K1|202603|NULL", "K2|202601|3.00", "K2|202602|4.00", "K2|202603|5.00"]);
@@ -5437,4 +5432,56 @@ fn a_model_that_is_newer_than_its_data_says_so() {
     assert!(e.contains("'kanal' fehlt noch in den Daten, weil das Modell seit dem letzten Laden geändert wurde"), "{e}");
     f.ok(&["ausfuehren", "@p"]);
     report().unwrap();
+}
+
+#[test]
+fn a_number_with_the_other_decimal_sign_is_not_a_thousand_times_as_much() {
+    let f = Folder::new("sign");
+    f.write("g.csv", "Artikel;Preis;Gewicht kg;Umsatz\nA;12,50;0.750;1.234\nB;3,20;1.250;2.500\n");
+    let out = f.ok(&["vorschlag", "@p", "@g.csv"]);
+    assert!(out.contains("In der Spalte \"Gewicht kg\" ist das Dezimalzeichen anscheinend ein Punkt, in der übrigen Datei ein Komma"), "{out}");
+    assert!(out.contains("Zahlen wie 1.234 in der Spalte \"Umsatz\" sind mehrdeutig. Ich nehme ein Komma als Dezimalzeichen an, 1.234 ist also 1234."), "{out}");
+    // A table that expects numbers there sets the line aside instead of taking 750.
+    f.change("p/tabellen/g_roh.yaml", "gewicht_kg: {typ: \"text\"", "gewicht_kg: {typ: \"dezimal(15,3)\"");
+    f.write("p/daten/g.csv", "Artikel;Preis;Gewicht kg;Umsatz\nA;12,50;0.750;1.234\nB;3,20;1,250;2.500\n");
+    f.write("p/umrechnungen/g.sql", "SELECT \"artikel\", \"preis\", \"umsatz\" FROM \"g_roh\"\n");
+    let t = f.read("p/tabellen/g.yaml").lines().filter(|l| !l.contains("gewicht_kg")).collect::<Vec<_>>().join("\n");
+    f.write("p/tabellen/g.yaml", t);
+    let e = f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(e.contains("'0.750' ist kein Wert vom Typ dezimal(15,3)"), "{e}");
+}
+
+#[test]
+fn what_stands_beside_months_counts_only_once() {
+    let f = Folder::new("beside");
+    f.write("kosten_2026.csv", "Stelle;Jan;Feb;Mrz;Budget;Gesamt\n0100;1,50;2,50;3,00;8,00;7,00\n0200;4,00;5,00;;20,00;9,00\n");
+    let out = f.ok(&["vorschlag", "@p", "@kosten_2026.csv"]);
+    assert!(out.contains("Die Spalte \"Gesamt\" ist die Summe der Monate. Ich lasse sie weg") && out.contains("Die Spalte \"Budget\" steht neben den Monaten"), "{out}");
+    f.ok(&["ausfuehren", "@p"]);
+    let report = f.ok(&["bericht", "@p", "kosten_bericht"]);
+    assert!(report.contains("Gesamt: budget 28,00, wert 16,00") && !report.contains("gesamt"), "{report}");
+}
+
+#[test]
+fn a_lost_table_does_not_come_back_smaller_in_silence() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    f.write("p/daten/absatz.csv", "Region;Produkt-Nr;Produktname;Buchungsdatum;Menge;Umsatz (€)\nOst;0010;Schraube;05.01.2027;7;2,00\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let lose = || {
+        let mut s = Store::open(f.0.join("p/datenbank")).unwrap();
+        s.drop_table("absatz_roh").unwrap();
+    };
+    lose();
+    let e = f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(e.contains("absatz_roh: die Tabelle fehlt in der Datenbank. Sie hatte 7 Zeilen aus 2 Lieferungen. Aus dem, was noch da ist, kommen 1 aus 1,"), "{e}");
+    let e = f.app(&["ausfuehren", "@p", "--neu"]).unwrap_err();
+    assert!(e.contains("die Tabelle fehlt in der Datenbank"), "{e}");
+    assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["7"]);
+    f.ok(&["ausfuehren", "@p", "--tabelle", "absatz_roh"]);
+    assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["1"]);
+    // All of it is there, so nobody has to be asked.
+    lose();
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["1"]);
 }

@@ -68,6 +68,14 @@ Noch in Arbeit.
 - Ist eine Tabelle in MySQL oder MariaDB gesperrt, endet ein Lauf nach einer Minute mit einer Meldung, statt zu warten.
 - `Lizenzen-Dritter.txt` in beiden Paketen nennt jetzt auch die Lizenzen der Passwortliste und der Systemtabellen, die JSSDB mitbringt.
 
+**Behoben**
+
+- **Mit Komma als Dezimalzeichen wurde `0.750` als 750 gelesen**, in Dateien und im Planungsformular. Jetzt ist es ein falscher Wert und wird gemeldet. Ob das in euren Daten vorkam, zeigen zu große Werte in Spalten, deren Datei einen Punkt als Dezimalzeichen hat. Berichtigt werden sie mit einer richtigen Lieferung.
+- `vorschlag` fragt bei jeder Spalte nach, deren Zahlen sich auf zwei Arten lesen lassen, und nennt Spalten mit dem anderen Dezimalzeichen.
+- `vorschlag` bei Monaten nebeneinander: Eine Spalte mit deren Summe zählte in jedem Monat mit. Sie bleibt jetzt weg. Andere Zahlen daneben, etwa ein Budget, zählen über die Monate nur einmal. Bestehende Modelle ändern sich nicht: Seht nach, ob dort eine solche Spalte summiert wird.
+- Fehlt eine Tabelle mit Rohdaten, etwa nach einem Schaden, und die früheren Lieferungen sind nicht mehr da, bricht der Lauf ab. Vorher wurden die Berichte ohne Meldung kleiner.
+- Zahlen mit mehr als 15 Ziffern aus OData, REST, Kafka und MQTT verloren die letzten Stellen. Schon geladene berichtigt `--tabelle NAME`, wo die Quelle alles noch einmal liefert.
+
 ## 0.2.0
 
 Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup vom 31. Dezember 2026 (`0.1.0`, Stand 873244d9b1).

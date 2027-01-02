@@ -270,7 +270,8 @@ pub fn plain_number(s: &str, decimal: char) -> Option<String> {
     let mut groups = whole.split(group);
     let first = groups.next()?;
     let rest: Vec<&str> = groups.collect();
-    let grouped = rest.is_empty() || first.len() <= 3;
+    // Nobody writes 750 as 0.750. Somebody used the other decimal sign, and it would become a thousand times as much.
+    let grouped = rest.is_empty() || first.len() <= 3 && !first.starts_with('0');
     if !number(first) || !grouped || !rest.iter().all(|g| g.len() == 3 && number(g)) || !part.is_none_or(number) {
         return None;
     }

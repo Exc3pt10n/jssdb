@@ -3,6 +3,7 @@
 
 use crate::connect::{Access, Trust};
 use crate::csv::{Bad, Format, value};
+use crate::exact;
 use crate::kafka::{self, Kafka};
 use crate::mqtt::{self, Mqtt};
 use crate::odata::{self, OData};
@@ -252,8 +253,13 @@ pub fn typed(text: &str, ty: Type) -> Option<Value> {
         Meaning::Long(_) => None,
         // JSON knows numbers like 1e3 and 5.0.
         Meaning::Plain | Meaning::Decimal(_) => {
-            let n: f64 = text.trim().parse().ok().filter(|n: &f64| n.is_finite() && text.contains(['e', 'E', '.']))?;
-            value(&format!("{n}"), ty, &Format::default())
+            let text = text.trim();
+            let n: f64 = text.parse().ok().filter(|n: &f64| n.is_finite() && text.contains(['e', 'E', '.']))?;
+            let all = exact::plain(text).and_then(|t| value(&t, ty, &Format::default()));
+            // Programs that calculate with floats write 1.1 as 1.1000000000000001. Longer ones would lose digits.
+            let short = format!("{n}");
+            let digits = short.bytes().filter(u8::is_ascii_digit).count();
+            all.or_else(|| (digits <= 15).then(|| value(&short, ty, &Format::default())).flatten())
         }
     }
 }
@@ -276,7 +282,7 @@ pub fn rows(m: &Message, topic: &Topic, fields: &[Field], number: &mut i64) -> (
     };
     let needs = fields.iter().any(|f| f.message.is_none());
     let json = match &m.content {
-        Some(bytes) if needs => match serde_json::from_slice(bytes) {
+        Some(bytes) if needs => match exact::read(bytes) {
             Ok(v) => Some(v),
             Err(e) => return (Vec::new(), vec![bad(next(), "", whole.as_deref().unwrap_or(""), format!("die Nachricht ist kein JSON: {e}"))]),
         },
@@ -356,7 +362,7 @@ fn leaves<'a>(at: &'a Json, path: &str, out: &mut Vec<(String, &'a Json)>) {
 type Line<'a> = (&'a Message, Vec<(usize, Option<String>)>);
 
 pub fn sample(messages: &[Message]) -> Result<Sample, String> {
-    let all: Vec<(&Message, Json)> = messages.iter().filter_map(|m| Some((m, serde_json::from_slice(m.content.as_deref()?).ok()?))).collect();
+    let all: Vec<(&Message, Json)> = messages.iter().filter_map(|m| Some((m, exact::read(m.content.as_deref()?).ok()?))).collect();
     let is_rows = |v: &Json| v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Json::is_object));
     // A single list of objects in a message holds the rows, such as the positions of an order.
     let mut lists: Vec<String> = Vec::new();
@@ -488,5 +494,15 @@ mod tests {
             assert!(read(a).is_err(), "{a}");
         }
         assert!(read("kafka://localhost:9092,[::1]:9093").unwrap_or_else(|e| panic!("{e}")).is_local());
+    }
+
+    #[test]
+    fn long_numbers_keep_their_digits() {
+        let show = |text: &str, ty: Type| typed(text, ty).map(|v| ty.field("x", true).show(&v));
+        let money = Type::decimal(2);
+        for (text, ty, is) in [("1234567890123456.780", money, Some("1234567890123456.78")), ("1e3", money, Some("1000.00")), ("1.1000000000000001", money, Some("1.10")),
+            ("9007199254740993.0", Type::INTEGER, Some("9007199254740993")), ("5.0", Type::INTEGER, Some("5")), ("1.005", money, None), ("1234567890123456.789", money, None)] {
+            assert_eq!(show(text, ty).as_deref(), is, "{text}");
+        }
     }
 }
