@@ -1609,7 +1609,8 @@ impl Compiler<'_> {
         self.spend(pos, 1)?;
         let one_row = is_grouped(s) && s.group.is_empty();
         if !(one_row && is_plain(s)) {
-            if !one_row && s.limit.is_none_or(|n| n > 1) {
+            let without_from = matches!(&s.from[..], [one] if !one.input.is_named());
+            if !one_row && !without_from && s.limit.is_none_or(|n| n > 1) {
                 return unsupported(pos, "a subquery that may return several rows as a value");
             }
             let r = self.select(s, Some(outer))?;

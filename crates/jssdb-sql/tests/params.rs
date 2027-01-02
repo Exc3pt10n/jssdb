@@ -4,7 +4,7 @@ mod common;
 use common::db;
 use jssdb_execution::{Backend, Limits, execute};
 use jssdb_jqir::validate;
-use jssdb_sql::{Environment, ONE_ROW, ParamType, Statement, compile_with, describe, one_row};
+use jssdb_sql::{Environment, ParamType, Statement, compile_with, describe};
 use jssdb_storage::Database;
 use jssdb_types::{DataType::*, Meaning, Value};
 
@@ -18,24 +18,18 @@ const fn decimal(places: u8) -> ParamType {
     (Int64, Meaning::Decimal(places))
 }
 
-fn catalog() -> Database {
-    let mut d = db();
-    d.insert(ONE_ROW, one_row());
-    d
-}
-
 fn constants() -> Vec<(&'static str, Value)> {
     vec![("version", Value::Utf8("PostgreSQL 15".into())), ("current_user", Value::Utf8("me".into()))]
 }
 
 fn types(sql: &str, declared: &[Option<ParamType>]) -> Vec<ParamType> {
     let env = Environment { postgres: true, constants: &constants() };
-    describe(sql, &catalog(), &env, declared).unwrap_or_else(|e| panic!("{sql}\n{e}")).1
+    describe(sql, &db(), &env, declared).unwrap_or_else(|e| panic!("{sql}\n{e}")).1
 }
 
 /// Names of the columns and the rows as text.
 fn run(sql: &str, params: &[(ParamType, Value)]) -> Result<(String, Vec<String>), String> {
-    let (d, constants) = (catalog(), constants());
+    let (d, constants) = (db(), constants());
     let env = Environment { postgres: true, constants: &constants };
     let q = match compile_with(sql, &d, &env, params).map_err(|e| e.to_string())? {
         Statement::Query(q) => q,

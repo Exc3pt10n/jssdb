@@ -6,6 +6,7 @@ use jssdb_types::zone::Zone;
 use jssdb_types::{Meaning, Value, View, decimal, long, time::MICROS_PER_DAY};
 use crate::params::{Inferred, Params};
 use crate::Environment;
+use jssdb_storage::ONE_ROW;
 use std::rc::Rc;
 
 
@@ -405,6 +406,11 @@ impl Ast {
     }
 }
 
+/// The place of the first part that stands for the current time.
+pub fn clock_in(a: &Ast) -> Option<usize> {
+    if let Kind::Now(..) = a.kind { Some(a.pos) } else { a.kind.children().into_iter().find_map(clock_in) }
+}
+
 pub fn for_each_column(a: &Ast, f: &mut dyn FnMut(Option<&str>, &str)) {
     if let Kind::Column { table, name } = &a.kind {
         f(table.as_deref(), name);
@@ -616,8 +622,8 @@ pub enum Statement {
 
 impl Input {
     /// Not the single row of a SELECT without FROM.
-    fn is_named(&self) -> bool {
-        !matches!(self, Input::Table(t) if t == crate::ONE_ROW)
+    pub fn is_named(&self) -> bool {
+        !matches!(self, Input::Table(t) if t == ONE_ROW)
     }
 }
 
@@ -651,8 +657,6 @@ struct Parser<'a> {
     windows: Vec<(String, usize)>,
     /// How many tokens were read again because of such names.
     reread: usize,
-    /// Whether this is a DELETE, UPDATE or MERGE, which can use SELECT without FROM.
-    changes: bool,
 }
 
 /// A SELECT that stands alone, such as that of a view, and how deeply it nests. Its recursive definitions get
@@ -725,7 +729,7 @@ pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str, tokens: Vec<Token>, env: &'a Environment<'a>, params: Params<'a>) -> Parser<'a> {
-        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0, windows: vec![], reread: 0, changes: false }
+        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0, windows: vec![], reread: 0 }
     }
 }
 
@@ -875,7 +879,6 @@ impl Parser<'_> {
 
     /// What follows `DELETE FROM` or `UPDATE`.
     fn edit(&mut self, update: bool) -> Res<Edit> {
-        self.changes = true;
         let pos = self.pos();
         let table = self.table("a table name")?;
         // Neither is reserved, but none of them is meant as an alias here.
@@ -917,7 +920,6 @@ impl Parser<'_> {
 
     /// What follows `MERGE INTO`.
     fn merge(&mut self) -> Res<Merge> {
-        self.changes = true;
         let pos = self.pos();
         let table = self.table("a table name")?;
         let alias = self.alias()?;
@@ -1687,18 +1689,14 @@ impl Parser<'_> {
         }
         let at = self.pos();
         let mut from = Vec::new();
-        if (self.env.postgres || self.changes) && !self.is_word("FROM") {
+        if !self.is_word("FROM") {
             if let Some(Item::Star { pos, .. }) = items.iter().find(|i| matches!(i, Item::Star { .. })) {
                 return syntax(*pos, "SELECT * needs FROM");
             }
-            // One row, from a table that only the caller's catalog has.
-            let input = Input::Table(crate::ONE_ROW.into());
+            let input = Input::Table(ONE_ROW.into());
             from.push(Source { input, name: None, columns: vec![], pos: at, on: None, join: Join::Inner });
         } else {
-            if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| self.is_word(w)) {
-                return unsupported(at, "SELECT without FROM");
-            }
-            self.need_word("FROM")?;
+            self.advance();
             from.push(self.source()?);
         }
         if from[0].input.is_named() {

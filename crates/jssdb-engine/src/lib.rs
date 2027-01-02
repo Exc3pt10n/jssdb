@@ -17,7 +17,7 @@ use jssdb_optimizer::{
     Choice, Estimate, Learner, LearnerConfig, ModelStore, Outcome, Recommendation, Record,
     ColumnStatistics, Statistics, TableStatistics, TelemetryLog, calibrate, estimate, unpruned_features, repeated, rewrite,
 };
-use jssdb_storage::{Database, Table};
+use jssdb_storage::{Database, ONE_ROW, Table};
 use jssdb_types::{Cancel, Error, Result};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,7 +137,7 @@ impl Engine {
     /// old numbers, while results stay right.
     pub fn refresh(&self, db: &Database) {
         let mut stats = Statistics::default();
-        for (name, table) in db.tables() {
+        for (name, table) in db.tables().chain(db.table(ONE_ROW).map(|t| (ONE_ROW, t))) {
             stats.collect(name, table);
         }
         *self.stats.write().unwrap_or_else(PoisonError::into_inner) = stats;

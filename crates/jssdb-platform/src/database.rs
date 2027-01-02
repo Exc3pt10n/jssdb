@@ -5,7 +5,7 @@ use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, exec
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CallFn, CmpOp, Expr, FrameFunc, JoinKind, LongFn, Node, TextFn, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
 use jssdb_optimizer::Planner;
 use jssdb_sql::{Content, SqlError, Statement};
-use jssdb_storage::{Database, Room, Table};
+use jssdb_storage::{Database, ONE_ROW, Room, Table};
 use jssdb_types::{Cancel, DataType, Error, Field, Meaning, Value};
 use std::collections::{BTreeSet, HashMap};
 
@@ -62,7 +62,7 @@ pub struct Described {
 
 pub fn describe(sql: &str, db: &Database) -> Result<Described, SqlError> {
     let q = jssdb_sql::compile(sql, db)?;
-    let tables = q.plan.tables.iter().map(|t| t.0.clone()).collect();
+    let tables = q.plan.tables.iter().map(|t| t.0.clone()).filter(|t| t != ONE_ROW).collect();
     let mut columns = Vec::new();
     if let Ok(plan) = validate(q.plan.clone(), db) {
         columns = plan.output_schema().fields.iter().map(|f| f.name.clone()).collect();
@@ -126,7 +126,7 @@ fn trace(sql: &str, db: &Database) -> Option<(Origins, Looks)> {
     let mut found = t.node(&q.plan.root);
     found.truncate(found.len() - q.hidden);
     let names = plan.output_schema().fields.iter().map(|f| f.name.clone());
-    let tables = q.plan.tables.iter().map(|t| t.0.clone()).filter(|t| !t.is_empty()).collect();
+    let tables = q.plan.tables.iter().map(|t| t.0.clone()).filter(|t| t != ONE_ROW).collect();
     Some((Origins { columns: names.zip(found).collect(), rows: t.rows, tables }, Looks { inside: &t.looks.inside - &t.beside, ..t.looks }))
 }
 

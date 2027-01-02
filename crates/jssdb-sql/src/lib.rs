@@ -28,7 +28,7 @@ pub use rules::{Delta, check_changes, check_foreign, concerned};
 
 use jssdb_jqir::{Catalog, Plan};
 use jssdb_storage::Table;
-use jssdb_types::{DataType, Field, Meaning, Schema, Value};
+use jssdb_types::{Meaning, Schema, Value};
 use params::{Inferred, Params};
 use std::fmt;
 
@@ -141,19 +141,10 @@ pub fn compile(sql: &str, catalog: &dyn Catalog) -> Result<Query, SqlError> {
     }
 }
 
-/// The table that a SELECT without FROM reads. No statement can name it, and a catalog needs it only for
-/// `Environment::postgres`. It has one row, see `one_row`.
-pub const ONE_ROW: &str = "";
-
-pub fn one_row() -> Table {
-    let field = Field::new("x", DataType::Int64, false);
-    Table::from_rows(vec![field], &[vec![Value::Int64(0)]]).expect("one integer")
-}
-
 /// What a statement can refer to besides tables.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Environment<'a> {
-    /// Allow SELECT without FROM, and name columns without an alias as PostgreSQL does.
+    /// Name columns without an alias as PostgreSQL does.
     pub postgres: bool,
     /// Values of functions without arguments, in lower case. `current_user` and its like are also written without brackets.
     pub constants: &'a [(&'a str, Value)],

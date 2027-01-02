@@ -1,0 +1,107 @@
+//! Hand-computed results of functions, and where they differ from DuckDB, and SELECT without FROM.
+
+mod common;
+use common::{db, error, names, rows, run};
+use jssdb_sql::{Statement, compile, compile_statement};
+use jssdb_types::{Error, Value, View};
+
+/// The values of a SELECT without FROM.
+fn one(list: &str) -> String {
+    let mut all = rows(&format!("SELECT {list}"));
+    assert_eq!(all.len(), 1);
+    all.remove(0)
+}
+
+fn fails(list: &str) -> Error {
+    run(&db(), &format!("SELECT {list} FROM t WHERE id = 1")).unwrap_err()
+}
+
+#[test]
+fn numbers() {
+    assert_eq!(one("abs(-3), abs(-2.50), abs(CAST(-0.5 AS DOUBLE)), abs(NULL)"), "3 2.5 0.5 NULL");
+    assert_eq!(rows("SELECT abs(p), sign(p), floor(p), ceil(p), trunc(p) FROM m WHERE id = 2"), ["0.05 -1 -1 0 0"]);
+    assert_eq!(one("1 / abs(CAST(-0.0 AS DOUBLE)), mod(-7, 3), -7 % 3, 7.5 % -2, 10 - 7 % 4 * 2"), "inf -1 -1 1.5 4");
+    assert_eq!(one("floor(-7), ceil(7), floor(-2.5), ceil(2.1), ceil(-2.9), trunc(-2.9), floor(3.0)"), "-7 7 -3 3 -2 -2 3");
+    assert_eq!(one("power(2, 10), exp(0), ln(1), log(1000), ln(0), ln(-1) = ln(-1)"), "1024.0 1.0 0.0 3.0 -inf true");
+    assert_eq!(rows("SELECT x % 1.5 FROM t WHERE id = 5"), ["1.0"]);
+    let long = "CAST(CAST('-123456789012345678901.50' AS DECIMAL(38,2))";
+    assert_eq!(one(&format!("abs({long} AS DECIMAL(38,2))), floor({long} AS DECIMAL(38,2))), ceil({long} AS DECIMAL(38,2))), trunc({long} AS DECIMAL(38,2))), sign({long} AS DECIMAL(38,2)))")),
+        "123456789012345678901.50 -123456789012345678902 -123456789012345678901 -123456789012345678901 -1");
+    assert_eq!(fails("abs(-9223372036854775807 - id)"), Error::Overflow);
+    assert!(matches!(fails("n % (id - 1)"), Error::DivisionByZero));
+    assert!(error("SELECT abs(g) FROM t").message.contains("expected a number, found utf8"));
+    assert!(error("SELECT mod(1)").message.contains("mod needs 2 operands, found 1"));
+    assert!(error("SELECT greatest()").message.contains("at least 1"));
+}
+
+#[test]
+fn the_greatest_and_the_least() {
+    assert_eq!(one("greatest(1, 3, 2), least(3, 1.5, 2), greatest('a', 'b'), greatest(NULL, 1)"), "3 1.5 b 1");
+    assert_eq!(rows("SELECT greatest(n, id * 10, 25), least(n, x) FROM t ORDER BY id"), ["25 0.5", "25 1.5", "30 30.0", "40 -2.0", "50 4.0"]);
+    assert_eq!(rows("SELECT greatest(d, DATE '2013-07-02') FROM e WHERE d > DATE '2000-01-01' ORDER BY d"), ["2013-07-02", "2013-07-02"]);
+    assert_eq!(rows("SELECT count(*) FROM t HAVING greatest(count(*), max(n)) = 50"), ["5"]);
+    assert!(error("SELECT greatest(n, g) FROM t").message.contains("cannot combine"));
+}
+
+#[test]
+fn texts() {
+    assert_eq!(one("length('größer'), strlen('größer'), length(NULL), left('größer', 3), right('größer', 3), left('größer', -2), right('abc', -5) || '.'"), "6 8 NULL grö ßer größ .");
+    assert_eq!(one("trim('  a ') || '|', trim(BOTH 'x' FROM 'xax'), trim(LEADING 'x' FROM 'xax'), rtrim('abba', 'ab') || '.', btrim('xax', 'x')"), "a| a ax . a");
+    assert_eq!(one("replace('aaa', 'aa', 'b'), replace('abc', '', 'x'), split_part('a;b;c', ';', 2), split_part('a;b;c', ';', -1), split_part('abc', '', 1)"), "ba abc b c abc");
+    assert_eq!(one("position('b' IN 'abc'), strpos('abc', 'c'), charindex('c', 'abc'), instr('abc', 'x'), contains('50 %', '%'), starts_with('abc', 'b')"), "2 3 3 0 true false");
+    assert_eq!(one("concat_ws(', ', 'a', NULL, 2), concat_ws('-', NULL) || '.', iif(1 > 2, 'a', 'b'), if(NULL, 1, 2), ifnull(NULL, 3)"), "a, 2 . b 2 3");
+    // As in PostgreSQL, what lies before the first character counts, but is empty.
+    assert_eq!(rows("SELECT substring('abcdef', id - 2, 3) FROM t ORDER BY id"), ["a", "ab", "abc", "bcd", "cde"]);
+    assert_eq!(rows("SELECT left(g, 1), count(*) FROM t WHERE contains(g, 'a') OR g = 'b' GROUP BY left(g, 1) ORDER BY 1"), ["a 2", "b 2"]);
+    assert!(error("SELECT left(n, 1) FROM t").message.contains("expected a text, found i64; write CAST(x AS VARCHAR)"));
+    assert!(error("SELECT left(g, x) FROM t").message.contains("expected an integer, found f64"));
+    assert!(error("SELECT substring(g, 1, -1) FROM t").message.contains("negative length"));
+}
+
+#[test]
+fn dates() {
+    assert_eq!(one("DATE '2027-01-31' + INTERVAL 1 MONTH, last_day(DATE '2028-02-03'), add_months(DATE '2027-01-31', -2), DATE '2027-01-01' + INTERVAL 1 WEEK"), "2027-02-28 2028-02-29 2026-11-30 2027-01-08");
+    assert_eq!(rows("SELECT d + INTERVAL 1 MONTH, d - INTERVAL 1 YEAR, ts + INTERVAL 1 MONTH, ts + INTERVAL 90 MINUTE, d + INTERVAL 1 HOUR FROM e WHERE ts IS NOT NULL ORDER BY d"), [
+        "1970-01-31 1968-12-31 1970-01-31 23:30:00 1970-01-01 01:00:00 1969-12-31 01:00:00",
+        "2013-08-01 2012-07-01 2013-08-01 10:59:59.5 2013-07-01 12:29:59.5 2013-07-01 01:00:00",
+    ]);
+    // 2027-01-01 is a Friday in the last week of 2026.
+    assert_eq!(one("week(DATE '2027-01-01'), isoyear(DATE '2027-01-01'), isodow(DATE '2027-01-01'), extract(dow FROM DATE '2027-01-03'), quarter(DATE '2027-04-01'), dayofyear(DATE '2028-12-31')"), "53 2026 5 0 2 366");
+    assert_eq!(one("year(DATE '2027-04-05'), date_part('month', DATE '2027-04-05'), datepart(day, DATE '2027-04-05'), hour(TIMESTAMP '2027-04-05 06:07:08'), date_add(DATE '2027-01-31', INTERVAL 1 MONTH)"), "2027 4 5 6 2027-02-28");
+    assert_eq!(fails("DATE '9999-12-01' + INTERVAL 1 DAY + id + INTERVAL 1 MONTH"), Error::Overflow);
+    assert!(error("SELECT year(n) FROM t").message.contains("expected a date or timestamp, found i64"));
+}
+
+#[test]
+fn the_current_time_is_one_in_a_statement() {
+    let mut d = db();
+    d.put("v", Some(jssdb_storage::Object::View(View { sql: "SELECT NOW() AS t, current_date AS day".into(), columns: vec![] })));
+    let q = "SELECT v.t = NOW(), day = TODAY(), CAST(NOW() AS DATE) = CURRENT_DATE, CAST(LOCALTIMESTAMP AS TIMESTAMP WITH TIME ZONE) = CURRENT_TIMESTAMP, \
+             NOW() > TIMESTAMP '2026-01-01 00:00:00', CAST(NOW() AT TIME ZONE 'Europe/Berlin' AS DATE) - CURRENT_DATE IN (0, 1) FROM v";
+    let r = run(&d, q).unwrap();
+    assert_eq!(r.rows, [vec![Value::Bool(true); 6]]);
+    assert!(compile("SELECT 1 FROM t WHERE id > (SELECT count(*) FROM v)", &d).unwrap().clock);
+    assert!(!compile("SELECT 1 FROM t", &d).unwrap().clock);
+    for (sql, says) in [
+        ("CREATE TABLE z (a DATE DEFAULT CURRENT_DATE)", "the current time in DEFAULT"),
+        ("CREATE TABLE z (a DATE CHECK (a <= CURRENT_DATE))", "the current time in CHECK"),
+    ] {
+        let e = compile_statement(sql, &d).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
+    assert!(matches!(compile_statement("INSERT INTO e (d, ts) VALUES (CURRENT_DATE, LOCALTIMESTAMP)", &d), Ok(Statement::Insert(_))));
+    assert_eq!(rows("SELECT current_date.x FROM (SELECT 1 AS x) current_date"), ["1"]);
+}
+
+#[test]
+fn select_without_from() {
+    assert_eq!(one("1 + 1, 'a', NULL IS NULL"), "2 a true");
+    assert_eq!(names("SELECT 1 + 1, 2 AS b"), ["1 + 1", "b"]);
+    assert_eq!(rows("SELECT 1 AS a WHERE 1 > 2"), Vec::<String>::new());
+    assert_eq!(rows("SELECT count(*), sum(5)"), ["1 5"]);
+    assert_eq!(rows("SELECT 2 AS a UNION ALL SELECT 1 ORDER BY a"), ["1", "2"]);
+    assert_eq!(rows("SELECT id FROM t WHERE id = (SELECT 1 + 1)"), ["2"]);
+    assert_eq!(rows("WITH k AS (SELECT 'a' AS g, 5 AS f UNION SELECT 'b', 7) SELECT t.id * k.f FROM t JOIN k ON t.g = k.g ORDER BY 1"), ["5", "14", "15", "35"]);
+    assert!(error("SELECT *").message.contains("SELECT * needs FROM"));
+    assert!(error("SELECT id").message.contains("unknown column 'id'"));
+}

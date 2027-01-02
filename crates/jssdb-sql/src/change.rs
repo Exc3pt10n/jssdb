@@ -5,7 +5,7 @@ use crate::compile::{compile, compile_rows};
 use crate::parser::{Ast, Edit, Input, Item, Join, Kind, Select, Source, clip};
 use crate::rules::default_value;
 use crate::types::Type;
-use crate::{Content, ONE_ROW, Res, one_row, schema_of, semantic};
+use crate::{Content, Res, schema_of, semantic};
 use jssdb_jqir::{Catalog, Node, Plan, ValidatedPlan, validate};
 use jssdb_storage::{Column, Database, Part, Room, Spool, Table, each_column};
 use jssdb_types::{DataType, Error, Field, Schema, Value, View};
@@ -75,15 +75,15 @@ impl Catalog for One<'_> {
     }
 }
 
-/// A catalog with one more table and the one that a SELECT without FROM reads. It says nothing about sums, because the tables can change before the plan runs.
-struct And<'a>(One<'a>, Schema, &'a dyn Catalog);
+/// A catalog with one more table. It says nothing about sums, because the tables can change before the plan runs.
+struct And<'a>(One<'a>, &'a dyn Catalog);
 
 impl Catalog for And<'_> {
     fn table_schema(&self, name: &str) -> Option<&Schema> {
-        if name == ONE_ROW { Some(&self.1) } else { self.0.table_schema(name).or_else(|| self.2.table_schema(name)) }
+        self.0.table_schema(name).or_else(|| self.1.table_schema(name))
     }
     fn view(&self, name: &str) -> Option<&View> {
-        if name == self.0.0 { None } else { self.2.view(name) }
+        if name == self.0.0 { None } else { self.1.view(name) }
     }
 }
 
@@ -113,7 +113,7 @@ impl<'a> Target<'a> {
 
     /// What the queries can read, the pieces having these columns.
     fn with(&self, fields: Vec<Field>) -> And<'_> {
-        And(One(&self.piece, Schema::new(fields)), one_row().schema().clone(), self.catalog)
+        And(One(&self.piece, Schema::new(fields)), self.catalog)
     }
 
     /// The plan for new rows with values for these columns.
@@ -309,10 +309,7 @@ impl Change {
         let table = table.ok_or_else(|| Error::Validation(format!("table '{}' is gone or was changed", self.table)))?;
         // Only what else the queries read has to be there.
         let joined = self.finds.iter().any(|p| p.tables.iter().any(|(t, _)| *t != self.piece));
-        let mut others = if joined || self.adds.is_some() { db.clone() } else { Database::default() };
-        if others.table(&self.table).is_some() {
-            others.insert(ONE_ROW, one_row());
-        }
+        let others = if joined || self.adds.is_some() { db.clone() } else { Database::default() };
         let size = if joined { JOINED_PIECE } else { PIECE };
 
         let mut removed: Vec<Range<usize>> = Vec::new();

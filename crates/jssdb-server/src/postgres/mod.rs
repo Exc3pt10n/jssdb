@@ -12,7 +12,7 @@ use crate::session::{Session, State};
 use command::{Command, classify, split};
 use jssdb_execution::{Backend, QueryResult, VectorOptions};
 use jssdb_jqir::{Catalog, validate};
-use jssdb_sql::{Environment, ONE_ROW, ParamType, Query, Statement};
+use jssdb_sql::{Environment, ParamType, Query, Statement};
 use jssdb_types::{Cancel, DataType, Field, Schema, Value, View};
 use settings::Settings;
 use std::cell::Cell;
@@ -388,29 +388,6 @@ struct Connection<'a> {
     out: BufWriter<&'a TcpStream>,
 }
 
-/// The tables, and the one that a SELECT without FROM reads.
-struct Tables<'a> {
-    db: &'a jssdb_storage::Database,
-    one: Schema,
-    used: Cell<bool>,
-}
-
-impl Catalog for Tables<'_> {
-    fn table_schema(&self, name: &str) -> Option<&Schema> {
-        if name == ONE_ROW {
-            self.used.set(true);
-            return Some(&self.one);
-        }
-        self.db.table_schema(name)
-    }
-    fn view(&self, name: &str) -> Option<&View> {
-        self.db.view(name)
-    }
-    fn largest_sum(&self, table: &str, column: usize) -> Option<u128> {
-        self.db.largest_sum(table, column)
-    }
-}
-
 /// The columns that a query will have.
 fn columns(q: &Query, schema: &Schema) -> Vec<Field> {
     let mut schema = schema.clone();
@@ -743,7 +720,6 @@ impl Connection<'_> {
     }
 
     fn environment(&self, write: bool) -> Environment<'_> {
-        // A change runs on the stored tables, among which the one for a SELECT without FROM is missing.
         Environment { postgres: !write, constants: &self.constants }
     }
 
@@ -801,28 +777,12 @@ impl Connection<'_> {
                 Answer::Rows(_) => fail("XX000", "a change returned rows"),
             };
         }
-        let one = jssdb_sql::one_row();
-        let tables = Tables { db: &db, one: one.schema().clone(), used: Cell::new(false) };
-        let Statement::Query(q) = jssdb_sql::compile_with(sql, &tables, &self.environment(false), params)? else {
+        let Statement::Query(q) = jssdb_sql::compile_with(sql, &*db, &self.environment(false), params)? else {
             return Err(Problem::unsupported("this statement"));
         };
-        let one_used = tables.used.get();
         let db = self.transaction.tables_for(db, &q.plan)?;
-        let bad = |e: jssdb_types::Error| Problem::new("42601", e.to_string());
-        let mut r: QueryResult = if one_used {
-            let mut db = (*db).clone();
-            db.insert(ONE_ROW, one);
-            let plan = validate(q.plan.clone(), &db).map_err(bad)?;
-            // What chooses among backends knows only the real tables.
-            let (planner, options, limits) = (shared.planner.clone(), VectorOptions::default(), shared.options.limits);
-            let run: crate::Runner = Box::new(move |p, db, running, cancel| {
-                planner.execute(p, db, Backend::Vectorized(options.split(running)), limits, cancel)
-            });
-            run_plan(shared, &db, &plan, cancel, &run)?
-        } else {
-            let plan = validate(q.plan.clone(), &*db).map_err(bad)?;
-            run_plan(shared, &db, &plan, cancel, &shared.run)?
-        };
+        let plan = validate(q.plan.clone(), &*db).map_err(|e| Problem::new("42601", e.to_string()))?;
+        let mut r = run_plan(shared, &db, &plan, cancel, &shared.run)?;
         q.strip_hidden(&mut r.schema, &mut r.rows);
         Ok(Outcome::Rows(Rows::sql(r.schema.fields, r.rows, "SELECT")))
     }
@@ -846,11 +806,10 @@ impl Connection<'_> {
         match &command {
             Command::Query | Command::Write => {
                 let db = self.transaction.snapshot();
-                let tables = Tables { db: &db, one: jssdb_sql::one_row().schema().clone(), used: Cell::new(false) };
-                let (s, found) = jssdb_sql::describe(sql, &tables, &self.environment(command == Command::Write), &declared)?;
+                let (s, found) = jssdb_sql::describe(sql, &*db, &self.environment(command == Command::Write), &declared)?;
                 params = found;
                 if let Statement::Query(q) = s {
-                    let plan = validate(q.plan.clone(), &tables).map_err(|e| Problem::new("42601", e.to_string()))?;
+                    let plan = validate(q.plan.clone(), &*db).map_err(|e| Problem::new("42601", e.to_string()))?;
                     columns_ = Some(columns(&q, plan.output_schema()).iter().map(Column::from).collect());
                 }
             }
