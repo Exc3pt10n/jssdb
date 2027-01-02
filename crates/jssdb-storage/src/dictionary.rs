@@ -57,6 +57,10 @@ impl Dictionary {
         }
         (lo, (lo as usize) < self.len() && self.get(lo) == s)
     }
+    /// Whether both have the same entries.
+    pub(crate) fn is_like(&self, other: &Dictionary) -> bool {
+        self.offsets[..] == other.offsets[..] && self.bytes[..] == other.bytes[..]
+    }
     pub(crate) fn heap_bytes(&self) -> usize {
         self.offsets.len() * 8 + self.bytes.len()
     }

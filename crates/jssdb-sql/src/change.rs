@@ -7,7 +7,7 @@ use crate::rules::default_value;
 use crate::types::Type;
 use crate::{Content, ONE_ROW, Res, one_row, schema_of, semantic};
 use jssdb_jqir::{Catalog, Node, Plan, ValidatedPlan, validate};
-use jssdb_storage::{Column, ColumnData, Database, Part, Room, Spool, Table};
+use jssdb_storage::{Column, ColumnData, Database, Part, Room, Spool, Table, each_column};
 use jssdb_types::{DataType, Error, Field, Schema, Value, View};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -261,9 +261,12 @@ fn ranges(numbers: impl Iterator<Item = usize>) -> Vec<Range<usize>> {
 }
 
 impl Change {
-    /// The columns of the table whose values this reads.
-    pub fn needs(&self) -> Vec<usize> {
-        if self.kind == ChangeKind::Delete { self.inputs.clone() } else { (0..self.schema.fields.len()).collect() }
+    /// The columns of the table to load before. Of those that no query reads, only the values of changed rows are wanted, so a
+    /// column is left out if it is in memory but [not put together yet](Column::is_elsewhere).
+    pub fn needs(&self, db: &Database) -> Vec<usize> {
+        let elsewhere = |c: &usize| db.table(&self.table).and_then(|t| t.columns().get(*c)).is_some_and(Column::is_elsewhere);
+        let copied = |c: &usize| self.kind != ChangeKind::Delete && elsewhere(c);
+        (0..self.schema.fields.len()).filter(|c| self.inputs.contains(c) || copied(c)).collect()
     }
 
     /// Whether the result depends on what is in the table `name`.
@@ -340,37 +343,15 @@ impl Change {
             }
             drop(db);
 
-            // For each row its number in the piece and where its values are.
-            let mut rows: Vec<(u32, u8, usize)> = Vec::with_capacity(results.iter().map(Table::rows).sum());
-            for (of, t) in results.iter().enumerate() {
-                let number = |i| if let Value::Int64(n) = t.columns()[0].get(i) { n as u32 } else { u32::MAX };
-                rows.extend((0..t.rows()).map(|i| (number(i), of as u8, i)));
-            }
-            let value = |(_, of, i): &(u32, u8, usize), c: usize| results[usize::from(*of)].columns()[c].get(*i);
-            let number = |r: &(u32, u8, usize)| from + r.0 as usize;
-            rows.sort_unstable();
-            if joined {
-                let width = results[0].columns().len();
-                rows.dedup_by(|b, a| a.0 == b.0 && (1..width).all(|c| alike(&value(a, c), &value(b, c))));
-                if rows.windows(2).any(|w| w[0].0 == w[1].0) {
-                    let m = format!("several rows with different values belong to one row of '{}'; choose one of them before, \
-                                     for example in a subquery with MAX(...) and GROUP BY, or with QUALIFY", clip(&self.table));
-                    return Err(Error::Refused(m).into());
-                }
-            }
-            let mut found = ranges(rows.iter().map(number));
-            let merge = self.kind == ChangeKind::Merge;
-            if merge {
-                rows.retain(|r| value(r, 1) == Value::Bool(true));
-            }
+            let (rows, mut found) = self.pick(&results, piece.len(), joined)?;
+            found.iter_mut().for_each(|r| *r = r.start + from..r.end + from);
             if self.kind != ChangeKind::Delete {
-                let kept = if merge { &ranges(rows.iter().map(number)) } else { &found };
-                let mut columns = table.read_rows(&(0..table.columns().len()).collect::<Vec<_>>(), kept)?;
-                for (i, c) in self.columns.iter().enumerate() {
-                    let values = rows.iter().map(|r| value(r, i + 1 + usize::from(merge)));
-                    columns[*c] = Column::from_values(table.schema().fields[*c].ty, values)?;
+                let new = self.new_rows(table, &results, rows, from, &found)?;
+                if added.rows() == 0 {
+                    added = new;
+                } else {
+                    added.append(&new)?;
                 }
-                added.append(&Table::new(table.schema().clone(), columns)?)?;
                 // `append` needs the space twice, and the rows found so far take some too.
                 if added.columns().iter().map(Column::heap_bytes).sum::<usize>() > room.bytes / 4 {
                     spool.put_table(&added, &mut parts)?;
@@ -411,6 +392,95 @@ impl Change {
             added = spool.table(table.schema().fields.clone(), parts, 1)?;
         }
         Ok(Replacement { removed, added, inserted })
+    }
+}
+
+/// Rows of a piece to change, and where their values are.
+type Picked = Vec<(u32, u32)>;
+
+impl Change {
+    /// What was found in a piece of `len` rows: for each row to change, in order, its number in the piece and where its values are,
+    /// counted through all results, and the same numbers as ranges.
+    fn pick(&self, results: &[Table], len: usize, joined: bool) -> Result<(Picked, Vec<Range<usize>>), Error> {
+        const NONE: u32 = u32::MAX;
+        let wrong = || Error::Storage("a query found a row that is not there".into());
+        let all = results.iter().map(Table::rows).sum::<usize>();
+        if all >= NONE as usize {
+            return Err(Error::ResourceLimit("too many rows found at once".into()));
+        }
+        let mut rows = Vec::with_capacity(all);
+        for t in results {
+            let numbers = t.columns()[0].data().integers(0..t.rows()).ok_or_else(wrong)?;
+            for n in numbers.iter() {
+                let n = usize::try_from(*n).ok().filter(|n| *n < len).ok_or_else(wrong)?;
+                rows.push((n as u32, rows.len() as u32));
+            }
+        }
+        if !rows.is_sorted() {
+            if rows.len() < len / 64 || joined && rows.len() > len {
+                rows.sort_unstable();
+            } else {
+                // Each row has one place, unless it was found several times. Those rows are put behind the others.
+                let (mut at, mut again) = (vec![NONE; len], vec![]);
+                for (n, i) in &rows {
+                    let at = &mut at[*n as usize];
+                    if *at == NONE { *at = *i } else { again.push((*n, *i)) }
+                }
+                rows.clear();
+                rows.extend(at.iter().enumerate().filter(|(_, i)| **i != NONE).map(|(n, i)| (n as u32, *i)));
+                if !again.is_empty() {
+                    rows.append(&mut again);
+                    rows.sort_unstable();
+                }
+            }
+        }
+        if joined && rows.windows(2).any(|w| w[0].0 == w[1].0) {
+            let value = |mut i: usize, c: usize| {
+                let of = results.iter().find(|t| {
+                    let here = i < t.rows();
+                    i -= if here { 0 } else { t.rows() };
+                    here
+                });
+                of.expect("counted through all").columns()[c].get(i)
+            };
+            let width = results[0].columns().len();
+            rows.dedup_by(|b, a| a.0 == b.0 && (1..width).all(|c| alike(&value(a.1 as usize, c), &value(b.1 as usize, c))));
+            if rows.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(Error::Refused(format!(
+                    "several rows with different values belong to one row of '{}'; choose one of them before, \
+                     for example in a subquery with MAX(...) and GROUP BY, or with QUALIFY",
+                    clip(&self.table)
+                )));
+            }
+        }
+        let found = ranges(rows.iter().map(|r| r.0 as usize));
+        Ok((rows, found))
+    }
+
+    /// The rows that take the place of those picked in the piece that begins at `from`. `found` are all of these rows.
+    fn new_rows(&self, table: &Table, results: &[Table], mut rows: Picked, from: usize, found: &[Range<usize>]) -> Result<Table, Error> {
+        let of = |c: usize| results.iter().map(|t| &t.columns()[c]).collect::<Vec<_>>();
+        let merge = self.kind == ChangeKind::Merge;
+        let mut kept = None;
+        if merge {
+            let at: Vec<u32> = rows.iter().map(|r| r.1).collect();
+            let stays = Column::gather(DataType::Bool, &of(1), &at)?;
+            let mut i = 0..;
+            rows.retain(|_| stays.get(i.next().expect("endless")) == Value::Bool(true));
+            if rows.len() < stays.len() {
+                kept = Some(ranges(rows.iter().map(|r| from + r.0 as usize)));
+            }
+        }
+        let others: Vec<usize> = (0..self.schema.fields.len()).filter(|c| !self.columns.contains(c)).collect();
+        let mut old = table.read_rows(&others, kept.as_deref().unwrap_or(found))?.into_iter();
+        let at: Vec<u32> = rows.iter().map(|r| r.1).collect();
+        let new = |i: usize| Column::gather(self.schema.fields[self.columns[i]].ty, &of(i + 1 + usize::from(merge)), &at);
+        let new = each_column((0..self.columns.len()).collect(), at.len(), new)?;
+        let column = |c: usize| match self.columns.iter().position(|own| *own == c) {
+            Some(i) => new[i].clone(),
+            None => old.next().expect("one for each other column"),
+        };
+        Table::new(table.schema().clone(), (0..self.schema.fields.len()).map(column).collect())
     }
 }
 

@@ -5,10 +5,10 @@
   with up to 18 digits must fit into 18 digits as well, unless a `CAST` makes them longer. [Longer ones](sql.md#rules) are slower. Models of the platform have at most 18 digits. Times with a time zone are always shown in UTC, and months can only be added to constant dates.
 - The [SQL subset](sql.md) is what the platform and common tools needed, not the whole language.
 - `DELETE`, `UPDATE` and `MERGE` change one table each. Each statement
-  [rewrites the table in memory](storage-design.md#removing-rows), about 60 ms for 10M rows of four columns, and logs updated
+  makes the next query [write the columns it reads anew](storage-design.md#noted-changes), about 30 ms for two columns of 10M rows, and logs updated
   rows with all their columns. They suit occasional corrections, not many small changes. For every run of neighboring rows that go,
   about 48 bytes are needed. If that exceeds a third of the memory, the statement fails and has to be divided.
-- In the server every `UPDATE` and `DELETE` copies the table it changes: [about 70 ms](server.md#writing) for 10M rows, also for one row. `INSERT` does not.
+- In the server every `UPDATE` and `DELETE` copies the columns that it searches, if the table was changed since they were last read: [about 30 ms](server.md#writing) for 10M rows, also for one row. `INSERT` does not.
 - `INSERT` and `CREATE TABLE ... AS` gather new rows in memory, column by column if they read at least 65,536 rows. What does not fit
   goes [to a temporary file](execution-engine.md#results-as-tables). Only the vectorized backend does that. For much data that is in a file, use [`COPY`](sql.md#copy). The types of a CSV file are never guessed, so its header or an existing table has to say them.
 - [Parquet files](storage-design.md#loading-parquet) are loaded, not queried in place. Nested values, times of day, UUIDs and

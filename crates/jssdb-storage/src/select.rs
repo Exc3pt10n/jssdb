@@ -1,5 +1,6 @@
 //! Keeping only some rows of a table.
 
+use crate::gather::each_column;
 use crate::piece::collect;
 use crate::stored::Removal;
 use crate::append::push_bits;
@@ -105,7 +106,7 @@ impl Column {
     /// The rows in `kept`, `len` in all, in the same representation. A dictionary keeps
     /// only the entries that are still used. Then, `room` more rows can be appended without copying these again.
     /// `removed` are all other rows, if the caller has them. That saves time if they are few.
-    fn select(&self, kept: &[Range<usize>], len: usize, room: usize, removed: Option<&[Range<usize>]>) -> Column {
+    pub(crate) fn select(&self, kept: &[Range<usize>], len: usize, room: usize, removed: Option<&[Range<usize>]>) -> Column {
         let validity = self.select_validity(kept, len);
         let narrow = |n: &Narrow| n.with(same_width!(&n.codes, d => select_values(d, kept, len, room).into()));
         let data = match &self.data {
@@ -153,7 +154,7 @@ impl Column {
 }
 
 /// The rows that are left without `removed`, and how many.
-fn others(removed: &[Range<usize>], rows: usize) -> (Vec<Range<usize>>, usize) {
+pub(crate) fn others(removed: &[Range<usize>], rows: usize) -> (Vec<Range<usize>>, usize) {
     let starts = std::iter::once(0).chain(removed.iter().map(|r| r.end));
     let ends = removed.iter().map(|r| r.start).chain([rows]);
     let kept: Vec<_> = starts.zip(ends).filter(|(a, b)| a < b).map(|(a, b)| a..b).collect();
@@ -191,6 +192,9 @@ impl Table {
         let rows = kept.iter().map(Range::len).sum();
         let one = |i: &usize| {
             let c = &self.columns[*i];
+            if rows > 0 && let Some(some) = c.noted_rows(kept) {
+                return Ok(some);
+            }
             if c.is_loaded() || rows == 0 {
                 return match kept {
                     [one] => c.slice(one.clone()),
@@ -220,7 +224,7 @@ impl Table {
             let all = collect(c.ty, &parts, false);
             Ok(Column::assemble(all.data.clone(), all.validity.clone(), all.len))
         };
-        columns.iter().map(one).collect()
+        each_column(columns.iter().collect(), rows, one)
     }
 
     /// Whether `remove` would accept these ranges.
@@ -229,8 +233,8 @@ impl Table {
     }
 
     /// Take out the rows in `removed`, ranges as for `select`, or change nothing and fail.
-    /// The others move together in their order. Every column is written anew, so the
-    /// time depends on the size of the table and not on the number of rows removed.
+    /// The others move together in their order. Small columns are written anew at once. Large ones only note what is gone
+    /// and are put together when somebody reads them, see `changed`.
     pub fn remove(&mut self, removed: &[Range<usize>]) -> Result<()> {
         self.check_remove(removed)?;
         if removed.is_empty() {
@@ -238,7 +242,7 @@ impl Table {
         }
         let rows = self.rows - removed.iter().map(Range::len).sum::<usize>();
         let mut removal = Removal::new(removed);
-        let now: Vec<_> = self.columns.iter_mut().filter_map(|c| (!c.remove_later(&mut removal)).then_some(c)).collect();
+        let now: Vec<_> = self.columns.iter_mut().filter_map(|c| (!c.remove_later(&mut removal) && !c.note_removal(&mut removal)).then_some(c)).collect();
         drop(removal);
         if now.is_empty() {
             self.rows = rows;

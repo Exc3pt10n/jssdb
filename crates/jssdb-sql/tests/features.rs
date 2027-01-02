@@ -4,7 +4,8 @@ mod common;
 use common::{db, names, rows, run};
 use jssdb_execution::{Backend, Limits, VectorOptions, execute};
 use jssdb_sql::compile;
-use jssdb_types::Error;
+use jssdb_storage::{Database, load_csv};
+use jssdb_types::{Error, Value};
 
 #[test]
 fn projection_aliases_and_star() {
@@ -291,6 +292,46 @@ fn joins_by_where() {
     assert_eq!(rows("SELECT count(*) FROM t, u, m"), ["60"]);
     // A key that can fail stays where the parts before it guard it.
     assert_eq!(rows("SELECT t.id FROM t, u WHERE t.id <> 1 AND 2 / (t.id - 1) = u.id AND w < 2"), ["3"]);
+}
+
+/// Equalities in WHERE that can fail become keys if no row is computed that an earlier part has removed.
+#[test]
+fn joins_by_where_with_computed_sides() {
+    let keys = |sql: &str| jssdb_jqir::print(&jssdb_sql::compile(sql, &db()).unwrap().plan).matches(" (i64 1)))").count() < 2;
+    let check = |sql: &str, want: &[&str], key| {
+        assert_eq!(rows(sql), want, "{sql}");
+        assert_eq!(keys(sql), key, "{sql}");
+    };
+    check("SELECT t.id, w FROM t, u WHERE t.id * 3 = u.id", &["1 2.0", "1 3.0", "3 4.0"], true);
+    check("SELECT t.id, w FROM u, t WHERE u.id = t.id * 3 AND w > 2", &["1 3.0", "3 4.0"], true);
+    // Earlier parts of one side guard it, whichever side that is.
+    check("SELECT t.id FROM t, u WHERE t.id <> 1 AND w < 2 AND 2 / (t.id - 1) = u.id", &["3"], true);
+    check("SELECT t.id FROM u, t WHERE t.id <> 1 AND 2 / (t.id - 1) = u.id AND w < 2", &["3"], true);
+    check("SELECT t.id, w FROM t, u WHERE u.id <> 3 AND 9 / (u.id - 3) = t.id - 3", &["4 4.0"], true);
+    // One of both sides, or with a subquery, does so only after the join.
+    check("SELECT t.id, w FROM t, u WHERE t.id < u.id AND 10 / (u.id - t.id) = t.id + 1", &[], false);
+    check("SELECT t.id FROM t, u WHERE t.id <> (SELECT min(id) FROM u) AND 2 / (t.id - 1) = u.id AND w < 2", &["3"], false);
+    // With a key that cannot fail, the others are conditions, which see only the rows that match.
+    check("SELECT t.id, w FROM t, u WHERE t.id = u.id AND 6 / t.id = u.id * 6", &["1 1.0"], true);
+    // So does a part that concerns a third table, which may come later.
+    let mut d = Database::default();
+    for (name, rows) in [("a", "1,0\n2,6\n3,4\n"), ("b", "2,2\n3,1\n1,5\n"), ("c", "7,1\n8,2\n")] {
+        d.insert(name, load_csv(&format!("id:i64,k:i64\n{rows}")).unwrap());
+    }
+    for (from, want) in [
+        ("a, b, c WHERE a.id > b.k", [2, 1, 7]),
+        ("a, c, b WHERE a.id = b.k + 1", [2, 1, 7]),
+        ("c, a LEFT JOIN b ON a.id = b.id WHERE b.k = a.id", [2, 2, 7]),
+    ] {
+        let got = run(&d, &format!("SELECT a.id, b.k, c.id FROM {from} AND 12 / a.k = c.k * 2"));
+        assert_eq!(got.unwrap().rows, [want.map(Value::Int64)], "{from}");
+    }
+    // A third table, and one that need not match.
+    check("SELECT a.id, b.id, c.id FROM t a, t b, t c WHERE a.id + 1 = b.id AND b.id + 2 = c.id", &["1 2 4", "2 3 5"], true);
+    check("SELECT a.id, b.id, w FROM t a LEFT JOIN u ON a.id = u.id, t b WHERE w IS NULL AND a.id + 1 = b.id", &["2 3 NULL", "4 5 NULL"], true);
+    check("SELECT a.id, b.id FROM t a RIGHT JOIN t b ON a.id = b.id, m WHERE a.id + 1 = m.id AND b.id > 1", &["2 2"], true);
+    let e = |sql: &str| run(&db(), sql).unwrap_err();
+    assert_eq!(e("SELECT t.id FROM t, u WHERE 2 / (t.id - 1) = u.id AND t.id <> 1"), Error::DivisionByZero);
 }
 
 #[test]

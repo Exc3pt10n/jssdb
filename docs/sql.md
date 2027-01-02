@@ -395,8 +395,10 @@ for every row that passes the filters, even if `LIMIT` then drops it.
 
 **Joins.** An equality between a table and those joined before it becomes a join key, whether it stands in
 `ON` or in `WHERE`, as does one between columns that every branch of an `OR` contains. Its sides may be
-expressions, which are evaluated for every row of their side. An equality in `WHERE` that could fail therefore
-stays a condition. Tables are joined in the order written, except that one without a key waits for
+expressions, which are evaluated for every row of their side. An equality in `WHERE` that could fail, such as `z.id = t.id + 1`, therefore
+only becomes a key if there is no other between these tables and each earlier part concerns one of the two sides alone,
+with all tables that the earlier parts need joined before. Those parts are
+applied before, so the order above holds. Only an error can come up although the other side has no rows. Tables are joined in the order written, except that one without a key waits for
 the others. If none is ever found, every row meets every other. All other conditions apply after the
 joins, those of `ON` first; the optimizer moves them down if they cannot fail.
 

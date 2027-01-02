@@ -59,6 +59,39 @@ impl Values {
         })
     }
 
+    fn is_live(&self, row: usize) -> bool {
+        self.validity.as_ref().is_none_or(|v| get_bit(v, row))
+    }
+
+    /// The codes and the dictionary, if looking at all entries is less work than looking at all rows.
+    fn few_entries(&self) -> Option<(&[u32], &Dictionary)> {
+        match &self.data {
+            ColumnData::Dictionary { codes, dictionary } if dictionary.len() <= self.len => Some((codes, dictionary)),
+            _ => None,
+        }
+    }
+
+    /// The codes of these texts in a dictionary that has all of them, and 0 for NULL.
+    fn codes_in(&self, dictionary: &Dictionary) -> Vec<u32> {
+        if let Some((codes, own)) = self.few_entries() {
+            // Entries that no row has may be missing. Nobody asks for their rank.
+            let rank: Vec<u32> = match own.is_like(dictionary) {
+                true => (0..own.len() as u32).collect(),
+                false => (0..own.len() as u32).map(|c| dictionary.lower_bound(own.get(c)).0).collect(),
+            };
+            return codes.iter().enumerate().map(|(r, c)| if self.is_live(r) { rank[*c as usize] } else { 0 }).collect();
+        }
+        // The same text often follows itself.
+        let mut last = ("", dictionary.lower_bound("").0);
+        let mut code = |s| {
+            if s != last.0 {
+                last = (s, dictionary.lower_bound(s).0);
+            }
+            last.1
+        };
+        (0..self.len).map(|r| self.text(r).map_or(0, &mut code)).collect()
+    }
+
     /// This text column with a dictionary that also covers `more`. If that has
     /// too many entries for `Table::encode_text` and saves no memory, in plain form.
     fn widen_dictionary(&self, more: &Values) -> Option<ColumnData> {
@@ -66,7 +99,19 @@ impl Values {
         // Without any value the only entry is a placeholder.
         let known = if self.stats.min.is_some() { dictionary.len() as u32 } else { 0 };
         let is_new = |s: &&str| known == 0 || !dictionary.lower_bound(s).1;
-        let new: BTreeSet<&str> = (0..more.len).filter_map(|r| more.text(r)).filter(is_new).collect();
+        let new: BTreeSet<&str> = match more.few_entries() {
+            Some((_, d)) if known > 0 && d.is_like(dictionary) => return None,
+            Some((codes, d)) => {
+                let mut used = vec![false; d.len()];
+                codes.iter().enumerate().filter(|(r, _)| more.is_live(*r)).for_each(|(_, c)| used[*c as usize] = true);
+                used.iter().zip(0..).filter(|(used, _)| **used).map(|(_, c)| d.get(c)).filter(is_new).collect()
+            }
+            None => {
+                let mut last = None;
+                let texts = (0..more.len).filter_map(|r| more.text(r));
+                texts.filter(|s| last.replace(*s) != Some(*s)).filter(is_new).collect()
+            }
+        };
         if new.is_empty() {
             return None;
         }
@@ -80,12 +125,11 @@ impl Values {
                 return self.plain_text();
             }
         }
-        let live = |r: usize| self.validity.as_ref().is_none_or(|v| get_bit(v, r));
         let mut entries: Vec<&str> = (0..known).map(|c| dictionary.get(c)).chain(new).collect();
         entries.sort_unstable();
         let merged = Dictionary::from_sorted(entries);
         let rank: Vec<u32> = (0..known).map(|c| merged.lower_bound(dictionary.get(c)).0).collect();
-        let codes = codes.iter().enumerate().map(|(r, c)| if live(r) { rank[*c as usize] } else { 0 });
+        let codes = codes.iter().enumerate().map(|(r, c)| if self.is_live(r) { rank[*c as usize] } else { 0 });
         Some(ColumnData::Dictionary { codes: codes.collect(), dictionary: merged })
     }
 
@@ -130,8 +174,7 @@ impl Values {
                 offsets.extend_from_slice(&ends);
             }
             (ColumnData::Dictionary { codes, dictionary }, _) => {
-                let new = (0..more.len).map(|r| more.text(r).map_or(0, |s| dictionary.lower_bound(s).0));
-                codes.extend_from_slice(&new.collect::<Vec<_>>());
+                codes.extend_from_slice(&more.codes_in(dictionary));
             }
             _ => unreachable!("types were checked"),
         }
@@ -367,6 +410,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Changes of changes that nobody has read yet, with snapshots in between, some of which are read at once on several threads.
+    #[test]
+    fn many_changes_before_anybody_reads() {
+        let (mut noted, mut done) = (0, 0);
+        for seed in 0..300u64 {
+            let s = &mut (seed * 7_368_787 + 1);
+            let words = 2 + next(s) % 3;
+            let mut rows: Vec<_> = (0..[3, 65, 200, 900][next(s) % 4]).map(|_| row(s, words)).collect();
+            let mut t = Table::from_rows(fields(), &rows).unwrap();
+            if seed % 3 > 0 {
+                t = encoded(&t);
+            }
+            let mut snapshots = vec![];
+            for _ in 0..8 {
+                let step = [3, 90, 300][next(s) % 3];
+                let gone = ranges(s, rows.len(), step);
+                // Mostly few, at random places.
+                let gone: Vec<_> = gone.into_iter().filter(|_| next(s) % 8 == 0).collect();
+                let batch: Vec<_> = (0..next(s) % 60 * (next(s) % 2)).map(|_| row(s, words)).collect();
+                let more = Table::from_rows(fields(), &batch).unwrap();
+                let more = if next(s) % 2 == 0 { encoded(&more) } else { more };
+                if next(s) % 3 > 0 {
+                    snapshots.push((t.clone(), rows.clone()));
+                }
+                let mut db = Database::default();
+                db.insert("t", t);
+                db.replace_rows("t", &gone, &more).unwrap();
+                t = db.remove("t").unwrap();
+                rows = rows.into_iter().enumerate().filter(|(r, _)| !gone.iter().any(|g| g.contains(r))).map(|(_, r)| r).chain(batch).collect();
+                let unread = t.columns.iter().filter(|c| !c.is_loaded()).count();
+                (noted, done) = (noted + unread, done + 5 - unread);
+                // Some rows, without the others.
+                let step = [1, 7, 90][next(s) % 3];
+                let some = ranges(s, rows.len(), step);
+                let want: Vec<_> = some.iter().flat_map(|r| rows[r.clone()].iter().cloned()).collect();
+                let got = Table::new(t.schema.clone(), t.read_rows(&[0, 1, 2, 3, 4], &some).unwrap()).unwrap();
+                check(&got, &want);
+                for (c, piece) in t.columns.iter().zip(0..) {
+                    for r in some.iter().take(2) {
+                        let got = c.piece(r.clone()).unwrap();
+                        assert!(r.clone().enumerate().all(|(i, r)| format!("{:?}", got.get(i)) == format!("{:?}", rows[r][piece])));
+                    }
+                }
+                assert_eq!(t.columns.iter().filter(|c| !c.is_loaded()).count(), unread, "seed {seed}");
+                if next(s) % 3 == 0 {
+                    t.columns[next(s) % 5].load().unwrap();
+                }
+                if next(s) % 6 == 0 {
+                    check(&t, &rows);
+                }
+            }
+            let (one, two) = (t.clone(), t.clone());
+            std::thread::scope(|scope| {
+                scope.spawn(|| check(&one, &rows));
+                scope.spawn(|| check(&two, &rows));
+                for (t, rows) in &snapshots {
+                    scope.spawn(move || check(t, rows));
+                }
+            });
+            assert!(t.columns.iter().all(Column::is_loaded), "clones share what was put together");
+        }
+        assert!(noted > 2000 && done > 500, "{noted} {done}");
     }
 
     #[test]
