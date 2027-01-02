@@ -263,6 +263,9 @@ fn definition(t: &Table, schema: &[Field]) -> String {
         if let Some(log) = &o.log {
             text += &format!(" log {log:?} {:?}", t.fields.iter().map(|f| &f.message).collect::<Vec<_>>());
         }
+        if let Some(r) = &o.request {
+            text += &format!(" {r:?}");
+        }
         if let Some(topic) = &o.topic {
             text += &format!(" {:?} {:?}", topic, t.fields.iter().map(|f| &f.message).collect::<Vec<_>>());
         }

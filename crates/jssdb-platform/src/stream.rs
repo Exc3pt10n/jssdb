@@ -6,7 +6,8 @@ use crate::csv::{Bad, Format, value};
 use crate::kafka::{self, Kafka};
 use crate::mqtt::{self, Mqtt};
 use crate::odata::{self, OData};
-use crate::model::{Field, Topic, Type};
+use crate::model::{Field, Origin, Topic, Type};
+use crate::rest::{self, Rest};
 use jssdb_types::{Meaning, Value};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
@@ -63,19 +64,30 @@ pub trait Stream {
     fn read_again(&self) -> bool {
         false
     }
+    /// What the model calls a part of such a source.
+    fn word(&self) -> &'static str {
+        "thema"
+    }
+    /// What the model says about a table, before it is read.
+    fn prepare(&mut self, _table: &str, _: &Origin, _: &[Field]) {}
+    /// What came out with a sample: lines for the table, and questions.
+    fn told(&mut self) -> (String, Vec<String>) {
+        Default::default()
+    }
     /// What came after `from`, but not many more than `most` messages, for one table. Does not wait
     /// for new ones. `from` is stored, so nobody will ask for what was before it again.
     fn read(&mut self, table: &str, topic: &str, from: &Positions, most: usize) -> Result<Read, String>;
 }
 
 pub fn is_stream(address: &str) -> bool {
-    [kafka::PREFIX, mqtt::PREFIX, odata::PREFIX].iter().any(|p| address.starts_with(p))
+    [kafka::PREFIX, mqtt::PREFIX, odata::PREFIX, rest::PREFIX].iter().any(|p| address.starts_with(p))
 }
 
 pub fn check_address(address: &str) -> Result<(), String> {
     match address {
         a if a.starts_with(mqtt::PREFIX) => mqtt::check_address(a),
         a if a.starts_with(odata::PREFIX) => odata::check_address(a),
+        a if a.starts_with(rest::PREFIX) => rest::check_address(a),
         a => kafka::check_address(a),
     }
 }
@@ -87,6 +99,9 @@ pub fn connect(a: &Access, project: &Path, source: &str) -> Result<Box<dyn Strea
     }
     if a.address.starts_with(odata::PREFIX) {
         return Ok(Box::new(OData::connect(a)?));
+    }
+    if a.address.starts_with(rest::PREFIX) {
+        return Ok(Box::new(Rest::connect(a)?));
     }
     Ok(Box::new(Kafka::connect(a)?))
 }
@@ -217,7 +232,7 @@ fn moment(s: &str) -> Option<Value> {
 }
 
 /// The value of a field, or why there is none.
-fn typed(text: &str, ty: Type) -> Option<Value> {
+pub fn typed(text: &str, ty: Type) -> Option<Value> {
     if ty == Type::TEXT {
         return Some(Value::Utf8(text.into()));
     }

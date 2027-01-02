@@ -116,9 +116,32 @@ pub fn is_plain(s: &str) -> bool {
     s.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '<' | '>' | '\\' | '#'))
 }
 
+/// The name of a parameter, as the service reads it.
+fn name_of(option: &str) -> String {
+    let name = option.split('=').next().unwrap_or("").as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < name.len() {
+        let code = name.get(i + 1..i + 3).filter(|_| name[i] == b'%').and_then(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok());
+        out.push(code.unwrap_or(name[i]));
+        i += if code.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn simple(name: &str) -> String {
+    name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase()
+}
+
+/// Whether a parameter or header such as `_method=DELETE` makes many services take a question for
+/// something else. `method` alone is a name like others.
+pub fn is_method(option: &str) -> bool {
+    let (name, short) = (name_of(option), simple(&name_of(option)));
+    short == "method" && name != "method" || ["methodoverride", "httpmethod", "overridemethod"].iter().any(|w| short.contains(w))
+}
+
 /// Whether a parameter such as `api_key=...` is one that nobody else may read.
 pub fn is_secret(option: &str) -> bool {
-    let name: String = option.split('=').next().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    let name = simple(&name_of(option));
     ["token", "secret", "password", "passwort", "passwd", "apikey", "accesskey", "signature"].iter().any(|w| name.contains(w)) || ["key", "sig", "auth", "pwd"].contains(&name.as_str())
 }
 
@@ -261,6 +284,14 @@ mod tests {
             assert_eq!(way(url), want, "{url}");
         }
         assert_eq!(basic("leser", Some("geheim")), "Basic bGVzZXI6Z2VoZWlt");
+    }
+
+    #[test]
+    fn names_that_change_the_question_are_known() {
+        for n in ["_method=DELETE", "%5Fmethod=x", ".method", "%20_METHOD=x", "_method[]=x", "X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"] {
+            assert!(is_method(n), "{n}");
+        }
+        assert!(!is_method("method=flickr.photos.search") && !is_method("payment_method=card") && is_secret("api%5Fkey=x"));
     }
 
     #[test]

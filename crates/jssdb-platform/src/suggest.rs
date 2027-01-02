@@ -815,15 +815,50 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
     })
 }
 
+/// What a source says about its messages.
+pub struct Told {
+    /// What the model calls a part of the source.
+    pub word: &'static str,
+    /// The names of the values that tell one thing from another. `None` if the source cannot know them.
+    pub key: Option<Vec<String>>,
+    /// Further lines for the table.
+    pub lines: String,
+    pub questions: Vec<String>,
+}
+
 /// A model for the messages of a stream, of which some are here.
-pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), messages: &[Message], key: Option<Vec<String>>) -> Result<Suggestion, String> {
+pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), messages: &[Message], told: Told) -> Result<Suggestion, String> {
     propose(p, name, &shown(name), |questions| {
-        let sample = stream::sample(messages)?;
+        let mut sample = stream::sample(messages)?;
+        if told.word == "abruf" {
+            // Services send everything they have, most of it for programs.
+            let empty = |v: &str| ["", "[]", "{}"].contains(&v);
+            let link = |v: &str| v.starts_with("https://") || v.starts_with("http://");
+            let out = |fits: &dyn Fn(&str) -> bool| (0..sample.columns.len()).filter(|i| sample.rows.iter().all(|r| fits(&r[*i]))).collect::<Vec<_>>();
+            let (blank, links) = (out(&empty), out(&|v| empty(v) || link(v)));
+            if links.len() < sample.columns.len() {
+                let names = |of: &[usize]| of.iter().map(|i| sample.columns[*i].0.as_str()).collect::<Vec<_>>().join(", ");
+                let links: Vec<_> = links.into_iter().filter(|i| !blank.contains(i)).collect();
+                for (of, what) in [(&blank, "Überall leer"), (&links, "Nur Adressen von Seiten")] {
+                    if !of.is_empty() {
+                        questions.push(format!("{what} und deshalb weggelassen: {}. Wird davon etwas gebraucht?", names(of)));
+                    }
+                }
+                let gone = [blank, links].concat();
+                let keep = |i: usize| !gone.contains(&i);
+                let mut at = 0..;
+                sample.columns.retain(|_| at.next().is_some_and(keep));
+                for r in &mut sample.rows {
+                    let mut at = 0..;
+                    r.retain(|_| at.next().is_some_and(keep));
+                }
+            }
+        }
         if sample.others > 0 {
             questions.push(format!("{} von {} Nachrichten sehen anders aus als die übrigen und würden aussortiert. Gehören sie dazu?", sample.others, messages.len()));
         }
-        let of = if key.is_some() { "entitaet" } else { "thema" };
-        let key = key.unwrap_or_default();
+        questions.extend(told.questions);
+        let (of, key) = (told.word, told.key.unwrap_or_default());
         if key.is_empty() {
             questions.push("Soll nur der letzte Stand je Schlüssel gelten, etwa je Auftrag oder je Gerät? Dann mach aus den Bewegungen einen Bestand mit \
                         'reihenfolge: nummer' und nimm 'nummer' in die Umrechnung auf".into());
@@ -834,7 +869,7 @@ pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), me
         let records = std::iter::once(heads).chain(sample.rows).enumerate().map(|(i, values)| Record { line: i + 1, values }).collect();
         Ok(Found {
             folders: Vec::new(),
-            raw: format!("quelle: {source}\n{of}: {}\n{list}", quote(topic)),
+            raw: format!("quelle: {source}\n{of}: {}\n{}{list}", quote(topic), told.lines),
             format: Format::default(),
             records,
             types,

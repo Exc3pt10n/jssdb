@@ -51,7 +51,7 @@ fn sources(p: &Project) -> Vec<Problem> {
         (Some(x), Some(y)) => {
             let words = |s: &str| pieces(s).into_iter().map(|(at, _)| s[at].to_lowercase()).collect::<Vec<_>>();
             let files = a.part == b.part && (a.file == b.file || stars(&a.file, &b.file).is_some() || stars(&b.file, &a.file).is_some());
-            x.source == y.source && x.topic == y.topic && x.log == y.log && files && words(&x.sql.1) == words(&y.sql.1)
+            x.source == y.source && x.topic == y.topic && x.log == y.log && x.request == y.request && files && words(&x.sql.1) == words(&y.sql.1)
         }
         (None, None) => a.part == b.part && (a.file.eq_ignore_ascii_case(&b.file) || fits(&a.file, &b.file).is_some() || fits(&b.file, &a.file).is_some()),
         _ => false,

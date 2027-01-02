@@ -33,7 +33,7 @@ use crate::odbc::{advice, parts};
 use crate::company::{self, Company, Way};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
 use crate::stream::is_stream;
-use crate::suggest::{check_new, sap_part, InCloud, Sample, Suggestion, name_of, series, suggest, suggest_from, suggest_stream, suggest_table};
+use crate::suggest::{check_new, sap_part, InCloud, Sample, Suggestion, name_of, series, suggest, suggest_from, suggest_stream, suggest_table, Told};
 use crate::web::{FOR_OTHERS, Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -66,6 +66,10 @@ jssdb app - Anwendungen aus Textdateien
                                                   dasselbe für Dateien in der Cloud
   jssdb app vorschlag  PROJEKT \"ORDNER/*.csv\" --quelle NAME
                                                   ein Modell für alle Dateien, die so heißen
+  jssdb app quelle     PROJEKT NAME rest:https://SERVER/PFAD
+           [--anmeldung ART] [--darf-senden]      eine REST-Schnittstelle einrichten. ART ist bearer,
+                                                  \"kopfzeile NAME\", \"parameter NAME\" oder
+                                                  \"oauth https://ADRESSE\"
   jssdb app nachricht  PROJEKT                    zeigen, wer erfährt, wenn Daten nicht wie geplant laden,
                                                   Sicherungen scheitern oder die Platte voll wird
   jssdb app nachricht  PROJEKT NAME teams         einen Kanal in Teams einrichten. Fragt nach der Adresse
@@ -234,6 +238,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let (mut verify, mut visits, mut forward_to, mut stay): (_, _, Option<String>, Option<String>) = (false, false, None, None);
     let mut planning = false;
     let mut logged = false;
+    let (mut sign, mut sends) = (None, false);
     let (mut keep_sums, mut empty): (bool, Vec<String>) = (false, Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -248,6 +253,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             "--rollen" => &mut roles,
             "--nutzer" => &mut login,
             "--ca" => &mut authority,
+            "--anmeldung" => &mut sign,
             "--ja" => &mut agreed,
             "--stichtag" => &mut on_day,
             "--bis" => &mut until,
@@ -316,6 +322,10 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 logged = true;
                 continue;
             }
+            "--darf-senden" => {
+                sends = true;
+                continue;
+            }
             "--mit-planung" => {
                 planning = true;
                 continue;
@@ -360,6 +370,9 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let connects = matches!(positional[..], ["quelle", _, _, _] | ["nachricht", _, _, _]);
     if (to.is_some() || from.is_some()) && !matches!(positional[..], ["nachricht", _, _, _]) || trial && !matches!(positional[..], ["nachricht", _, _] | ["protokoll", _]) {
         return Err("--an, --von und --testen gehören nur zu 'nachricht PROJEKT NAME', --testen auch zu 'protokoll PROJEKT'".into());
+    }
+    if (sign.is_some() || sends) && !matches!(positional[..], ["quelle", _, _, _]) {
+        return Err("--anmeldung und --darf-senden gehören nur zu 'quelle' mit einer ADRESSE".into());
     }
     let is_protocol = positional.first() == Some(&"protokoll");
     let is_person = positional.first() == Some(&"person");
@@ -446,8 +459,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 return say(out, "Auf diesem Rechner ist keine Datenbank als Quelle eingerichtet");
             }
             for (name, a) in all {
-                let how = if a.trust == Trust::Unencrypted { " (unverschlüsselt)" } else { "" };
-                say(out, &format!("{name}: {}{how}", a.address))?;
+                say(out, &format!("{name}: {}", a.shown()))?;
             }
             Ok(())
         }
@@ -480,7 +492,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             Ok(())
         }
         ["quelle", project, name, address] => {
-            add_source(Path::new(project), name, address, trust(authority, open_line)?, out)
+            let access = Access { address: address.into(), password: None, trust: trust(authority, open_line)?, sign, sends };
+            add_source(Path::new(project), name, access, out)
         }
         ["nachricht", project] => {
             let all = Ways::of(Path::new(project)).read()?;
@@ -1334,13 +1347,17 @@ fn fetch_tests(
 }
 
 /// Remember a database once it has answered.
-fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut dyn Write) -> Done {
+fn add_source(project: &Path, name: &str, mut access: Access, out: &mut dyn Write) -> Done {
+    let address = access.address.clone();
+    let (address, is_rest) = (address.as_str(), address.starts_with(crate::rest::PREFIX));
+    if (access.sign.is_some() || access.sends) && !is_rest {
+        return Err("--anmeldung und --darf-senden gehören nur zu Adressen, die mit rest: beginnen".into());
+    }
     if !is_name(name) {
         return Err(format!("'{name}' geht nicht als Name: nur Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
     }
     check_address(address)?;
-    let password = Some(ask_password(name)?).filter(|p| !p.is_empty());
-    let access = Access { address: address.into(), password, trust };
+    access.password = Some(ask_password(name)?).filter(|p| !p.is_empty());
     if let Some(a) = advice(address) {
         say(out, &a)?;
     }
@@ -1359,6 +1376,11 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
         all.insert(name.into(), access);
         Ok(())
     })?;
+    if is_rest {
+        return say(out, &format!(
+            "'{name}' ist eingerichtet, {found}. Adresse und Geheimnis stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
+             Was es dort gibt, sagt die Beschreibung der Schnittstelle. Weiter mit einem Pfad daraus: jssdb app vorschlag {} \"orders?limit=50\" --quelle {name} --name bestellung", project.display()));
+    }
     say(out, &format!(
         "'{name}' ist eingerichtet, {found}. Adresse und Passwort stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
          Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(), if cloud { "\"ORDNER/*.csv\"" } else if address.starts_with(crate::odata::PREFIX) { "ENTITAET" } else if stream { "THEMA" } else { "TABELLE" }))
@@ -1433,7 +1455,9 @@ fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, logge
     let told = if logged { Some(crate::log::check(&access, table).map_err(|e| format!("Quelle '{source}': {e}"))?) } else { None };
     if is_stream(&access.address) {
         // The gateway of SAP puts before each name what kind of data it is.
-        let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| table.strip_prefix(p)).unwrap_or(table);
+        let short = table.split('?').next().unwrap_or(table).trim_end_matches('/').rsplit('/').next().unwrap_or(table);
+        let short = short.strip_suffix(".json").unwrap_or(short);
+        let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| short.strip_prefix(p)).unwrap_or(if links.access(&source)?.address.starts_with(crate::rest::PREFIX) { short } else { table });
         let name = name.unwrap_or_else(|| name_of(short));
         let link = links.stream(&source)?;
         // Before a message is taken from anybody, and before the name becomes part of a path.
@@ -1445,7 +1469,9 @@ fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, logge
                 return Err(format!("in '{table}' ist nichts, daraus lässt sich nichts ableiten. Bei MQTT wartet der Befehl 10 Sekunden auf welche"));
             }
             let key = if link.read_again() { Some(link.key(table)?) } else { None };
-            let mut s = suggest_stream(&crate::area::within(&p, area), &name, (&source, table), &messages, key).map_err(|e| format!("{table}: {e}"))?;
+            let (lines, questions) = link.told();
+            let about = Told { word: link.word(), key, lines, questions };
+            let mut s = suggest_stream(&crate::area::within(&p, area), &name, (&source, table), &messages, about).map_err(|e| format!("{table}: {e}"))?;
             wish.grant(&p, &mut s);
             write_suggestion(project, &s, None)?;
             Ok((s, messages.len()))

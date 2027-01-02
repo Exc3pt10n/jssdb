@@ -1,6 +1,7 @@
 //! What a project contains, and reading it from its files.
 
 use crate::mqtt::Key;
+use crate::rest::{self, Ask, Form, Pages, Request};
 use crate::stream::About;
 use crate::period::Period;
 use crate::source::SHEET;
@@ -140,9 +141,11 @@ pub struct Origin {
     pub topic: Option<Topic>,
     /// `aenderungen_von`: a table of the source that is followed through its log. There is no query either.
     pub log: Option<String>,
+    /// `abruf`: what to ask a REST service for. It has a topic too, named like the path.
+    pub request: Option<Request>,
 }
 
-/// `thema` of a stream, or `entitaet` of a service.
+/// `thema` of a stream, or `entitaet` or `abruf` of a service.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Topic {
     pub name: String,
@@ -152,22 +155,35 @@ pub struct Topic {
     pub service: bool,
 }
 
-impl Topic {
-    pub fn title(&self) -> String {
-        format!("{} '{}'", if self.service { "Entität" } else { "Thema" }, self.name)
-    }
-}
-
 impl Origin {
     /// Whether it tells what happened one after the other, so that several rows can be about the same thing.
     pub fn is_stream(&self) -> bool {
         self.topic.is_some() || self.log.is_some()
     }
 
+    /// What the model calls the part of the source.
+    pub fn word(&self) -> &'static str {
+        match &self.topic {
+            _ if self.request.is_some() => "abruf",
+            Some(t) if t.service => "entitaet",
+            Some(_) => "thema",
+            None => "abfrage",
+        }
+    }
+
+    pub fn title(&self, topic: &Topic) -> String {
+        let what = match self.word() {
+            "abruf" => "Abruf",
+            "entitaet" => "Entität",
+            _ => "Thema",
+        };
+        format!("{what} '{}'", topic.name)
+    }
+
     /// Whether it can be asked for what is new, without looking at everything.
     pub fn is_quick(&self) -> bool {
         // Each question to a service makes work for the system behind it.
-        self.since.is_some() || self.log.is_some() || self.topic.as_ref().is_some_and(|t| !t.service)
+        self.since.is_some() && self.request.is_none() || self.log.is_some() || self.topic.as_ref().is_some_and(|t| !t.service)
     }
 }
 
@@ -2271,12 +2287,14 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         deleted: None,
     };
     if kind == Kind::Raw {
-        let from_cloud = r.get("quelle").is_some() && r.get("datei").is_some() && ["abfrage", "thema", "entitaet", "aenderungen_von"].iter().all(|k| r.get(k).is_none());
+        let from_cloud = r.get("quelle").is_some() && r.get("datei").is_some() && ["abfrage", "thema", "entitaet", "aenderungen_von", "abruf"].iter().all(|k| r.get(k).is_none());
         let from_database = r.get("quelle").is_some() && !from_cloud;
-        let from_stream = from_database && (r.get("thema").is_some() || r.get("entitaet").is_some());
+        let from_stream = from_database && ["thema", "entitaet", "abruf"].iter().any(|k| r.get(k).is_some());
         let from_log = from_database && r.get("aenderungen_von").is_some();
         if from_log {
             r.only(&["tabelle", "beschreibung", "art", "quelle", "aenderungen_von", "felder", "falsche_zeilen", "hoechstens_alt"]);
+        } else if from_database && r.get("abruf").is_some() {
+            r.only(&["tabelle", "beschreibung", "art", "quelle", "abruf", "sende", "graphql", "kopfzeilen", "eintraege", "zeilen_aus", "seiten", "neu_ab", "ueberlappung", "felder", "falsche_zeilen", "hoechstens_alt"]);
         } else if from_stream {
             r.only(&["tabelle", "beschreibung", "art", "quelle", if r.get("entitaet").is_some() { "entitaet" } else { "thema" }, "zeilen_aus", "felder", "falsche_zeilen", "hoechstens_alt"]);
         } else if from_database {
@@ -2335,7 +2353,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         if from_cloud {
             let (source, line) = r.required("quelle")?;
             check_source(r, &source, line);
-            t.origin = Some(Origin { source, sql: Default::default(), since: None, topic: None, log: None });
+            t.origin = Some(Origin { source, sql: Default::default(), since: None, topic: None, log: None, request: None });
         }
         let (file, line) = r.required("datei")?;
         t.file = if from_cloud { file } else { inside(r, file, line)? };
@@ -2465,7 +2483,10 @@ fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
         if name.trim().is_empty() {
             r.problem(line, "'aenderungen_von' ist leer. Dort steht der Name der Tabelle in der Quelle, etwa verkauf.auftrag");
         }
-        return Some(Origin { source, sql: Default::default(), since: None, topic: None, log: Some(name) });
+        return Some(Origin { source, sql: Default::default(), since: None, topic: None, log: Some(name), request: None });
+    }
+    if r.get("abruf").is_some() {
+        return read_request(r, t, source);
     }
     let service = r.get("entitaet").is_some();
     let key = if service { "entitaet" } else { "thema" };
@@ -2474,7 +2495,7 @@ fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
             r.problem(line, format!("'{key}' ist leer"));
         }
         let topic = Some(Topic { name, list: r.text("zeilen_aus").map(|t| t.0), service });
-        return Some(Origin { source, sql: Default::default(), since: None, topic, log: None });
+        return Some(Origin { source, sql: Default::default(), since: None, topic, log: None, request: None });
     }
     let mut since = None;
     if let Some((name, line)) = r.text("neu_ab") {
@@ -2500,7 +2521,160 @@ fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
             _ => r.problem(line, "'ueberlappung' muss eine ganze Zahl sein: Nummern, Tage oder Minuten, je nach Typ von 'neu_ab'"),
         }
     }
-    Some(Origin { source, sql: read_sql(root, r, "abfrage")?, since, topic: None, log: None })
+    Some(Origin { source, sql: read_sql(root, r, "abfrage")?, since, topic: None, log: None, request: None })
+}
+
+/// What a table takes from a REST service.
+fn read_request(r: &mut Reader, t: &Table, source: String) -> Option<Origin> {
+    let (path, line) = r.required("abruf")?;
+    if let Some(why) = rest::check_path(&path) {
+        r.problem(line, why);
+    }
+    let (sent, query) = (r.text("sende"), r.text("graphql"));
+    if let (Some(_), Some((_, line))) = (&sent, &query) {
+        r.problem(*line, "'sende' und 'graphql' gehen nicht zusammen");
+    }
+    let graphql = query.is_some();
+    let body = match (sent, query) {
+        (Some((text, line)), _) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) if v.is_object() || v.is_array() => Some(v),
+            Ok(_) => {
+                r.problem(line, "'sende' muss ein Objekt in JSON sein, etwa '{\"limit\": 100}'");
+                None
+            }
+            Err(e) => {
+                r.problem(line, format!("'sende' ist kein JSON: {e}. Schreib es in einfache Anführungszeichen oder hinter 'sende: |' in eigene Zeilen"));
+                None
+            }
+        },
+        (None, Some((text, _))) => Some(serde_json::json!({"query": text, "variables": {}})),
+        (None, None) => None,
+    };
+    let mut heads = Vec::new();
+    match r.get("kopfzeilen").map(|n| (n.value, n.line)) {
+        None => {}
+        Some((Value::Map(entries), _)) => for (name, node) in entries {
+            let Value::Text(value) = node.value else {
+                r.problem(node.line, format!("'{name}' braucht einen Wert"));
+                continue;
+            };
+            if let Some(why) = rest::check_head(&name, &value) {
+                r.problem(node.line, why);
+            }
+            heads.push((name, value));
+        },
+        Some((_, line)) => r.problem(line, "'kopfzeilen' muss so aussehen: {Accept-Language: de}"),
+    }
+    let keyed = t.fields.iter().any(|f| f.message == Some(About::Key));
+    let entries = r.text("eintraege").map(|e| e.0);
+    if let Some(f) = t.fields.iter().find(|f| f.message == Some(About::Key)).filter(|_| entries.is_none()) {
+        r.problem(f.line, "'aus_nachricht: schluessel' ist hier der Name eines Eintrags. Nenne mit 'eintraege' das Objekt, in dem sie stehen");
+    }
+    let pages = read_pages(r);
+    let named = match &pages {
+        Some(Pages::Mark { parameter, .. } | Pages::Last { parameter, .. } | Pages::Number { parameter, .. } | Pages::Offset(parameter)) => Some(parameter),
+        _ => None,
+    };
+    if let (Some(n), true) = (r.get("seiten"), named.is_some_and(|p| rest::is_method(p))) {
+        r.problem(n.line, rest::METHOD);
+    }
+    let (since, ask) = read_news(r, t).unzip();
+    if since.is_none() && let Some(n) = r.get("ueberlappung") {
+        r.problem(n.line, "'ueberlappung' braucht 'neu_ab'");
+    }
+    let topic = Some(Topic { name: path.clone(), list: r.text("zeilen_aus").map(|t| t.0), service: true });
+    Some(Origin { source, sql: Default::default(), since, topic, log: None, request: Some(Request { path, body, graphql, heads, entries, keyed, pages, since: ask }) })
+}
+
+/// The entries of a map that belongs to `key`, or a message with an example.
+fn part<'a>(r: &'a mut Reader, key: &str, known: &[&str], example: &str) -> Option<Reader<'a>> {
+    let node = r.get(key)?;
+    let Value::Map(entries) = node.value else {
+        r.problem(node.line, format!("'{key}' muss so aussehen: {example}"));
+        return None;
+    };
+    let mut inner = Reader { file: r.file.clone(), entries, line: node.line, problems: r.problems };
+    inner.only(known);
+    Some(inner)
+}
+
+fn read_pages(r: &mut Reader) -> Option<Pages> {
+    const WAYS: &str = "{verweis: kopfzeile}, {verweis: PFAD}, {merker: PFAD, parameter: NAME}, {letzte: PFAD, parameter: NAME}, {nummer: NAME} oder {versatz: NAME}";
+    let mut r = part(r, "seiten", &["verweis", "merker", "letzte", "parameter", "solange", "nummer", "ab", "versatz"], WAYS)?;
+    let ways: Vec<_> = ["verweis", "merker", "letzte", "nummer", "versatz"].into_iter().filter(|w| r.get(w).is_some()).collect();
+    let line = r.line;
+    let [way] = ways[..] else {
+        r.problem(line, format!("'seiten' braucht genau eines davon: {WAYS}"));
+        return None;
+    };
+    let fits: &[&str] = match way {
+        "merker" | "letzte" => &["parameter", "solange"],
+        "nummer" => &["ab"],
+        _ => &[],
+    };
+    for key in ["parameter", "solange", "ab"].into_iter().filter(|k| !fits.contains(k)) {
+        if let Some(n) = r.get(key) {
+            r.problem(n.line, format!("'{key}' gehört nicht zu '{way}'"));
+        }
+    }
+    let value = r.required(way)?.0;
+    let more = r.text("solange").map(|t| t.0);
+    Some(match way {
+        "verweis" if value == "kopfzeile" => Pages::Header,
+        "verweis" => Pages::Address(value),
+        "merker" => Pages::Mark { at: value, parameter: r.required("parameter")?.0, more },
+        "letzte" => Pages::Last { field: value, parameter: r.required("parameter")?.0, more },
+        "versatz" => Pages::Offset(value),
+        _ => {
+            let first = r.text("ab").map_or(Some(1), |(t, line)| {
+                let n = t.parse().ok();
+                if n.is_none() {
+                    r.problem(line, "'ab' ist die Nummer der ersten Seite, 0 oder 1");
+                }
+                n
+            })?;
+            Pages::Number { parameter: value, first }
+        }
+    })
+}
+
+fn read_news(r: &mut Reader, t: &Table) -> Option<(Since, Ask)> {
+    const EXAMPLE: &str = "{feld: geaendert_am, parameter: updated_since}";
+    let overlap = match r.text("ueberlappung").map(|(t, line)| (t.parse(), line)) {
+        None => 0,
+        Some((Ok(n), _)) => n,
+        Some((Err(_), line)) => {
+            r.problem(line, "'ueberlappung' muss eine ganze Zahl sein: Nummern, Tage oder Minuten, je nach Typ des Feldes in 'neu_ab'");
+            0
+        }
+    };
+    let mut r = part(r, "neu_ab", &["feld", "parameter", "wert", "form", "beginn"], EXAMPLE)?;
+    let (name, line) = r.required("feld")?;
+    let (parameter, at) = r.required("parameter")?;
+    if rest::is_method(&parameter) {
+        r.problem(at, rest::METHOD);
+    }
+    let Some(f) = t.fields.iter().find(|f| f.name == name) else {
+        let hint = hint(&name, t.fields.iter().map(|f| f.name.as_str()));
+        r.problem(line, format!("'neu_ab' muss ein Feld aus 'felder' nennen, '{name}' steht dort nicht{hint}"));
+        return None;
+    };
+    if f.ty.ty != DataType::Int64 || matches!(f.ty.meaning, Meaning::Decimal(_)) || f.message.is_some() {
+        r.problem(line, format!("'neu_ab' braucht ein Feld aus dem Eintrag vom Typ ganzzahl, datum oder zeitpunkt, das ist '{name}' nicht"));
+    }
+    let form = r.one_of("form", &Form::NAMES);
+    if f.ty == Type::INTEGER && let Some(n) = r.get("form") {
+        r.problem(n.line, format!("'form' gibt es nur für Zeiten. Ist '{name}' eine Zeit in Sekunden seit 1970, dann nimm den Typ zeitpunkt"));
+    }
+    let value = r.text("wert").map_or(rest::PLACE.to_string(), |(v, line)| {
+        if !v.contains(rest::PLACE) {
+            r.problem(line, format!("in 'wert' muss {} stehen, etwa \"updated >= {}\"", rest::PLACE, rest::PLACE));
+        }
+        v
+    });
+    let start = r.text("beginn").map(|b| b.0);
+    let ask = Ask { heading: f.heading.clone(), ty: f.ty, parameter, value, form, start };
+    Some((Since { field: name, overlap }, ask))
 }
 
 /// A path that stays inside the project, also on Windows.

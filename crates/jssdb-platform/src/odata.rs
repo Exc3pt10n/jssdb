@@ -232,6 +232,10 @@ impl Stream for OData {
         Ok(key_of(&self.get("$metadata", "", false, "")?, set))
     }
 
+    fn word(&self) -> &'static str {
+        "entitaet"
+    }
+
     fn read_again(&self) -> bool {
         true
     }
