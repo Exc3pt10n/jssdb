@@ -23,6 +23,9 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
 - If all grouping keys have known bounds or come from dictionaries, literals or small text columns, they
   are packed into one integer, with a code for NULL in each. `(product, month)` is then as cheap as one dense
   key. Other keys are kept as columns and found by hash.
+- If the packed keys take at most 4,096 values and there are only sums and counts, a worker first adds up in integers of 64 bits that stay in the
+  caches, four sums of a row with one instruction (`vectorized/few.rs`). Floats are split into one to three multiples of fixed powers of two for that, so nothing
+  is rounded. Numbers that are too large, and floats of too different sizes, go the usual way.
 - The build side of a join is the right one. Semi, anti and left joins build on the left side instead if the right one
   yields at least three times as many rows, judged from up to 16 batches of each side. Probing then marks the build
   rows that found a match. The rows that this decides about, all of a semi or anti join and those without a match of a left

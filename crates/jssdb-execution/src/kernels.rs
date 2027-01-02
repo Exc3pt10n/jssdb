@@ -7,7 +7,7 @@
 
 use crate::SimdLevel;
 use jssdb_jqir::CmpOp;
-use jssdb_storage::{Decimals, Narrow};
+use jssdb_storage::{Decimals, Narrow, each_width};
 use jssdb_types::{BinnedSum, ExactSum, cmp_f64};
 use std::ops::Range;
 
@@ -190,6 +190,141 @@ fn split_sum_body(xs: &[f64]) -> Option<[f64; 2]> {
     (left == [0; LANES]).then(|| [a.iter().sum(), b.iter().sum()])
 }
 
+/// The values of a narrow column from `start` on, as their bits.
+pub fn lane(n: &Narrow, start: usize, out: &mut [u64], simd: SimdLevel) {
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::lane(n, start, out) };
+    }
+    let _ = simd;
+    lane_body(n, start, out);
+}
+
+#[inline(always)]
+fn lane_body(n: &Narrow, start: usize, out: &mut [u64]) {
+    let base = n.base() as u64;
+    each_width!(n.codes(), d => {
+        let d = &d[start..start + out.len()];
+        out.iter_mut().zip(d).for_each(|(o, x)| *o = base.wrapping_add(u64::from(*x)));
+    });
+}
+
+/// Parts of a float that `split` can give.
+pub const MOST_PARTS: usize = 3;
+/// So many of them can be added up.
+pub const SPLIT_TIMES: usize = 1 << 15;
+/// Bits that each part has more than the one before.
+const PART_BITS: i64 = 36;
+
+/// Let every |x| < 2^e and s = 1.5 * 2^(e+16). Then q = (s + x) - s is x rounded to a multiple of 2^(e-36), and the rest
+/// x - q is exact and at most 2^(e-37), so the same can be done with it for e-36, and then for e-72. As s and
+/// s + x have the same exponent, the difference of their bits is q as a number of such multiples, at most 2^36.
+fn part_shift(exponent: i64, part: usize) -> f64 {
+    1.5 * f64::from_bits(((exponent - PART_BITS * part as i64 + 16 + 1023) as u64) << 52)
+}
+
+/// The value of some sum of parts, of which there were at most `SPLIT_TIMES`. This is exact, as it has at most 51 bits.
+pub fn joined(sum: i64, exponent: i64, part: usize) -> f64 {
+    sum as f64 * f64::from_bits(((exponent - PART_BITS * (part as i64 + 1) + 1023) as u64) << 52)
+}
+
+/// An exponent for `split` that suits these values and is not below `least`. `None` for NaN, infinity and others that
+/// are too large.
+pub fn exponent(xs: &[f64], least: i64, simd: SimdLevel) -> Option<i64> {
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::exponent(xs, least) };
+    }
+    let _ = simd;
+    exponent_body(xs, least)
+}
+
+#[inline(always)]
+fn exponent_body(xs: &[f64], least: i64) -> Option<i64> {
+    // Without the sign, the bits of larger numbers are larger, and those of NaN are largest.
+    let top = xs.iter().fold(0i64, |top, x| top.max((x.to_bits() & !(1 << 63)) as i64));
+    let e = ((top >> 52) - 1022).max(least).max(-700);
+    (e <= 900).then_some(e)
+}
+
+/// Split up to `N` values into integers that stand for parts of them, see `joined`. False if something is left, for which
+/// there would have to be more parts.
+pub fn split<const N: usize>(xs: &[f64], exponent: i64, parts: &mut [[u64; N]], simd: SimdLevel) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::split(xs, exponent, parts) };
+    }
+    let _ = simd;
+    split_body(xs, exponent, parts)
+}
+
+#[inline(always)]
+fn split_body<const N: usize>(xs: &[f64], exponent: i64, parts: &mut [[u64; N]]) -> bool {
+    let shift = |p| part_shift(exponent, p);
+    let once = |x: f64, s: f64| {
+        let moved = s + x;
+        (moved.to_bits().wrapping_sub(s.to_bits()), x - (moved - s))
+    };
+    // The bits of what is left, without the sign.
+    let mut left = 0;
+    match parts {
+        [a] => {
+            let s = shift(0);
+            for (x, a) in xs.iter().zip(a) {
+                let r;
+                (*a, r) = once(*x, s);
+                left |= r.to_bits() << 1;
+            }
+        }
+        [a, b] => {
+            let (s, t) = (shift(0), shift(1));
+            for ((x, a), b) in xs.iter().zip(a).zip(b) {
+                let mut r;
+                (*a, r) = once(*x, s);
+                (*b, r) = once(r, t);
+                left |= r.to_bits() << 1;
+            }
+        }
+        [a, b, c] => {
+            let (s, t, u) = (shift(0), shift(1), shift(2));
+            for (((x, a), b), c) in xs.iter().zip(a).zip(b).zip(c) {
+                let mut r;
+                (*a, r) = once(*x, s);
+                (*b, r) = once(r, t);
+                (*c, r) = once(r, u);
+                left |= r.to_bits() << 1;
+            }
+        }
+        _ => unreachable!("one to three parts"),
+    }
+    left == 0
+}
+
+/// Places for which `add_lanes` adds.
+pub const PLACES: usize = 1 << 12;
+
+/// Add to four sums for each row, whose place is its id.
+pub fn add_lanes<const N: usize>(ids: &[u16], lanes: &[[u64; N]; 4], sums: &mut [[u64; 4]; PLACES], simd: SimdLevel) {
+    assert!(ids.len() <= N);
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::add_lanes(ids, lanes, sums) };
+    }
+    let _ = simd;
+    add_lanes_from(0, ids, lanes, sums);
+}
+
+fn add_lanes_from<const N: usize>(first: usize, ids: &[u16], lanes: &[[u64; N]; 4], sums: &mut [[u64; 4]; PLACES]) {
+    for (i, id) in ids.iter().enumerate().skip(first) {
+        let sum = &mut sums[usize::from(*id) % PLACES];
+        sum.iter_mut().zip(lanes).for_each(|(s, l)| *s = s.wrapping_add(l[i]));
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     // The suggested `as_chunks` makes `sum_i64` 40% slower with Rust 1.101; see
@@ -202,6 +337,46 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     pub fn split_sum(xs: &[f64]) -> Option<[f64; 2]> {
         split_sum_body(xs)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn lane(n: &Narrow, start: usize, out: &mut [u64]) {
+        lane_body(n, start, out)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn exponent(xs: &[f64], least: i64) -> Option<i64> {
+        exponent_body(xs, least)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn split<const N: usize>(xs: &[f64], exponent: i64, parts: &mut [[u64; N]]) -> bool {
+        split_body(xs, exponent, parts)
+    }
+
+    /// Four rows at once, whose lanes become registers with one row each.
+    #[target_feature(enable = "avx2")]
+    pub fn add_lanes<const N: usize>(ids: &[u16], lanes: &[[u64; N]; 4], sums: &mut [[u64; 4]; PLACES]) {
+        let (fours, _) = ids.as_chunks::<4>();
+        let [a, b, c, d] = lanes.each_ref().map(|l| l.as_chunks::<4>().0);
+        for ((((ids, a), b), c), d) in fours.iter().zip(a).zip(b).zip(c).zip(d) {
+            // SAFETY: each is an array of four 8-byte elements.
+            let [a, b, c, d] = [a, b, c, d].map(|l| unsafe { _mm256_loadu_si256(l.as_ptr().cast()) });
+            let (ab, ba) = (_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b));
+            let (cd, dc) = (_mm256_unpacklo_epi64(c, d), _mm256_unpackhi_epi64(c, d));
+            let rows = [
+                _mm256_permute2x128_si256::<0x20>(ab, cd),
+                _mm256_permute2x128_si256::<0x20>(ba, dc),
+                _mm256_permute2x128_si256::<0x31>(ab, cd),
+                _mm256_permute2x128_si256::<0x31>(ba, dc),
+            ];
+            for (id, row) in ids.iter().zip(rows) {
+                let sum = sums[usize::from(*id) % PLACES].as_mut_ptr().cast();
+                // SAFETY: `sum` has exactly four 8-byte elements.
+                unsafe { _mm256_storeu_si256(sum, _mm256_add_epi64(_mm256_loadu_si256(sum), row)) };
+            }
+        }
+        add_lanes_from(4 * fours.len(), ids, lanes, sums);
     }
 
     #[target_feature(enable = "avx2")]
@@ -329,6 +504,72 @@ mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sums of parts give the exact sum whenever all is split, and ordinary data are.
+    #[test]
+    fn parts_of_floats_are_exact() {
+        fn parts<const P: usize>(xs: &[f64], e: i64, simd: SimdLevel) -> Option<[[u64; 128]; P]> {
+            let mut out = [[0; 128]; P];
+            split(xs, e, &mut out, simd).then_some(out)
+        }
+        let mut s = 3u64;
+        let mut next = || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            s ^ (s >> 31)
+        };
+        let mut given = [0; 4];
+        for case in 0..20_000 {
+            let top = [0, 1, 300, 1000, 1023, 1040, 1900, 1950, 2047][next() as usize % 9];
+            let spread = [1, 10, 20, 50, 60, 2047][next() as usize % 6];
+            let digits = [0, 20, 52][next() as usize % 3];
+            let xs: Vec<f64> = (0..next() % 129).map(|_| {
+                let exp = u64::saturating_sub(top, next() % spread);
+                f64::from_bits(next() << 63 | exp << 52 | (next() & ((1 << 52) - 1)) >> (52 - digits) << (52 - digits))
+            }).collect();
+            let least = if case % 3 == 0 { 20 } else { i64::MIN };
+            let detected = SimdLevel::detect();
+            let e = exponent(&xs, least, detected);
+            assert_eq!(e, exponent(&xs, least, SimdLevel::Portable));
+            let Some(e) = e else {
+                assert!(xs.iter().any(|x| x.is_nan() || x.abs() > 1e260));
+                continue;
+            };
+            let mut exact = ExactSum::new();
+            xs.iter().for_each(|x| exact.add(*x));
+            let check = |parts: Option<&[[u64; 128]]>| {
+                let Some(parts) = parts else { return false };
+                let mut sum = ExactSum::new();
+                for (p, part) in parts.iter().enumerate() {
+                    assert!(part.iter().all(|x| (*x as i64).unsigned_abs() <= 1 << 36));
+                    sum.add(joined(part.iter().fold(0u64, |s, x| s.wrapping_add(*x)) as i64, e, p));
+                }
+                assert_eq!(sum.finish().to_bits(), exact.finish().to_bits());
+                true
+            };
+            let (a, b, c) = (parts::<1>(&xs, e, detected), parts::<2>(&xs, e, detected), parts::<3>(&xs, e, detected));
+            assert!(a == parts::<1>(&xs, e, SimdLevel::Portable) && b == parts::<2>(&xs, e, SimdLevel::Portable) && c == parts::<3>(&xs, e, SimdLevel::Portable));
+            let fit = [check(a.as_ref().map(|p| &p[..])), check(b.as_ref().map(|p| &p[..])), check(c.as_ref().map(|p| &p[..]))];
+            given[fit.iter().position(|f| *f).unwrap_or(3)] += 1;
+        }
+        assert!(given.iter().all(|n| *n > 500), "{given:?}");
+    }
+
+    #[test]
+    fn lanes_are_added_to_the_places_of_their_rows() {
+        let ids: Vec<u16> = (0..200u32).map(|i| (i * i % 4096) as u16).collect();
+        let lanes: [[u64; 256]; 4] = std::array::from_fn(|l| std::array::from_fn(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ l as u64));
+        for n in [0, 1, 3, 4, 5, 199, 200] {
+            let mut want = vec![[0u64; 4]; PLACES];
+            for (i, id) in ids[..n].iter().enumerate() {
+                (0..4).for_each(|l| want[usize::from(*id)][l] = want[usize::from(*id)][l].wrapping_add(lanes[l][i]));
+            }
+            for simd in [SimdLevel::detect(), SimdLevel::Portable] {
+                let mut sums = Box::new([[0; 4]; PLACES]);
+                add_lanes(&ids[..n], &lanes, &mut sums, simd);
+                assert!(sums[..] == want[..], "{n} rows");
+            }
+        }
+    }
 
     /// The split must be exact whenever it is offered, and offered for ordinary data.
     #[test]

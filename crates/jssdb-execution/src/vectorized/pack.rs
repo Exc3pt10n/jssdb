@@ -67,6 +67,30 @@ impl<'a> Merged<'a> {
     }
 }
 
+/// An integer for packed keys.
+pub(super) trait Packed: Copy {
+    fn of(code: i64) -> Self;
+    /// Put another digit behind this number.
+    fn append(self, codes: i64, code: i64) -> Self;
+}
+
+macro_rules! packed {
+    ($($t:ty)*) => {
+        $(impl Packed for $t {
+            #[inline(always)]
+            fn of(code: i64) -> $t {
+                code as $t
+            }
+
+            #[inline(always)]
+            fn append(self, codes: i64, code: i64) -> $t {
+                self.wrapping_mul(codes as $t).wrapping_add(code as $t)
+            }
+        })*
+    };
+}
+packed!(i64 u16);
+
 pub(super) struct Packing<'a> {
     /// With the number of codes. The last one changes fastest.
     digits: Vec<(Digit<'a>, u64)>,
@@ -110,6 +134,12 @@ impl<'a> Packing<'a> {
     /// Rows that are not live may hold anything, and get any number.
     pub(super) fn pack(&self, keys: &[Vector<'a>], live: &[u64], len: usize, seen: &mut Vec<Seen<'a>>) -> Vector<'static> {
         let mut out: Vec<i64> = vec![];
+        self.pack_into(keys, live, len, seen, &mut out);
+        Vector { data: Data::I64(out.into()), valid: None }
+    }
+
+    /// The same for an empty `out`, whose type must have room for all packed keys.
+    pub(super) fn pack_into<T: Packed>(&self, keys: &[Vector<'a>], live: &[u64], len: usize, seen: &mut Vec<Seen<'a>>, out: &mut Vec<T>) {
         seen.resize_with(keys.len(), Seen::default);
         for (((digit, codes), v), seen) in self.digits.iter().zip(keys).zip(seen) {
             let codes = *codes as i64;
@@ -117,9 +147,9 @@ impl<'a> Packing<'a> {
             macro_rules! add {
                 (|$i:ident| $code:expr) => {
                     if out.is_empty() {
-                        out.extend((0..len).map(|$i| $code));
+                        out.extend((0..len).map(|$i| T::of($code)));
                     } else {
-                        out.iter_mut().enumerate().for_each(|($i, o)| *o = o.wrapping_mul(codes).wrapping_add($code));
+                        out.iter_mut().enumerate().for_each(|($i, o)| *o = o.append(codes, $code));
                     }
                 };
             }
@@ -135,6 +165,13 @@ impl<'a> Packing<'a> {
                 (Digit::Int { min }, Data::I64(d)) => {
                     let d = &d[..len];
                     push!(|i| d[i].wrapping_sub(*min))
+                }
+                (Digit::Int { min }, Data::NarrowI64(n, start)) => {
+                    let first = n.base().wrapping_sub(*min);
+                    each_width!(n.codes(), d => {
+                        let d = &d[*start..start + len];
+                        push!(|i| first.wrapping_add(i64::from(d[i])))
+                    })
                 }
                 (Digit::Int { min }, Data::ConstI64(c)) => {
                     let c = c.wrapping_sub(*min);
@@ -174,7 +211,6 @@ impl<'a> Packing<'a> {
                 _ => unreachable!("validated key types"),
             }
         }
-        Vector { data: Data::I64(out.into()), valid: None }
     }
 
     /// The columns of keys that belong to some packed keys.

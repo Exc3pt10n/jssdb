@@ -5,6 +5,7 @@
 //! nothing. Expressions run over whole batches. Data-dependent errors count only
 //! on rows that are selected and non-null, which matches row-at-a-time semantics.
 
+mod few;
 mod group;
 mod join;
 mod pack;
