@@ -916,8 +916,10 @@ In InfluxQL the tags behind `GROUP BY` are columns of the result too. Times arri
 
 - **What InfluxDB deletes after its retention time stays here.** So the history can be longer than in the source. `--neu` is refused if it would lose rows.
 - **Groups of time,** such as `GROUP BY time(1h)`: the last one is not complete yet. Go back at least as long as a group, so that the next run replaces it. Groups of which only a part would be read are left out.
-- **Functions that need earlier values,** such as `DIFFERENCE`, `CUMULATIVE_SUM` and `fill(previous)`, and `LIMIT` are refused with `neu_ab` in InfluxQL, because they would be wrong at the beginning. Compute them in the `umrechnung`.
+- **Only some functions,** because a run reads only the last part of the time. With `neu_ab`, InfluxQL may use `COUNT`, `SUM`, `MEAN`, `MEDIAN`, `MODE`, `SPREAD`, `STDDEV`, `MIN`, `MAX`, `FIRST`, `LAST`, `PERCENTILE` and `DISTINCT` with `GROUP BY time(...)`, and functions of a single value such as `ROUND`. Others, such as `DIFFERENCE`, `INTEGRAL`, `TOP` and `fill(previous)`, and `LIMIT` are refused. Compute them in the `umrechnung`, or leave out `neu_ab`.
 - **Clocks that are ahead.** One point from the year 2036 would hide everything that comes after it. So proposed queries end with `WHERE time <= now()`. Keep that in your own.
+
+**Only reading.** InfluxQL could write with `INTO`. So that word and a `;` before the end are refused anywhere in a query, also in names, texts and comments.
 
 **Names that do not exist.** InfluxQL says nothing about them. A wrong database or measurement stops the run if nothing comes, but a field with a wrong name is only empty.
 

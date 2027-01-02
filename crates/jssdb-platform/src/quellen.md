@@ -27,7 +27,7 @@ Wie eine Datenbank. Beginne mit `jssdb app quelle . messung` (Messungen) und `js
 
 - Die Abfrage steht bei Version 1 und 2 in InfluxQL, bei Version 3 in SQL. Flux geht nicht. Tags hinter `GROUP BY` sind auch Spalten: `SELECT mean("temp") AS "temp" FROM "luft" WHERE time <= now() GROUP BY time(1h), "halle" fill(none)`.
 - `neu_ab: time` lädt nur Neues, `ueberlappung` sind Minuten für verspätete Werte. Frag den Nutzer, wie lange Geräte ohne Verbindung sein können. Bei Gruppen nach Zeit mindestens so lang wie eine Gruppe, und mach daraus einen `bestand` mit `ueberschreiben`, damit die letzte, unvollständige ersetzt wird.
-- Mit `neu_ab` gehen in InfluxQL kein `LIMIT` und keine Funktionen, die ältere Werte brauchen (`DIFFERENCE`, `CUMULATIVE_SUM`, `fill(previous)`). Rechne sie in der Umrechnung.
+- Mit `neu_ab` gehen in InfluxQL nur `COUNT`, `SUM`, `MEAN`, `MEDIAN`, `MODE`, `SPREAD`, `STDDEV`, `MIN`, `MAX`, `FIRST`, `LAST`, `PERCENTILE` und `DISTINCT`, und nur mit `GROUP BY time(...)`. Anderes (`DIFFERENCE`, `INTEGRAL`, `TOP`, `fill(previous)`, `LIMIT`) rechne in der Umrechnung.
 - Lass `WHERE time <= now()` stehen: Ein Gerät mit falscher Uhr würde sonst alles Neue verdecken.
 - Zeiten sind in UTC, nicht in Ortszeit. Sag das dem Nutzer, wenn nach Tagen oder Schichten ausgewertet wird.
 - Kommazahlen schlägt `vorschlag` als `durchschnitt` vor. Bei Zählern und Mengen ist das falsch: frag nach.

@@ -42,6 +42,14 @@ fn decoded(text: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// As servers compress, but without making it smaller.
+fn gzip(body: &[u8]) -> Vec<u8> {
+    let sum = !body.iter().fold(!0u32, |c, b| (0..8).fold(c ^ u32::from(*b), |c, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }));
+    let n = u16::try_from(body.len()).unwrap();
+    let head = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 1];
+    [&head[..], &n.to_le_bytes(), &(!n).to_le_bytes(), body, &sum.to_le_bytes(), &u32::from(n).to_le_bytes()].concat()
+}
+
 impl Influx {
     fn start(version: &'static str) -> Influx {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -76,9 +84,18 @@ impl Influx {
         if let Some(says) = self.state().says.filter(|_| path != "/ping") {
             (status, body) = (500, says.into());
         }
-        let length = body.len() + if self.state().breaks && path != "/ping" { 1 } else { 0 };
-        let length = if self.state().endless { String::new() } else { format!("Content-Length: {length}\r\n") };
-        let _ = write!(s, "HTTP/1.1 {status} X\r\nX-Influxdb-Version: {}\r\n{length}Connection: close\r\n\r\n{body}", self.version);
+        // Version 2 compresses answers and says how long they are.
+        let packed = path == "/query" && self.version.starts_with('v');
+        let body = if packed { gzip(body.as_bytes()) } else { body.into_bytes() };
+        let mut head = format!("HTTP/1.1 {status} X\r\nX-Influxdb-Version: {}\r\nConnection: close\r\n", self.version);
+        if packed {
+            head += "Content-Encoding: gzip\r\n";
+        }
+        if !self.state().endless {
+            head += &format!("Content-Length: {}\r\n", body.len());
+        }
+        let cut = if self.state().breaks && path != "/ping" { body.len() - 1 } else { body.len() };
+        let _ = s.write_all(&[head.as_bytes(), b"\r\n", &body[..cut]].concat());
     }
 
     fn influxql(&self, database: &str, q: &str) -> String {
@@ -223,7 +240,12 @@ fn follows(name: &str, version: &'static str) {
     f.fails("brach ab");
     i.state().breaks = false;
     i.state().endless = true;
-    f.fails("wo die Antwort endet");
+    if version.starts_with('3') {
+        f.fails("wo die Antwort endet");
+        i.state().says = Some("");
+        f.fails("Fehler 500");
+        i.state().says = None;
+    }
     i.state().endless = false;
     f.loads("luft_roh: 7 Zeilen (vorher 6)");
 }

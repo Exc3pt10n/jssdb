@@ -126,22 +126,28 @@ impl Influx {
         let secrets = [Some(secret.to_string()), sign.as_ref().and_then(|s| Some(s.split_once(' ')?.1.to_string()))].into_iter().flatten().collect();
         let way = way(&place.url);
         let mut out = Influx { agent: web_client::agent(&a.trust, way, PATIENCE)?, way, place, sign, secrets, sql: false };
-        let answer = out.call("/ping", &[])?;
+        let answer = out.call("/ping", &[], true)?;
         let version = answer.headers().get("x-influxdb-version").and_then(|v| v.to_str().ok()).unwrap_or_default();
         out.sql = version.trim_start_matches('v').starts_with("3.");
         Ok(out)
     }
 
-    fn call(&self, path: &str, query: &[(&str, &str)]) -> Result<ureq::http::Response<ureq::Body>, String> {
+    fn call(&self, path: &str, query: &[(&str, &str)], packed: bool) -> Result<ureq::http::Response<ureq::Body>, String> {
         let ask = || {
             let request = self.agent.get(format!("{}{path}", self.place.url)).header("Accept", "application/json");
             let request = query.iter().fold(request, |r, (k, v)| r.query(k, v));
             let request = self.sign.iter().fold(request, |r, s| r.header("Authorization", s));
+            let request = if packed { request } else { request.header("Accept-Encoding", "identity") };
             request.call()
         };
         let mut answer = patiently(ask).map_err(|e| unreachable(&self.place.url, self.way, &e))?;
         let status = answer.status().as_u16();
         if status < 300 {
+            // Rows that end with a line are whole wherever the answer breaks off. The length of what came compressed
+            // is not known here any more, which is why it is not asked for.
+            if !packed && answer.body().content_length().is_none() && !answer.headers().contains_key("transfer-encoding") {
+                return Err("der Server oder ein Proxy davor sagt nicht, wo die Antwort endet. Ob sie vollständig ist, lässt sich so nicht erkennen, deshalb wird nichts davon gespeichert".into());
+            }
             return Ok(answer);
         }
         let body = answer.body_mut().with_config().limit(1 << 20).read_to_string().unwrap_or_default();
@@ -156,15 +162,13 @@ impl Influx {
     }
 
     fn complaint(&self, body: &str) -> String {
-        harmless(&complaint(body), &self.secrets.iter().map(String::as_str).collect::<Vec<_>>())
+        // Hidden first, because a secret that is cut in two would not be found.
+        complaint(&harmless(body, &self.secrets.iter().map(String::as_str).collect::<Vec<_>>()))
     }
 
-    fn answers(&self, path: &str, query: &[(&str, &str)]) -> Result<Answers, String> {
-        let (head, body) = self.call(path, query)?.into_parts();
-        // Rows end with a line, so nobody would see that the last ones are missing.
-        if !["content-length", "transfer-encoding"].iter().any(|h| head.headers.contains_key(*h)) {
-            return Err("der Server oder ein Proxy davor sagt nicht, wo die Antwort endet. Ob sie vollständig ist, lässt sich so nicht erkennen, deshalb wird nichts davon gespeichert".into());
-        }
+    /// `packed` if the answer itself says where it ends, so that it may come compressed.
+    fn answers(&self, path: &str, query: &[(&str, &str)], packed: bool) -> Result<Answers, String> {
+        let body = self.call(path, query, packed)?.into_body();
         // What was asked for can be large, and only a piece of it is in memory at any time.
         let body = body.into_with_config().limit(u64::MAX).reader();
         Ok(serde_json::Deserializer::from_reader(BufReader::with_capacity(1 << 16, body)).into_iter())
@@ -175,8 +179,9 @@ impl Influx {
         let mut query = vec![("db", self.place.database.as_str()), ("q", q), ("epoch", "u"), ("chunked", "true"), ("chunk_size", CHUNK)];
         query.extend(self.place.policy.as_deref().map(|p| ("rp", p)));
         let odd = || OTHER.to_string();
-        let mut more = false;
-        for answer in self.answers("/query", &query)? {
+        // Each piece says whether another one follows.
+        let mut more = true;
+        for answer in self.answers("/query", &query, true)? {
             let mut answer = answer.map_err(|e| lost(&e))?;
             if let Some(e) = answer.get("error").and_then(Json::as_str) {
                 return Err(self.complaint(e));
@@ -220,7 +225,7 @@ impl Influx {
 
     /// Ask in SQL, one row after the other. Empty values are left out.
     fn ask(&self, q: &str, each: &mut dyn FnMut(Map<String, Json>)) -> Result<(), String> {
-        for answer in self.answers("/api/v3/query_sql", &[("db", &self.place.database), ("q", q), ("format", "jsonl")])? {
+        for answer in self.answers("/api/v3/query_sql", &[("db", &self.place.database), ("q", q), ("format", "jsonl")], false)? {
             match answer.map_err(|e| lost(&e))? {
                 Json::Object(row) => each(row),
                 _ => return Err(OTHER.into()),
@@ -409,12 +414,18 @@ fn tokens(text: &str) -> Result<Vec<(Token, usize, usize)>, String> {
                 Token::Text
             }
             // Behind a value it divides.
+            // It could be both: a product or all columns, and what follows a pattern or a divisor.
+            '/' if out.last().is_some_and(|t| t.0 == Token::Sign('*')) => return Err("hinter * geht kein /".into()),
             '/' if !out.last().is_some_and(|(t, ..)| match t {
                 Token::Word(w) => !["from", "select", "by", "where", "and", "or"].contains(&w.to_lowercase().as_str()),
                 Token::Name(_) | Token::Text => true,
-                Token::Sign(c) => [')', '*'].contains(c),
+                Token::Sign(c) => *c == ')',
             }) => {
                 at = closed('/')?;
+                // There only `\/` keeps a pattern open, and a second backslash before it changes nothing.
+                if text[begin..at].contains("\\\\") || text[begin..at].contains('\n') {
+                    return Err("zwei \\ hintereinander oder ein Zeilenumbruch gehen in einem Muster zwischen / nicht, weil sie nicht überall gleich verstanden werden".into());
+                }
                 Token::Text
             }
             c if word(c) => {
@@ -448,19 +459,55 @@ struct Query<'a> {
     measurements: BTreeSet<String>,
 }
 
-/// Functions that need the values before.
-const LOOK_BACK: [&str; 16] = [
-    "cumulative_sum", "moving_average", "difference", "non_negative_difference", "derivative", "non_negative_derivative", "elapsed", "holt_winters",
-    "holt_winters_with_fit", "exponential_moving_average", "double_exponential_moving_average", "triple_exponential_moving_average",
-    "triple_exponential_derivative", "relative_strength_index", "kaufmans_efficiency_ratio", "kaufmans_adaptive_moving_average",
+/// Functions whose value for a group of time follows from the points in it alone, and which get the time of the
+/// group. Not INTEGRAL, which also takes the point before, nor TOP, which keeps the times of its points.
+const OF_GROUP: [&str; 13] =
+    ["count", "sum", "mean", "median", "mode", "spread", "stddev", "min", "max", "first", "last", "percentile", "distinct"];
+/// Functions of a single value.
+const OF_VALUE: [&str; 18] = [
+    "abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "floor", "ln", "log", "log2", "log10", "pow", "round", "sin", "sqrt", "tan",
 ];
+/// Words before a bracket that are no functions.
+const WORDS: [&str; 13] = ["select", "from", "where", "and", "or", "by", "in", "as", "not", "time", "now", "fill", "tz"];
+
+/// A SELECT, or a bracket that is none.
+#[derive(Default)]
+struct Level {
+    select: bool,
+    /// A function that makes one row of several.
+    folds: Option<String>,
+    timed: bool,
+}
+
+impl Level {
+    /// Why the rows of this SELECT cannot be had for a part of the time.
+    fn whole(&self) -> Option<String> {
+        self.folds.as_ref().filter(|_| !self.timed).map(|f| format!("{f} ohne GROUP BY time(...)"))
+    }
+}
+
+/// Whether a word stands anywhere, even in a text or a comment. So no other reading of the query can find it.
+fn has_word(text: &str, word: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let part = |c: char| c.is_ascii_alphabetic() || c == '_';
+    text.match_indices(word).any(|(i, _)| {
+        // Digits belong to a name only if it begins with something else.
+        let before = text[..i].trim_end_matches(|c: char| c.is_ascii_digit());
+        !before.ends_with(part) && !text[i + word.len()..].starts_with(|c: char| part(c) || c.is_ascii_digit())
+    })
+}
 
 impl Query<'_> {
     fn parse(text: &str) -> Result<Query<'_>, String> {
-        let mut all = tokens(text)?;
-        while all.last().is_some_and(|t| t.0 == Token::Sign(';')) {
-            all.pop();
+        let text = text.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+        // Both would do harm, so they are looked for without regard to what is a text or a comment.
+        if text.contains(';') {
+            return Err("es geht nur eine Abfrage, und ein ';' darf nur an ihrem Ende stehen, auch in Texten und Kommentaren".into());
         }
+        if has_word(text, "into") {
+            return Err("INTO geht nicht, weil es in die Quelle schreibt. Das Wort darf auch in Namen, Texten und Kommentaren nicht allein stehen".into());
+        }
+        let all = tokens(text)?;
         let word = |i: usize| match all.get(i) {
             Some((Token::Word(w), ..)) => w.to_lowercase(),
             _ => String::new(),
@@ -471,21 +518,35 @@ impl Query<'_> {
         }
         let last = all.last().map_or(0, |t| t.2);
         let mut q = Query { text, condition: None, end: last, last, limited: false, whole: None, measurements: BTreeSet::new() };
-        let (mut depth, mut from, mut ended) = (0usize, false, false);
+        let (mut levels, mut from, mut ended) = (vec![Level { select: true, ..Level::default() }], false, false);
         for (i, (token, begin, behind)) in all.iter().enumerate() {
             let w = word(i);
             match token {
-                Token::Sign(';') => return Err("es geht nur eine Abfrage, ohne ';' dazwischen".into()),
-                Token::Sign('(') => depth += 1,
-                Token::Sign(')') => depth = depth.checked_sub(1).ok_or("in der Abfrage gibt es eine ')' zu viel")?,
+                Token::Sign('(') => levels.push(Level { select: word(i + 1) == "select", ..Level::default() }),
+                Token::Sign(')') => {
+                    let done = levels.pop().filter(|_| !levels.is_empty()).ok_or("in der Abfrage gibt es eine ')' zu viel")?;
+                    q.whole = q.whole.or(done.whole());
+                }
                 _ => {}
             }
-            if w == "into" {
-                return Err("INTO geht nicht, weil es in die Quelle schreibt. Heißt ein Feld so, dann schreib \"into\"".into());
+            // A name in quotes can be that of a function as well.
+            let function = match token {
+                _ if w == "distinct" => w.clone(),
+                Token::Word(_) if sign(i + 1, '(') && !WORDS.contains(&w.as_str()) => w.clone(),
+                Token::Name(n) if sign(i + 1, '(') => n.to_lowercase(),
+                _ => String::new(),
+            };
+            let select = levels.iter_mut().rev().find(|l| l.select);
+            if OF_GROUP.contains(&function.as_str()) {
+                select.into_iter().for_each(|l| _ = l.folds.get_or_insert(function.to_uppercase()));
+            } else if !function.is_empty() && !OF_VALUE.contains(&function.as_str()) {
+                q.whole = Some(function.to_uppercase());
+            } else if w == "time" && sign(i + 1, '(') {
+                select.into_iter().for_each(|l| l.timed = true);
             }
             let values = word(i + 2);
-            if sign(i + 1, '(') && (LOOK_BACK.contains(&w.as_str()) || w.ends_with("chande_momentum_oscillator") || w == "fill" && ["previous", "linear"].contains(&values.as_str())) {
-                q.whole = Some(if w == "fill" { format!("fill({values})") } else { w.to_uppercase() });
+            if w == "fill" && sign(i + 1, '(') && ["previous", "linear"].contains(&values.as_str()) {
+                q.whole = Some(format!("fill({values})"));
             }
             // Only names that stand alone, without a policy before or behind.
             let before = word(i.saturating_sub(1));
@@ -499,7 +560,7 @@ impl Query<'_> {
             if ["limit", "offset", "slimit", "soffset"].contains(&w.as_str()) {
                 q.whole = Some(w.to_uppercase());
             }
-            if depth > 0 {
+            if levels.len() > 1 {
                 continue;
             }
             from |= w == "from";
@@ -512,7 +573,8 @@ impl Query<'_> {
             }
             q.limited |= from && ["order", "limit", "offset", "slimit", "soffset", "tz"].contains(&w.as_str());
         }
-        if depth > 0 {
+        q.whole = q.whole.or(levels[0].whole());
+        if levels.len() > 1 {
             return Err("in der Abfrage fehlt eine ')'".into());
         }
         if !from {
@@ -622,8 +684,8 @@ impl Connection for Influx {
             return Err(format!("'neu_ab' geht bei InfluxDB nur mit der Spalte \"{TIME}\", nicht mit \"{column}\""));
         }
         match Query::parse(sql)?.whole {
-            Some(what) => Err(format!("'neu_ab' geht nicht mit {what}, weil dafür auch ältere Werte nötig sind und das Ergebnis falsch würde. Lass es in der Abfrage weg \
-                                       und rechne es in der Umrechnung, oder lass 'neu_ab' weg")),
+            Some(what) => Err(format!("'neu_ab' geht nicht mit {what}, weil dafür auch ältere Werte nötig sind und das Ergebnis falsch würde. Gruppiere nach Zeit, \
+                                       rechne es in der Umrechnung, oder lass 'neu_ab' weg")),
             None => Ok(()),
         }
     }
@@ -672,10 +734,20 @@ mod tests {
     #[test]
     fn queries_that_write_or_need_old_values_are_told() {
         for bad in ["DROP MEASUREMENT m", "SELECT a FROM m; DROP MEASUREMENT m", "SELECT a INTO b FROM m", "SELECT a/**/INTO/**/b FROM m", "SELECT a", "SELECT a FROM (m", "SELECT a FROM m)", "SELECT 'a FROM m", "",
-            "SELECT \"a\" / 2 INTO b FROM m WHERE c = 1 / 3"] {
+            "SELECT \"a\" / 2 INTO b FROM m WHERE c = 1 / 3",
+            r"SELECT /a|\\/, '/ INTO b FROM m -- ' FROM m", r"SELECT /a|\\/, 1 FROM m", "SELECT a * /'/ FROM m", "SELECT \"a\"into\"b\"FROM m", "SELECT 1into b FROM m", "SELECT a FROM m -- ; x"] {
             assert!(Query::parse(bad).is_err(), "{bad}");
         }
+        assert!(Query::parse(r"SELECT a_into, into2, a1into, pinto FROM m WHERE h =~ /a\/b/").is_ok());
         let whole = |q: &str| Query::parse(q).unwrap().whole;
+        for good in ["SELECT round(mean(a)) / 2 FROM m WHERE (b > 1 AND (c = 2)) GROUP BY time(1h), h", "SELECT a, abs(b) FROM m", "SELECT max(s) FROM (SELECT sum(a) AS s FROM m GROUP BY time(1h)) GROUP BY time(1d)",
+            "SELECT s FROM (SELECT count(distinct(a)) AS s FROM m GROUP BY time(1h))"] {
+            assert_eq!(whole(good), None, "{good}");
+        }
+        for bad in ["SELECT sum(a) FROM m", "SELECT last(a) FROM m GROUP BY h", "SELECT DISTINCT a FROM m", "SELECT integral(a) FROM m GROUP BY time(1h)", "SELECT top(a, 2) FROM m GROUP BY time(1h)", "SELECT \"TOP\"(a, 2) FROM m GROUP BY time(1h)",
+            "SELECT bottom(a, 2) FROM m", "SELECT sample(a, 2) FROM m", "SELECT neu(a) FROM m GROUP BY time(1h)", "SELECT mean(s) FROM (SELECT sum(a) AS s FROM m GROUP BY h) GROUP BY time(1h)", "SELECT sum(s) FROM (SELECT sum(a) AS s FROM m GROUP BY time(1h))"] {
+            assert!(whole(bad).is_some(), "{bad}");
+        }
         assert_eq!(whole("SELECT CUMULATIVE_SUM(a) FROM m").as_deref(), Some("CUMULATIVE_SUM"));
         assert_eq!(whole("SELECT mean(a) FROM m GROUP BY time(1h) fill( previous )").as_deref(), Some("fill(previous)"));
         assert_eq!(whole("SELECT a FROM (SELECT a FROM m LIMIT 5)").as_deref(), Some("LIMIT"));
