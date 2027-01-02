@@ -2518,6 +2518,13 @@ fn read_request(r: &mut Reader, t: &Table, source: String) -> Option<Origin> {
         r.problem(f.line, "'aus_nachricht: schluessel' ist hier der Name eines Eintrags. Nenne mit 'eintraege' das Objekt, in dem sie stehen");
     }
     let pages = read_pages(r);
+    let named = match &pages {
+        Some(Pages::Mark { parameter, .. } | Pages::Last { parameter, .. } | Pages::Number { parameter, .. } | Pages::Offset(parameter)) => Some(parameter),
+        _ => None,
+    };
+    if let (Some(n), true) = (r.get("seiten"), named.is_some_and(|p| rest::is_method(p))) {
+        r.problem(n.line, rest::METHOD);
+    }
     let (since, ask) = read_news(r, t).unzip();
     if since.is_none() && let Some(n) = r.get("ueberlappung") {
         r.problem(n.line, "'ueberlappung' braucht 'neu_ab'");
@@ -2590,7 +2597,10 @@ fn read_news(r: &mut Reader, t: &Table) -> Option<(Since, Ask)> {
     };
     let mut r = part(r, "neu_ab", &["feld", "parameter", "wert", "form", "beginn"], EXAMPLE)?;
     let (name, line) = r.required("feld")?;
-    let parameter = r.required("parameter")?.0;
+    let (parameter, at) = r.required("parameter")?;
+    if rest::is_method(&parameter) {
+        r.problem(at, rest::METHOD);
+    }
     let Some(f) = t.fields.iter().find(|f| f.name == name) else {
         let hint = hint(&name, t.fields.iter().map(|f| f.name.as_str()));
         r.problem(line, format!("'neu_ab' muss ein Feld aus 'felder' nennen, '{name}' steht dort nicht{hint}"));

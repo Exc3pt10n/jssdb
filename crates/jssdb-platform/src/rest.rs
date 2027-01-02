@@ -5,6 +5,7 @@
 use crate::connect::{Access, Trust};
 use crate::model::{Field, Origin, Type};
 use crate::stream::{About, Message, Positions, Read, Stream, find, sample, text, typed};
+pub use crate::web_client::is_method;
 use crate::web_client::{self, Address, Way, basic, encoded, harmless, is_plain, is_secret, passes, patiently, unreachable, way};
 use jssdb_types::{Meaning, Value};
 use serde_json::{Map, Value as Json};
@@ -149,6 +150,8 @@ impl Form {
 const DAY: i64 = 86_400_000_000;
 const TIME: Type = Type { ty: jssdb_types::DataType::Int64, meaning: Meaning::Timestamp };
 
+pub const METHOD: &str = "Parameter und Kopfzeilen wie '_method' gehen nicht, denn damit könnte das Modell im Dienst etwas ändern oder löschen";
+
 /// Why `abruf` cannot be one.
 pub fn check_path(path: &str) -> Option<&'static str> {
     let way = path.split('?').next().unwrap_or("");
@@ -162,6 +165,9 @@ pub fn check_path(path: &str) -> Option<&'static str> {
     if path.split_once('?').is_some_and(|q| q.1.split('&').any(is_secret)) {
         return Some("in 'abruf' steht etwas wie ein Geheimnis. Das gehört zur Quelle, siehe --anmeldung");
     }
+    if path.split_once('?').is_some_and(|q| q.1.split('&').any(is_method)) {
+        return Some(METHOD);
+    }
     (!is_plain(path)).then_some("in 'abruf' gehen Leerzeichen und Umlaute nur als %20 und so weiter")
 }
 
@@ -170,6 +176,9 @@ pub fn check_head(name: &str, value: &str) -> Option<String> {
     let lower = name.to_ascii_lowercase();
     if ["authorization", "cookie", "host", "connection", "upgrade", "te", "trailer", "expect"].contains(&lower.as_str()) || ["proxy-", "content-", "transfer-"].iter().any(|p| lower.starts_with(p)) {
         return Some(format!("die Kopfzeile '{name}' gehört nicht in das Modell. Wie man sich anmeldet, steht bei der Quelle, siehe --anmeldung"));
+    }
+    if is_method(name) {
+        return Some(METHOD.into());
     }
     let fits = is_head(name) && value.chars().all(|c| c == ' ' || c.is_ascii_graphic());
     (!fits).then(|| format!("'{name}' mit diesem Wert geht nicht als Kopfzeile"))
@@ -255,8 +264,8 @@ struct Going {
     sum: String,
     from: Option<Known>,
     began: i64,
-    /// Every entry with its time or number, to know it again.
-    seen: Vec<(Option<i64>, String)>,
+    /// Every entry with its time or number, which one it is and what is in it, to know it again.
+    seen: Vec<(Option<i64>, String, String)>,
     /// The latest of them as the service writes it.
     top: Option<(i64, String)>,
     /// How many were older than asked for, and the oldest.
@@ -264,6 +273,9 @@ struct Going {
     /// By what names an entry, if there are pages: all of it. And how many names came twice.
     named: HashMap<String, String>,
     twice: usize,
+    /// Why more pages are there than were read.
+    short: Option<String>,
+    start: Instant,
 }
 
 /// Since when a table has asked and what came then.
@@ -271,7 +283,8 @@ struct Going {
 struct Known {
     at: i64,
     form: Form,
-    entries: HashSet<String>,
+    /// What was last in each entry. Those without a name of their own are named by what is in them.
+    entries: HashMap<String, String>,
 }
 
 /// How a table knows where it is.
@@ -284,12 +297,12 @@ const GOING: &str = "weiter";
 
 impl Known {
     fn read(from: &Positions) -> Option<Known> {
-        let entries = from.get(SEEN)?.split(' ').filter(|s| !s.is_empty()).map(str::to_string).collect();
+        let entries = from.get(SEEN)?.split(' ').filter(|s| !s.is_empty()).map(|s| s.split_once(':').unwrap_or((s, s))).map(|(n, p)| (n.into(), p.into())).collect();
         Some(Known { at: from.get(AT)?.parse().ok()?, form: Form::named(from.get(FORM)?)?, entries })
     }
 
     fn positions(&self) -> Positions {
-        let mut all: Vec<_> = self.entries.iter().map(String::as_str).collect();
+        let mut all: Vec<_> = self.entries.iter().map(|(n, p)| if n == p { n.clone() } else { format!("{n}:{p}") }).collect();
         all.sort_unstable();
         [(AT, self.at.to_string()), (FORM, self.form.name().into()), (SEEN, all.join(" "))].map(|(k, v)| (k.to_string(), v)).into()
     }
@@ -343,6 +356,11 @@ impl Rest {
         harmless(&text, &[whole.trim_start_matches("Basic "), &self.secret, token.unwrap_or("")])
     }
 
+    /// What the service says is wrong, without the secret, and cut only afterwards.
+    fn complaint(&self, body: &str) -> String {
+        complaint(body).map_or(String::new(), |t| format!(": {}", self.hidden(t).chars().take(300).collect::<String>()))
+    }
+
     fn ask(&mut self, r: &Request, target: &str) -> Result<Answer, String> {
         if r.body.is_some() && !self.sends {
             return Err("die Tabelle will etwas senden ('sende' oder 'graphql'), und ein Dienst könnte darauf auch etwas ändern. Erlaubt ist das erst, wenn die Quelle \
@@ -352,7 +370,7 @@ impl Rest {
         loop {
             let (status, head, body) = self.once(r, target)?;
             let place = target.split('?').next().unwrap_or("");
-            let why = |body: &str| complaint(body);
+            let why = |body: &str| self.complaint(body);
             let told = match status {
                 200..=299 if body.trim().is_empty() => return Ok(Answer { head, body: Json::Null }),
                 200..=299 => {
@@ -448,8 +466,25 @@ impl Rest {
         }
     }
 
-    /// Read a page and decide where the next one is.
+    /// Read a page, say whether there is another one, and notice if the model overlooks it.
     fn page(&mut self, g: &mut Going, fields: Option<&[String]>, out: &mut Read) -> Result<bool, String> {
+        let (a, count, more) = self.one_page(g, fields, out)?;
+        let Some(pages) = g.request.pages.as_ref().filter(|_| !more && count > 0) else { return Ok(more) };
+        // Who says with 'solange' that it is over is right.
+        let over = match pages {
+            Pages::Mark { more: Some(m), .. } | Pages::Last { more: Some(m), .. } => find(&a.body, m) == Some(&Json::Bool(false)),
+            _ => false,
+        };
+        let all = total(&a.body).filter(|t| t.1 > g.entries as u64).map(|(at, n)| format!("{at}: {n}"));
+        g.short = all.or_else(|| more_pages(&a, count).filter(|_| g.pages == 1 && !over));
+        if let Some(what) = &g.short {
+            out.warnings.push(format!("'{}' hat wohl weitere Seiten ({what}), gelesen sind {} Einträge auf {} Seiten. Stimmen die Pfade in 'seiten'?", g.request.path, g.entries, g.pages));
+        }
+        Ok(false)
+    }
+
+    /// The answer, how many entries it has, and whether there is a next page.
+    fn one_page(&mut self, g: &mut Going, fields: Option<&[String]>, out: &mut Read) -> Result<(Answer, usize, bool), String> {
         let request = g.request.clone();
         let a = self.ask(&request, &g.target)?;
         g.pages += 1;
@@ -459,11 +494,12 @@ impl Rest {
         for (key, entry) in entries {
             last = Some(entry);
             let print = print(key, entry, fields);
+            let name = key.map(str::to_string).or_else(|| name_of(entry));
             if request.pages.is_some() {
                 page = crate::build::checksum(format!("{page}{entry}").as_bytes());
             }
             g.entries += 1;
-            if request.pages.is_some() && let Some(name) = name_of(entry) {
+            if request.pages.is_some() && let Some(name) = name.clone() {
                 let all = print_all(entry);
                 if let Some(before) = g.named.insert(name, all.clone()) {
                     g.twice += 1;
@@ -473,6 +509,11 @@ impl Rest {
                 }
             }
             if let Some(ask) = &request.since {
+                // Without a name all of the entry counts: two that look the same in some fields may be two.
+                let (who, print) = match &name {
+                    Some(n) => (crate::build::checksum(n.as_bytes())[..16].to_string(), print),
+                    None => (print_all(entry), print_all(entry)),
+                };
                 let raw = find(entry, &ask.heading).and_then(text).filter(|t| !t.trim().is_empty());
                 let at = raw.as_ref().and_then(|r| moment(r, ask.ty));
                 if let (Some(raw), Some(at)) = (raw, at) && g.top.as_ref().is_none_or(|t| at > t.0) {
@@ -483,10 +524,10 @@ impl Rest {
                         g.older = (g.older.0 + 1, g.older.1.min(at.unwrap_or(i64::MAX)));
                         return true;
                     }
-                    k.entries.contains(&print)
+                    k.entries.get(&who) == Some(&print)
                 });
                 if at.is_none_or(|at| g.from.as_ref().is_none_or(|k| at >= k.at)) {
-                    g.seen.push((at, print));
+                    g.seen.push((at, who, print));
                 }
                 if old {
                     continue;
@@ -505,8 +546,9 @@ impl Rest {
         let Some(pages) = &request.pages else {
             if let Some(what) = more_pages(&a, count) {
                 out.warnings.push(format!("'{}' hat wohl weitere Seiten ({what}), geladen ist nur die erste. Sag mit 'seiten', wie es weitergeht", request.path));
+                g.short = Some(what);
             }
-            return Ok(false);
+            return Ok((a, count, false));
         };
         let same = count > 0 && page == g.last;
         let at = |path: &str| find(&a.body, path).filter(|v| truthy(v));
@@ -515,28 +557,28 @@ impl Rest {
         let (parameter, value) = match pages {
             Pages::Header | Pages::Address(_) => {
                 let link = if let Pages::Address(path) = pages { at(path).and_then(|v| v.as_str().map(str::to_string)) } else { next_link(&a.head) };
-                let Some(link) = link else { return Ok(false) };
+                let Some(link) = link else { return Ok((a, count, false)) };
                 g.target = behind(&link, &g.target)?;
                 if !g.marks.insert(g.target.clone()) {
                     return Err(stuck());
                 }
-                return Ok(true);
+                return Ok((a, count, true));
             }
             Pages::Mark { at: path, parameter, more } => match at(path) {
                 Some(v) if !ended(more) => (parameter, v.clone()),
-                _ => return Ok(false),
+                _ => return Ok((a, count, false)),
             },
             Pages::Last { field, parameter, more } => {
-                let Some(entry) = last.filter(|_| !ended(more)) else { return Ok(false) };
+                let Some(entry) = last.filter(|_| !ended(more)) else { return Ok((a, count, false)) };
                 (parameter, find(entry, field).filter(|v| truthy(v)).ok_or_else(|| format!("dem letzten Eintrag fehlt '{field}', und danach fragt 'seiten'"))?.clone())
             }
-            Pages::Number { .. } | Pages::Offset(_) if count == 0 => return Ok(false),
+            Pages::Number { .. } | Pages::Offset(_) if count == 0 => return Ok((a, count, false)),
             Pages::Number { .. } | Pages::Offset(_) if same => {
                 // Some answer with the last page again when there is none behind it.
                 return if g.pages > 2 {
                     out.messages.truncate(before);
                     g.twice = g.twice.saturating_sub(count);
-                    Ok(false)
+                    Ok((a, count, false))
                 } else {
                     Err(format!("die zweite Seite von '{}' ist dieselbe wie die erste. Kennt der Dienst den Parameter aus 'seiten'? Gibt es nur eine Seite, lass 'seiten' weg", request.path))
                 };
@@ -549,7 +591,7 @@ impl Rest {
         }
         g.last = page;
         put(&mut g.request, &mut g.target, parameter, value)?;
-        Ok(true)
+        Ok((a, count, true))
     }
 }
 
@@ -704,11 +746,10 @@ fn moment(raw: &str, ty: Type) -> Option<i64> {
 }
 
 /// What services say when something is wrong.
-fn complaint(body: &str) -> String {
+fn complaint(body: &str) -> Option<String> {
     let v: Json = serde_json::from_str(body).unwrap_or_default();
     let paths = ["error.message", "error_description", "errors.0.detail", "errors.0.message", "errors.0.title", "errors", "message", "detail", "title", "error"];
-    let found = paths.iter().find_map(|p| find(&v, p)).filter(|v| truthy(v)).and_then(text);
-    found.map_or(String::new(), |t| format!(": {}", t.chars().take(300).collect::<String>()))
+    paths.iter().find_map(|p| find(&v, p)).filter(|v| truthy(v)).and_then(text)
 }
 
 /// What says in an answer that there are more entries than these.
@@ -854,7 +895,7 @@ impl Stream for Rest {
         let target = self.target("");
         let (status, _, body) = self.once(&plain(""), &target)?;
         match status {
-            401 => Err(self.hidden(format!("Nutzer, Passwort oder Schlüssel stimmen nicht{}", complaint(&body)))),
+            401 => Err(format!("Nutzer, Passwort oder Schlüssel stimmen nicht{}", self.complaint(&body))),
             200..=299 => Ok("der Dienst antwortet".into()),
             // Most have nothing at the beginning of their paths.
             s => Ok(format!("der Server antwortet mit Status {s}. Ob der Zugang stimmt, zeigt der erste 'abruf'")),
@@ -934,7 +975,7 @@ impl Rest {
                 Going {
                     request, target, pages: 0, entries: 0, last: String::new(), marks: HashSet::new(), sum: String::new(), from: known,
                     began: crate::runs::now(), seen: Vec::new(), top: None, older: (0, i64::MAX),
-                    named: HashMap::new(), twice: 0,
+                    named: HashMap::new(), twice: 0, short: None, start: Instant::now(),
                 }
             }
         };
@@ -962,11 +1003,11 @@ impl Rest {
         if g.top.is_none() && g.from.is_none() && !g.seen.is_empty() {
             return Err(format!("'{}': in keinem Eintrag steht unter '{}' ein Wert vom Typ {}. Danach fragt 'neu_ab'", plan.request.path, ask.heading, ask.ty.name()));
         }
-        out.positions = if g.twice == 0 {
+        out.positions = if g.twice == 0 && g.short.is_none() {
             next_known(ask, plan.overlap, g).map_or_else(Positions::new, |k| k.positions())
         } else {
             // What is missing may come next time, so that asks from the same time on.
-            let prints = g.seen.into_iter().map(|s| s.1);
+            let prints = g.seen.into_iter().map(|s| (s.1, s.2));
             g.from.map_or_else(Positions::new, |k| Known { entries: k.entries.into_iter().chain(prints).collect(), ..k }.positions())
         };
         Ok(out)
@@ -984,6 +1025,8 @@ fn next_known(ask: &Ask, overlap: u32, g: Going) -> Option<Known> {
             let form = ask.form.unwrap_or_else(|| Form::of(raw));
             // An entry from the future must not hide all that come until then.
             let top = (*top).min(g.began);
+            // What changed on a page that was read already is older than the last change by no more than the run took.
+            let top = top.saturating_sub(i64::try_from(g.start.elapsed().as_micros()).unwrap_or(0));
             let back = back.saturating_mul(if ask.ty == Type::DATE { DAY } else { 60_000_000 });
             // The service may begin its days elsewhere.
             let zone = if form == Form::Day && ask.ty != Type::DATE { DAY } else { 0 };
@@ -995,11 +1038,9 @@ fn next_known(ask: &Ask, overlap: u32, g: Going) -> Option<Known> {
         Some(k) if k.at > at => (k.at, k.form),
         _ => (at, form),
     };
-    let mut entries: HashSet<String> = g.seen.into_iter().filter(|(t, _)| t.is_none_or(|t| t >= at)).map(|s| s.1).collect();
     // What came before may be left out this time, but can come again.
-    if let Some(k) = g.from.filter(|k| k.at == at) {
-        entries.extend(k.entries);
-    }
+    let mut entries = g.from.filter(|k| k.at == at).map_or_else(HashMap::new, |k| k.entries);
+    entries.extend(g.seen.into_iter().filter(|(t, ..)| t.is_none_or(|t| t >= at)).map(|s| (s.1, s.2)));
     Some(Known { at, form, entries })
 }
 

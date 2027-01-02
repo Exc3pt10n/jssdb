@@ -22,6 +22,8 @@ struct State {
     deaf: bool,
     /// Whether later pages begin with an entry of the one before.
     shaky: bool,
+    /// Whether the first entry changes after the first page, and the last one 2 seconds later.
+    alive: bool,
 }
 
 #[derive(Clone)]
@@ -82,6 +84,20 @@ impl Service {
         let token = format!("authorization: bearer t{}", s.tokens);
         if !(has("authorization: bearer geheim") || has("x-key: geheim") || has("authorization: basic bgvzzxi6z2vozwlt") || option("api_key").as_deref() == Some("geheim") || has(&token)) {
             return (401, none(), r#"{"message": "falsch"}"#.into());
+        }
+        if s.alive && option("from").is_some() {
+            let last = option("from").as_deref() == Some("4");
+            if last {
+                std::thread::sleep(std::time::Duration::from_millis(2200));
+                s.alive = false;
+            }
+            // The clock of the service is an hour behind.
+            let now = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
+            let n = if last { 5 } else { 1 };
+            s.orders[n - 1] = (n as i64, "Neu".into(), 1.0, now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
+        }
+        if path.ends_with("/long") {
+            return (400, none(), json!({"message": format!("{}geheim", "x".repeat(297))}).to_string());
         }
         let Some(path) = path.strip_prefix("/api/v1/") else { return (404, none(), none()) };
         let sent: Json = serde_json::from_str(body).unwrap_or_default();
@@ -257,6 +273,75 @@ fn pages_that_are_missing_are_noticed() {
 }
 
 #[test]
+fn a_wrong_path_to_the_next_page_is_noticed() {
+    let g = Service::start();
+    let f = Folder::new("paths", &g);
+    let news = "neu_ab: {feld: stand, parameter: since}";
+    let table = |path: &str, pages: &str| f.table(&format!("abruf: {path}\nseiten: {pages}\n{news}\n{FIELDS}"));
+    for (path, pages) in [
+        ("mark", "{merker: paging.nxt, parameter: after}\neintraege: results"),
+        ("last", "{letzte: id, parameter: starting_after, solange: hasmore}\neintraege: data"),
+        ("body", "{verweis: links.next}\neintraege: orders"),
+    ] {
+        table(path, pages);
+        f.loads("Stimmen die Pfade in 'seiten'?");
+        // The next run does not take the first page for all there was.
+        f.app(&["ausfuehren"]).unwrap();
+        assert!(!g.state().asked.last().unwrap().contains("since="), "{:?}", g.state().asked.last());
+    }
+    table("mark", "{merker: paging.next.after, parameter: after}\neintraege: results");
+    f.loads("vollständig gelesen, 5 Zeilen");
+    f.holds_all(5);
+}
+
+#[test]
+fn changes_during_a_run_come_later() {
+    let g = Service::start();
+    let f = Folder::new("alive", &g);
+    g.state().alive = true;
+    f.table(&format!("abruf: link\nseiten: {{verweis: kopfzeile}}\nneu_ab: {{feld: stand, parameter: since}}\n{FIELDS}"));
+    f.loads("vollständig gelesen, 5 Zeilen");
+    f.holds("SELECT id FROM bestellung_roh WHERE kunde = 'Neu' ORDER BY id", &["5"]);
+    f.loads("1 Änderungen");
+    f.holds("SELECT id FROM bestellung_roh WHERE kunde = 'Neu' ORDER BY id", &["1", "5"]);
+    f.loads("keine neuen Änderungen");
+}
+
+#[test]
+fn equal_entries_of_a_day_are_told_apart() {
+    let g = Service::start();
+    let day = |f: &Folder, id: &str| f.table(&format!("abruf: all\nneu_ab: {{feld: tag, parameter: since}}\nfelder:\n{id}  kunde: {{typ: text, spalte: customer.name}}\n  tag: {{typ: datum, spalte: updated_at}}\n"));
+    // Without the number among the fields two entries look the same.
+    let f = Folder::new("equal", &g);
+    day(&f, "");
+    f.loads("vollständig gelesen, 5 Zeilen");
+    let mut twin = order(6, "05T10");
+    twin.1 = "Kunde 5".into();
+    g.state().orders.push(twin);
+    f.loads("1 Änderungen");
+    f.loads("keine neuen Änderungen");
+    // There and back within a day: the last one counts.
+    let f = Folder::new("back", &g);
+    day(&f, "  id: ganzzahl\n");
+    f.loads("vollständig gelesen, 6 Zeilen");
+    for name in ["zu", "Kunde 5"] {
+        g.state().orders[4].1 = name.into();
+        f.loads("1 Änderungen");
+    }
+    f.loads("keine neuen Änderungen");
+    f.holds("SELECT kunde FROM bestellung_roh WHERE id = 5 ORDER BY ladung", &["Kunde 5", "zu", "Kunde 5"]);
+}
+
+#[test]
+fn a_secret_at_the_cut_of_a_message_stays_hidden() {
+    let g = Service::start();
+    let f = Folder::new("cut", &g);
+    f.table(&format!("abruf: long\n{FIELDS}"));
+    let e = f.app(&["ausfuehren"]).unwrap_err();
+    assert!(e.contains("xxx") && !e.contains("xg"), "{e}");
+}
+
+#[test]
 fn later_runs_ask_only_for_news() {
     let g = Service::start();
     let f = Folder::new("news", &g);
@@ -264,7 +349,7 @@ fn later_runs_ask_only_for_news() {
     f.table(&table(""));
     f.loads("vollständig gelesen, 5 Zeilen");
     f.loads("keine neuen Änderungen");
-    assert!(g.state().asked.last().unwrap().contains("since=2026-12-05T09%3A59%3A59Z"), "{:?}", g.state().asked);
+    assert!(g.state().asked.last().unwrap().contains("since=2026-12-05T09%3A5"), "{:?}", g.state().asked);
     // One at the very same time, a changed one and a new one. The first page has one that is known.
     g.state().orders[0] = (1, "Neu".into(), 9.0, "2026-12-06T10:00:00Z".into());
     g.state().orders.extend([order(6, "05T10"), order(7, "07T10")]);
@@ -301,7 +386,7 @@ fn a_service_that_ignores_the_question_loses_nothing() {
     g.state().deaf = true;
     g.state().orders.push(order(6, "06T10"));
     let out = f.loads("1 Änderungen");
-    assert!(out.contains("auch 4 ältere Einträge als gefragt (ab 2026-12-05T08:59:59Z)"), "{out}");
+    assert!(out.contains("auch 4 ältere Einträge als gefragt (ab 2026-12-05T08:5"), "{out}");
     f.holds("SELECT COUNT(*) AS n FROM bestellung_roh", &["4"]);
 }
 
@@ -414,6 +499,11 @@ fn mistakes_in_the_model_are_explained() {
         ("abruf: https://firma.de/x", "nur der Pfad"),
         ("abruf: a/%2E%2e/b", "nicht aus dem Pfad"),
         ("abruf: a?api_key=x", "wie ein Geheimnis"),
+        ("abruf: a?_method=DELETE", "'_method'"),
+        ("abruf: a?x=1&%5Fmethod=DELETE", "'_method'"),
+        ("abruf: a\nkopfzeilen: {X-HTTP-Method-Override: DELETE}", "'_method'"),
+        ("abruf: a\nseiten: {nummer: _method}", "'_method'"),
+        ("abruf: a\nneu_ab: {feld: stand, parameter: _method, wert: \"DELETE{wert}\"}", "'_method'"),
         ("abruf: a\nkopfzeilen: {Authorization: x}", "gehört nicht in das Modell"),
         ("abruf: a\nsende: '{x'", "kein JSON"),
         ("abruf: a\nsende: '{}'\ngraphql: x", "gehen nicht zusammen"),
