@@ -503,7 +503,9 @@ impl Gen<'_> {
             }
             if !keys.is_empty() {
                 let by = keys.join(", ");
-                let by = if self.r.below(3) == 0 {
+                // DuckDB confuses keys that are the same column.
+                let same = keys.len() == 2 && keys[0].rsplit('.').next() == keys[1].rsplit('.').next();
+                let by = if !same && self.r.below(3) == 0 {
                     items.push(format!("grouping({by})"));
                     self.r.pick(&["ROLLUP (#)", "CUBE (#)", "GROUPING SETS ((#), ())", "GROUPING SETS (#, (#))"]).replace('#', &by)
                 } else {
