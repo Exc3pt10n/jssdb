@@ -268,9 +268,13 @@ fn aggregate(
         for (a, seen) in aggs.iter().zip(group) {
             // COUNT(*) counts rows; everything else ignores NULL inputs.
             let v = a.arg.as_ref().map_or(Ok(Value::Bool(true)), |e| eval(e, row))?;
-            if !v.is_null() {
-                held.add(size_of::<Value>() + heap(&v))?;
-                seen.push(v);
+            let by = a.by.as_ref().map(|e| eval(e, row)).transpose()?;
+            if !v.is_null() && !by.as_ref().is_some_and(Value::is_null) {
+                // With two arguments they take turns.
+                for v in std::iter::once(v).chain(by) {
+                    held.add(size_of::<Value>() + heap(&v))?;
+                    seen.push(v);
+                }
             }
         }
         if groups.len() > before {
@@ -403,6 +407,14 @@ fn finish(func: AggFunc, vals: Vec<Value>) -> Result<Value> {
                 }
                 (v, _) => canonical(v.clone()),
             }
+        }
+        AggFunc::ArgMin | AggFunc::ArgMax => {
+            let better = |a: &[Value], b: &[Value]| {
+                let by = a[1].semantic_cmp(&b[1]);
+                let by = if func == AggFunc::ArgMax { by.reverse() } else { by };
+                by.then(a[0].semantic_cmp(&b[0]))
+            };
+            canonical(vals.chunks(2).min_by(|a, b| better(a, b)).expect("not empty")[0].clone())
         }
         AggFunc::LongSum => {
             // In two parts, because a part of the sum may need more than 128 bits.

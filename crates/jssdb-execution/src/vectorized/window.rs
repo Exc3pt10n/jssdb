@@ -298,7 +298,7 @@ impl<'c, 'a> Sorted<'c, 'a> {
                 return Ok(Output::Pick(picked));
             }
             FrameFunc::Aggregate(AggFunc::Count | AggFunc::Sum) => {}
-            FrameFunc::Aggregate(AggFunc::Squares | AggFunc::Quantile(_) | AggFunc::LongSum) => unreachable!("no window function"),
+            FrameFunc::Aggregate(AggFunc::Squares | AggFunc::Quantile(_) | AggFunc::LongSum | AggFunc::ArgMin | AggFunc::ArgMax) => unreachable!("no window function"),
         }
         // What is in the frame is added and what leaves it is taken away again, which is exact for floats, too.
         let sums = f == FrameFunc::Aggregate(AggFunc::Sum);

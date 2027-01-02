@@ -31,10 +31,11 @@ left rows with a match, once each, and an anti join those without; both have onl
 condition may be left out. It refers to the left and then the right columns and is evaluated for all pairs
 with equal keys, so an error in it counts even if another pair matches.
 
-The aggregates are `count`, `sum`, `min`, `max`, `squares`, quantiles and `long-sum`. All pass over NULL, and all but `count` are NULL if nothing is left. `("q" squares EXPR)` of an i64 or f64 adds up
+The aggregates are `count`, `sum`, `min`, `max`, `squares`, quantiles, `arg-min`, `arg-max` and `long-sum`. All pass over NULL, and all but `count` are NULL if nothing is left. `("q" squares EXPR)` of an i64 or f64 adds up
 the squared distances of the values from their mean and gives an f64: the exact result, rounded once, and NaN if a value is NaN or infinite. `("m" quantile EXPR PART WHOLE)` gives the first of the
 sorted values up to which at least the share `PART / WHOLE` of them lies, and `quantile-between`, only for an f64, goes that part of the way from the first to the last value and interpolates between
-the two values there. NaN is the largest value. `long-sum` adds up [decimals with more than 18 digits](#expressions), and only the whole sum
+the two values there. NaN is the largest value. `("x" arg-max EXPR BY)` gives the first value of a row with the greatest
+second one, `arg-min` that with the least; of several such rows the least value counts, and rows with a NULL in either do not. `long-sum` adds up [decimals with more than 18 digits](#expressions), and only the whole sum
 can overflow. Window functions are only the first four.
 
 A window splits its input into partitions of rows that agree in the given columns, NULLs being equal, and sorts each by

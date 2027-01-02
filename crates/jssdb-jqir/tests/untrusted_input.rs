@@ -47,6 +47,7 @@ fn sample() -> Plan {
         ])
         .aggregate(vec![("c", col(1))], vec![agg("s", AggFunc::Sum, Some(col(0))), agg("n", AggFunc::Count, None),
             agg("q", AggFunc::Squares, Some(col(0))), agg("l", AggFunc::LongSum, Some(long(LongFn::Of, vec![col(2)]))), agg("m", AggFunc::Quantile(Share { part: 1, whole: 300, between: false }), Some(col(0))),
+            arg_best("b", true, col(2), col(0)), arg_best("w", false, col(0), col(1)),
             agg("h", AggFunc::Quantile(Share { part: 1, whole: 2, between: true }), Some(col(0)))])
         .project(vec![("c", col(0)), ("s", col(1)), ("n", col(2))])
         .join(scan("t", &[2, 0]).project(vec![("d", col(0)), ("e", null(Int64))]), &[(0, 0)])

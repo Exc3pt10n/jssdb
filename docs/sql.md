@@ -459,7 +459,7 @@ where that leaves a choice, the values are sorted as texts, so that results do n
 sorted by themselves.
 
 **FILTER** computes nothing for the rows that it leaves out, so `SUM(a / b) FILTER (WHERE b <> 0)` is safe. `COUNT_IF` is 0 without rows, in DuckDB it is NULL.
-Each `DISTINCT`, mode, `QUANTILE_DISC` of a text, a bool or a decimal with more than 18 digits, `STRING_AGG`, `ARG_MAX` or `ARG_MIN` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function, nor can quantiles and deviations.
+Each `DISTINCT`, mode, `QUANTILE_DISC` of a text, a bool or a decimal with more than 18 digits, or `STRING_AGG` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function, nor can `ARG_MAX`, `ARG_MIN`, quantiles and deviations.
 
 **SELECT DISTINCT** groups by all output columns, so NULLs count as equal. It applies after `GROUP BY` and `HAVING` and before
 `LIMIT`. `ORDER BY` can then use only what is selected.

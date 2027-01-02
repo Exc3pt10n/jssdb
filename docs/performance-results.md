@@ -585,6 +585,21 @@ Before, a sum was four sums of 32 bits each, and each value became a string of i
 
 DuckDB stays ahead, because it stores such a number in 16 bytes, while here each is read from its text and results of an expression are written as texts again.
 
+## ARG_MAX and ARG_MIN
+
+2 January 2027, the same machine and data, and 5M rows with texts. Medians of 5 runs in ms while tests ran beside them, of 1 run before.
+
+Before, both were a grouping by key and value, a sort of these groups and a filter. Now they are aggregates that keep two values.
+
+| Query | Before | Now | DuckDB 2.0.1 |
+|---|--:|--:|--:|
+| `ARG_MAX` of an integer by a double, 500 groups | 1003 | 16 | 31 |
+| `ARG_MAX` and `ARG_MIN`, no groups | 1015 | 20 | 26 |
+| By 100,000 groups | 885 | 63 | 202 |
+| By 1M groups | 531 | 246 | 4108 |
+| Of a text by a double, 5M rows, 1,000 groups | 2246 | 47 | 326 |
+| Of an integer by a text, the same rows | 2956 | 67 | 289 |
+
 ## Codes for text with many different values
 
 31 December 2026, a cloud machine with 4 threads, 10M made-up page views in memory: addresses (3.9M different ones, 802 MiB) and search texts (0.7M different ones,

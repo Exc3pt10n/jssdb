@@ -317,7 +317,7 @@ impl<'a, 's> Reducer<'a, 's> {
             Expr::Column(c) => self.largest_sum(input, *c).is_some_and(|m| m <= i64::MAX as u128),
             _ => false,
         };
-        infallible(e, s) && a.func != AggFunc::LongSum && (a.func != AggFunc::Sum || !whole(e) || bounded(e))
+        a.args().all(|e| infallible(e, s)) && a.func != AggFunc::LongSum && (a.func != AggFunc::Sum || !whole(e) || bounded(e))
     }
 
     /// Bounds the size of the sum of any rows of a column, if each row of its table occurs at most once.

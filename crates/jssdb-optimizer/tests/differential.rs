@@ -237,8 +237,10 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
                 let k = r.below(3);
                 let keys = named(r, &s, k, &format!("{tag}k{step}_"));
                 let aggs = (0..1 + r.below(3)).map(|i| {
-                    let func = match r.below(9) {
+                    let func = match r.below(11) {
                         8 => AggFunc::LongSum,
+                        9 => AggFunc::ArgMin,
+                        10 => AggFunc::ArgMax,
                         0 => AggFunc::Squares,
                         1 => AggFunc::Quantile(Share { part: r.below(8) as i64, whole: 7, between: r.chance(50) }),
                         _ => r.pick(AggFunc::ALL),
@@ -252,7 +254,11 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
                     let star = func == AggFunc::Count && r.chance(50);
                     let arg = (!star).then(|| expr(r, &s, t, 2));
                     let arg = if func == AggFunc::LongSum { arg.map(|e| long_of(r, e)) } else { arg };
-                    agg(&format!("{tag}a{step}_{i}"), func, arg)
+                    let by = matches!(func, AggFunc::ArgMin | AggFunc::ArgMax).then(|| {
+                        let t = r.pick(&TYPES);
+                        expr(r, &s, t, 2)
+                    });
+                    Aggregate { by, ..agg(&format!("{tag}a{step}_{i}"), func, arg) }
                 }).collect();
                 Node::Aggregate { keys, aggs, input: n.into() }
             }
