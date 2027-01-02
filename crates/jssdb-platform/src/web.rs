@@ -16,7 +16,7 @@ use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, failed_store, forget_old, made};
 use crate::points::Target;
 use crate::build::{Change, Load, MAX_LOG, checksum, compute, is_log_long, load_own, preview};
-use crate::start::{Arrivals, Moment};
+use crate::start::{Arrivals, Held, Moment, with_unwritten};
 use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_quick, last_whole, next_due, now, past, reason, show_time, user, whole};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
@@ -928,7 +928,7 @@ impl Web {
         loop {
             let p = self.app().project.clone();
             if p.schedules().any(|(_, s)| s.file.is_some()) {
-                self.arrivals.look(&p, now());
+                self.arrivals.look(&p, now);
             }
             std::thread::sleep(TICK);
         }
@@ -936,18 +936,21 @@ impl Web {
 
     /// Runs that were due while the platform was not running start right away.
     fn keep_schedule(&self) {
-        // If a run could not even be written down, the log does not know that it was tried.
-        let mut tried: HashMap<Option<String>, i64> = HashMap::new();
+        // Runs that could not be written down. The log does not know that they were tried, and after the next one nobody else does.
+        let mut lost: HashMap<String, Past> = HashMap::new();
+        let mut held = Held::default();
         // Read again only after runs.
         let mut log: (Vec<u64>, Vec<Past>) = Default::default();
         // When the last look for new rows ended.
         let mut looked = 0;
         let mut listeners = Listeners::default();
         loop {
-            let (p, db) = {
+            let (p, db, unwritten) = {
                 let app = self.app();
-                (app.project.clone(), app.store.database().clone())
+                (app.project.clone(), app.store.database().clone(), app.unwritten.clone())
             };
+            // One of each area and of everything is enough, because the last one counts.
+            lost.extend(unwritten.filter(|l| is_whole(&l.reason) || crate::runs::area(&l.reason).is_some()).map(|l| (crate::runs::area(&l.reason).unwrap_or("").to_string(), l)));
             // Without the log nobody knows what was missed.
             let state = db.table(RUNS).filter(|_| load_own(&db).is_ok()).map_or(Vec::new(), |t| t.columns().iter().map(|c| **c.identity()).collect());
             if state.is_empty() || state != log.0 {
@@ -956,14 +959,17 @@ impl Web {
             drop(db);
             let every = p.schedule.as_ref().and_then(|s| s.quick);
             listeners.follow(&p.root, &p.streams());
-            let due = Moment { p: &p, log: &log.1, now: now(), start: self.start, tried: &tried, files: &self.arrivals, zone: &TimeZone::system() }.due();
+            let all;
+            let runs = if lost.is_empty() {
+                &log.1
+            } else {
+                all = with_unwritten(log.1.iter().cloned(), lost.values().cloned());
+                &all
+            };
+            let due = held.next(&Moment { p: &p, log: runs, now: now(), start: self.start, files: &self.arrivals, zone: &TimeZone::system() });
             // Errors are in the log and on the page.
             if let Some(due) = due {
-                tried.insert(due.of.clone(), now());
                 let _ = self.run(&due.reason, &self.user, due.load());
-                if let Some(l) = self.app().unwritten.as_ref().filter(|l| l.reason != QUICK) {
-                    tried.insert(due.of.clone(), l.begin);
-                }
             } else if every.is_some_and(|(s, _)| looked + i64::from(s) * 1_000_000 <= now()) {
                 let _ = self.look_for_rows();
                 looked = now();
@@ -1022,7 +1028,7 @@ impl Web {
     fn run_model(&self, run: &Run, load: Load, model: impl FnOnce() -> Result<(Project, ship::Files), String>) -> Result<Vec<String>, String> {
         let done = (|| {
             let (project, files) = model()?;
-            self.arrivals.look(&project, run.begin);
+            self.arrivals.look(&project, || run.begin);
             loop {
                 let db = self.app().store.database().clone();
                 let changes = compute(&project, &db, load, run.progress)?;
@@ -1790,7 +1796,8 @@ impl Web {
             format!("{{\"lauf\":\"{}\",\"beginn\":{},\"dauer\":{},\"anlass\":{},\"nutzer\":{},\"ergebnis\":{},\"meldung\":{},\"schritte\":{}}}",
                 l.begin, text(&show_time(l.begin)), text(&took), text(&l.reason), text(&l.user), text(&l.result), text(&l.message), list(own.iter().map(step_json)))
         };
-        let control = self.control(&p, &db);
+        let unwritten = self.app().unwritten.clone();
+        let control = self.control(&p, &db, unwritten);
         let fresh = fresh(&p, &db).map_err(wrong)?;
         let table = |f: &Fresh| {
             let time = |s: &Option<Loaded>| s.as_ref().map_or("null".into(), |s| text(&show_time(s.end())));
@@ -1815,12 +1822,12 @@ impl Web {
     }
 
     /// What starts runs, and how it is with each of them.
-    fn control(&self, p: &Project, db: &Database) -> Vec<crate::start::Line> {
+    fn control(&self, p: &Project, db: &Database, unwritten: Option<Past>) -> Vec<crate::start::Line> {
         if p.schedules().next().is_none() {
             return Vec::new();
         }
-        let (log, tried): (Vec<Past>, _) = (past(db).collect(), HashMap::new());
-        Moment { p, log: &log, now: now(), start: self.start, tried: &tried, files: &self.arrivals, zone: &TimeZone::system() }.lines()
+        let log = with_unwritten(past(db), unwritten.into_iter());
+        Moment { p, log: &log, now: now(), start: self.start, files: &self.arrivals, zone: &TimeZone::system() }.lines()
     }
 
     /// Differs whenever `runs` has something new to say.
@@ -1831,7 +1838,7 @@ impl Web {
             (c.begin, at.done.len(), at.table.map(|(t, w)| (t, (now() - w.begin) / 1_000_000)))
         });
         // What is due changes with the clock and with files.
-        let control: Vec<String> = self.control(&app.project, app.store.database()).into_iter().map(|l| l.next).collect();
+        let control: Vec<String> = self.control(&app.project, app.store.database(), app.unwritten.clone()).into_iter().map(|l| l.next).collect();
         checksum(format!("{} {current:?} {control:?} {:?} {:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t)), self.told(), app.unwritten).as_bytes())
     }
 

@@ -8,7 +8,7 @@ use crate::model::{Kind, Project};
 use crate::post::{Letter, Mail, Way, computer};
 use crate::protocol::note;
 use crate::area::SHARED;
-use crate::start::{Arrivals, Moment};
+use crate::start::{Arrivals, Moment, with_unwritten};
 use crate::runs::{FAILED, Past, last_of, last_quick, last_whole, next_due, now, past, show_time, whole};
 use crate::steps::{origin, steps};
 use crate::users::{guarded, write_private};
@@ -17,7 +17,7 @@ use crate::yaml::{self, quote};
 use jiff::tz::TimeZone;
 use jssdb_storage::Database;
 use serde_json::{Value as Json, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -176,9 +176,9 @@ pub fn troubles(p: &Project, db: &Database, s: &Situation, zone: &TimeZone) -> V
     let mut out = Vec::new();
     let mut add = |key: String, past: bool, text: String| out.push(Trouble { key, title: LOADING, text, past });
     let done = steps(db);
-    let log: Vec<Past> = past(db).collect();
-    let (tried, files) = (HashMap::new(), Arrivals::default());
-    let moment = Moment { p, log: &log, now: s.now, start: s.start, tried: &tried, files: &files, zone };
+    let log = with_unwritten(past(db), s.unwritten.iter().cloned());
+    let files = Arrivals::default();
+    let moment = Moment { p, log: &log, now: s.now, start: s.start, files: &files, zone };
     // Messages of runs can quote rows, so only the table is named.
     let place = |l: &Past| done.iter().rev().find(|t| t.run == l.begin && t.result == FAILED).map_or(String::new(), |t| {
         let from = if t.work.from.is_empty() { String::new() } else { format!(" aus {}", t.work.from) };

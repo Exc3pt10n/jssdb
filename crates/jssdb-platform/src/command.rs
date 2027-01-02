@@ -1008,9 +1008,9 @@ const SHOWN: usize = 20;
 
 /// What starts runs by itself. Nobody else has the database now, so the platform is not running.
 fn show_control(p: &Project, db: &Database, out: &mut dyn Write) -> Done {
-    let (log, tried, files) = (past(db).collect::<Vec<_>>(), std::collections::HashMap::new(), crate::start::Arrivals::default());
+    let (log, files) = (past(db).collect::<Vec<_>>(), crate::start::Arrivals::default());
     let now = crate::runs::now();
-    let lines = crate::start::Moment { p, log: &log, now, start: now, tried: &tried, files: &files, zone: &jiff::tz::TimeZone::system() }.lines();
+    let lines = crate::start::Moment { p, log: &log, now, start: now, files: &files, zone: &jiff::tz::TimeZone::system() }.lines();
     if !lines.is_empty() {
         say(out, "Ladesteuerung, solange 'jssdb app starten' läuft:")?;
     }

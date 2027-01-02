@@ -5,7 +5,7 @@
 use crate::area::SHARED;
 use crate::build::Load;
 use crate::model::{Again, Arrival, Kind, LAST_DAY, Problem, Project, SCHEDULE, AREAS, Schedule, WEEKDAYS, hint};
-use crate::runs::{FAILED, Past, area, next_due, show_time, whole};
+use crate::runs::{FAILED, Past, QUICK, area, next_due, show_time, whole};
 use jiff::tz::TimeZone;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -14,11 +14,16 @@ use std::time::UNIX_EPOCH;
 
 const SECOND: i64 = 1_000_000;
 const MINUTE: i64 = 60 * SECOND;
+const DAY: i64 = 24 * 60 * MINUTE;
 /// Files have to stay as they are for so long before they start a run. Otherwise half of one could be loaded, and
 /// its rows once more with the whole one. A transfer that hangs for a moment is not done yet.
 const SETTLED: i64 = 30 * SECOND;
 /// The same for a file that only says that the others are done.
 const MARKED: i64 = 3 * SECOND;
+/// So long the clock and further tries wait for files that are being written, if it is the same one all the time.
+const GROWS: i64 = 60 * MINUTE;
+/// And so long if there are always others, as where something arrives every few seconds.
+const ARRIVE: i64 = 5 * MINUTE;
 /// Nobody is told about a failure for so long if it is tried again meanwhile.
 const QUIET: i64 = 60 * MINUTE;
 
@@ -134,10 +139,18 @@ fn micros(t: std::io::Result<std::time::SystemTime>) -> i64 {
 fn stamp(path: &Path) -> std::io::Result<Stamp> {
     let m = std::fs::metadata(path)?;
     #[cfg(unix)]
-    let came = std::os::unix::fs::MetadataExt::ctime(&m) * SECOND;
+    let came = {
+        use std::os::unix::fs::MetadataExt;
+        m.ctime() * SECOND + m.ctime_nsec() / 1000
+    };
     #[cfg(not(unix))]
     let came = micros(m.created());
     Ok((m.len(), micros(m.modified()), came))
+}
+
+/// Windows does not open a file that somebody is still copying.
+fn is_locked(f: &Path) -> bool {
+    cfg!(windows) && std::fs::File::open(f).is_err_and(|e| matches!(e.raw_os_error(), Some(32 | 33)))
 }
 
 impl Arrivals {
@@ -146,7 +159,8 @@ impl Arrivals {
     }
 
     /// Look at the files now. A run calls this at its beginning, before it reads them, so that they do not start another one.
-    pub fn look(&self, p: &Project, now: i64) {
+    /// `at` is asked only after that: a folder may take long to answer, and what is found was not there for a run that began meanwhile.
+    pub fn look(&self, p: &Project, at: impl Fn() -> i64) {
         for (of, s) in p.schedules().filter(|(_, s)| s.file.is_some()) {
             // A network drive that is away for a while says nothing about the files.
             let Ok(paths) = p.awaited(of, s) else { continue };
@@ -159,18 +173,18 @@ impl Arrivals {
                 }
             }
             if is_sure {
-                self.found(of, files, now);
+                self.found(of, matches!(s.file, Some((Arrival::Mark(_), _))), files, at());
             }
         }
         self.all().retain(|of, _| p.schedules().any(|(n, s)| n == of.as_deref() && s.file.is_some()));
     }
 
-    fn found(&self, of: Option<&str>, files: BTreeMap<PathBuf, Stamp>, now: i64) {
+    fn found(&self, of: Option<&str>, is_mark: bool, files: BTreeMap<PathBuf, Stamp>, now: i64) {
         let mut all = self.all();
         let Some(seen) = all.get_mut(&of.map(String::from)) else {
             // After a start: they may have come while the platform was not running. A file that was moved here keeps its times,
-            // but then the folder has changed.
-            let folders = files.keys().filter_map(|f| f.parent()).collect::<std::collections::BTreeSet<_>>();
+            // but then the folder has changed. For a mark that says nothing: the others are still on their way.
+            let folders = files.keys().filter(|_| !is_mark).filter_map(|f| f.parent()).collect::<std::collections::BTreeSet<_>>();
             let changed = folders.iter().filter_map(|f| stamp(f).ok()).map(|s| s.1);
             let since = files.values().map(|s| s.1.max(s.2)).chain(changed).max().unwrap_or(0).min(now);
             all.insert(of.map(String::from), Seen { new: files.keys().cloned().collect(), files, since, noticed: now });
@@ -188,9 +202,20 @@ impl Arrivals {
         let calm = if matches!(what, Arrival::Any) { SETTLED } else { MARKED };
         let all = self.all();
         let s = all.get(&of.map(String::from)).filter(|s| !s.files.is_empty() && s.noticed + calm <= now)?;
-        // Windows does not open a file that somebody is still copying.
-        let is_busy = |f: &PathBuf| cfg!(windows) && std::fs::File::open(f).is_err_and(|e| matches!(e.raw_os_error(), Some(32 | 33)));
-        (!s.new.iter().any(is_busy)).then_some(s.since)
+        (!s.new.iter().any(|f| is_locked(f))).then_some(s.since)
+    }
+
+    /// Files that this would load and that somebody seems to be writing.
+    fn growing(&self, p: &Project, of: Option<&str>, now: i64) -> Vec<PathBuf> {
+        let all = files_of(p, of).filter_map(|(_, file)| Some(p.deliveries(file).ok()?.iter().map(|f| p.place_of(f)).collect::<Vec<_>>())).flatten();
+        let mut out: Vec<PathBuf> = all.filter(|f| stamp(f).is_ok_and(|(_, written, came)| {
+            // One from the future comes from a computer whose clock is wrong.
+            (now - written).abs() < SETTLED || now - written.max(came) < DAY && is_locked(f)
+        })).collect();
+        // The clock of a network drive may be behind, but whoever watches it has noticed.
+        let seen = self.all();
+        out.extend(seen.get(&of.map(String::from)).filter(|s| s.noticed + SETTLED > now && s.since == s.noticed).into_iter().flat_map(|s| s.new.clone()));
+        out
     }
 }
 
@@ -221,6 +246,8 @@ pub struct Due {
     pub of: Option<String>,
     pub reason: String,
     since: i64,
+    /// The files are known to be complete.
+    is_complete: bool,
 }
 
 impl Due {
@@ -244,13 +271,11 @@ enum Standing {
 /// What is known when somebody asks what should start.
 pub struct Moment<'a> {
     pub p: &'a Project,
-    /// All runs, the last one first.
+    /// All runs, the last one first, also those that could not be written down, see `with_unwritten`.
     pub log: &'a [Past],
     pub now: i64,
     /// Without any run in the log, nothing before this was missed.
     pub start: i64,
-    /// When a run was last tried of which the log may not know.
-    pub tried: &'a HashMap<Option<String>, i64>,
     pub files: &'a Arrivals,
     pub zone: &'a TimeZone,
 }
@@ -266,7 +291,7 @@ impl Moment<'_> {
 
     /// When this was last loaded or tried.
     fn last(&self, of: Option<&str>) -> i64 {
-        self.runs(of).next().map_or(self.start, |l| l.begin).max(self.tried.get(&of.map(String::from)).copied().unwrap_or(0))
+        self.runs(of).next().map_or(self.start, |l| l.begin)
     }
 
     /// When a run that failed is tried again, the number of that try, and when it failed first.
@@ -276,8 +301,7 @@ impl Moment<'_> {
         let done = |l: &Past| l.reason.strip_prefix(AGAIN).and_then(|r| r.split(' ').next()?.parse::<u32>().ok()).unwrap_or(0);
         let n = done(last) + 1;
         let first = failed().find(|l| done(l) == 0).unwrap_or(last).begin;
-        let end = last.end.max(self.tried.get(&of.map(String::from)).copied().unwrap_or(0));
-        (n <= a.most).then(|| (end + i64::from(a.minutes) * MINUTE, n, first))
+        (n <= a.most).then(|| (last.end + i64::from(a.minutes) * MINUTE, n, first))
     }
 
     fn standing(&self, of: Option<&str>, s: &Schedule) -> Standing {
@@ -287,8 +311,10 @@ impl Moment<'_> {
     fn standing_within(&self, of: Option<&str>, s: &Schedule, depth: usize) -> Standing {
         let last = self.last(of);
         let next = next_due(s, last, self.zone);
+        // Without any run nobody has read the files yet, however old they are.
+        let read = self.runs(of).next().map_or(-1, |l| l.begin);
         let clock = next.filter(|t| *t <= self.now).map(|t| (t, Cause::Clock));
-        let file = s.file.as_ref().and_then(|(what, _)| self.files.settled(of, what, self.now)).filter(|t| *t > last).map(|t| (t, Cause::File));
+        let file = s.file.as_ref().and_then(|(what, _)| self.files.settled(of, what, self.now)).filter(|t| *t > read).map(|t| (t, Cause::File));
         // `check` lets no circle pass.
         let open = |name: &str| depth < 50 && self.p.schedule_of(name).is_some_and(|s| !matches!(self.standing_within(Some(name), s, depth + 1), Standing::Calm(_)));
         let finished = |name: &str| self.runs(Some(name)).next().filter(|l| l.result != FAILED && l.begin > last).map(|l| l.end);
@@ -314,13 +340,15 @@ impl Moment<'_> {
         }
     }
 
-    /// The run that should start now. One of everything goes first, because it stands for all others, then the one that waits longest.
-    pub fn due(&self) -> Option<Due> {
+    /// The runs that should start now. One of everything goes first, because it stands for all others, then the one that waits longest.
+    fn due(&self) -> Vec<Due> {
         let all = self.p.schedules().filter_map(|(of, s)| match self.standing(of, s) {
-            Standing::Due { since, cause } => Some(Due { of: of.map(String::from), reason: cause.reason(), since }),
+            Standing::Due { since, cause } => Some(Due { of: of.map(String::from), reason: cause.reason(), since, is_complete: cause == Cause::File }),
             _ => None,
         });
-        all.min_by_key(|d| (d.of.is_some(), d.since))
+        let mut all: Vec<Due> = all.collect();
+        all.sort_by_key(|d| (d.of.is_some(), d.since));
+        all
     }
 
     /// Whether a failure of this is no news yet, because it is tried again soon.
@@ -365,6 +393,35 @@ impl Moment<'_> {
                 next,
             }
         }).collect()
+    }
+}
+
+/// The log with runs that could not be written down, as on a full disk.
+pub fn with_unwritten(log: impl Iterator<Item = Past>, unwritten: impl Iterator<Item = Past>) -> Vec<Past> {
+    let mut all: Vec<Past> = unwritten.filter(|l| l.reason != QUICK).chain(log).collect();
+    all.sort_by_key(|l| std::cmp::Reverse(l.begin));
+    all
+}
+
+/// Runs that have to wait because files of theirs are still being written. Half a file now and the whole one later would
+/// count its rows twice.
+#[derive(Default)]
+pub struct Held(HashMap<Option<String>, (i64, BTreeMap<PathBuf, i64>)>);
+
+impl Held {
+    /// The run that should start now.
+    pub fn next(&mut self, m: &Moment) -> Option<Due> {
+        let all = m.due();
+        self.0.retain(|of, _| all.iter().any(|d| d.of == *of));
+        let found = all.into_iter().find(|d| d.is_complete || {
+            let growing = m.files.growing(m.p, d.of.as_deref(), m.now);
+            let (since, files) = self.0.entry(d.of.clone()).or_insert((m.now, BTreeMap::new()));
+            *files = growing.into_iter().map(|f| (f.clone(), files.get(&f).copied().unwrap_or(m.now))).collect();
+            let is_one_file = files.values().any(|first| first + 2 * SETTLED < m.now);
+            files.is_empty() || *since + if is_one_file { GROWS } else { ARRIVE } <= m.now
+        })?;
+        self.0.remove(&found.of);
+        Some(found)
     }
 }
 
@@ -450,12 +507,12 @@ mod tests {
     }
 
     fn moment<R>(p: &Project, log: &[Past], files: &Arrivals, now: i64, f: impl FnOnce(&Moment) -> R) -> R {
-        f(&Moment { p, log, now, start: 0, tried: &HashMap::new(), files, zone: &TimeZone::UTC })
+        f(&Moment { p, log, now, start: 0, files, zone: &TimeZone::UTC })
     }
 
     /// The reason of the run that is due, as the log would have it.
     fn due(p: &Project, runs: &[(&str, &str, i64, bool)], now: i64) -> Option<String> {
-        moment(p, &log(runs), &Arrivals::default(), now, |m| m.due().map(|d| reason(&d.reason, d.load())))
+        moment(p, &log(runs), &Arrivals::default(), now, |m| m.due().first().map(|d| reason(&d.reason, d.load())))
     }
 
     #[test]
@@ -530,12 +587,14 @@ mod tests {
     fn files_count_once_they_are_complete() {
         let p = project(&[("a", Schedule { file: Some((Arrival::Any, 1)), ..Schedule::default() })], None);
         let files = Arrivals::default();
-        let found = |list: &[(&str, u64)], now: i64| files.found(Some("a"), list.iter().map(|(n, size)| (PathBuf::from(n), (*size, 0, 0))).collect(), now * SECOND);
+        let found = |list: &[(&str, u64)], now: i64| files.found(Some("a"), false, list.iter().map(|(n, size)| (PathBuf::from(n), (*size, 0, 0))).collect(), now * SECOND);
         let due = |runs: &[i64], now: i64| {
             let runs: Vec<_> = runs.iter().map(|t| ("x", "a", t * SECOND, true)).collect();
-            moment(&p, &log(&runs), &files, now * SECOND, |m| m.due().map(|d| d.reason))
+            moment(&p, &log(&runs), &files, now * SECOND, |m| m.due().first().map(|d| d.reason.clone()))
         };
         found(&[("/nowhere/1", 5)], 100);
+        // Nobody has ever loaded it, for example because the platform was killed before.
+        assert!(due(&[], 200).is_some());
         assert_eq!(due(&[50], 200), None);
         found(&[("/nowhere/1", 5), ("/nowhere/2", 1)], 300);
         found(&[("/nowhere/1", 5), ("/nowhere/2", 9)], 305);
@@ -548,5 +607,97 @@ mod tests {
         assert_eq!(due(&[50, 340], 500), None);
         found(&[("/nowhere/3", 2)], 510);
         assert!(due(&[50, 340], 540).is_some());
+    }
+
+    /// A folder with a file `daten/a_1.csv` that the area `a` loads.
+    fn folder(name: &str, file: Option<Arrival>, s: Schedule) -> (PathBuf, Project) {
+        let dir = std::env::temp_dir().join(format!("jssdb-start-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (f, text) in [("tabellen/roh.yaml", "tabelle: roh\nbereich: a\nart: rohdaten\ndatei: daten/a_*.csv\nfelder: {x: ganzzahl}\n"), ("bereiche/a.yaml", "bereich: a\n"), ("daten/a_1.csv", "x\n1\n")] {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(f), text).unwrap();
+        }
+        let mut p = Project::read(&dir).unwrap().0;
+        p.areas.get_mut("a").unwrap().schedule = Some(Schedule { file: file.map(|f| (f, 1)), ..s });
+        (dir, p)
+    }
+
+    fn written(path: &Path, at: i64) {
+        std::fs::File::options().append(true).open(path).unwrap().set_modified(UNIX_EPOCH + std::time::Duration::from_micros(at as u64)).unwrap();
+    }
+
+    #[test]
+    fn a_mark_is_not_new_because_others_arrive() {
+        let (dir, p) = folder("mark", Some(Arrival::Mark("daten/fertig.txt".into())), Schedule::default());
+        std::fs::write(dir.join("daten/fertig.txt"), "1").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let run = crate::runs::now();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // The platform starts again while the next delivery is on its way.
+        std::fs::write(dir.join("daten/a_2.csv"), "x\n").unwrap();
+        let files = Arrivals::default();
+        let due = |now| moment(&p, &log(&[("x", "a", run, true)]), &files, now, |m| m.due().len());
+        files.look(&p, crate::runs::now);
+        assert_eq!(due(crate::runs::now() + MINUTE), 0);
+        std::fs::write(dir.join("daten/fertig.txt"), "zwei").unwrap();
+        files.look(&p, crate::runs::now);
+        assert_eq!(due(crate::runs::now() + MINUTE), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_comes_while_somebody_looks_is_found_the_next_time() {
+        let (dir, p) = folder("slow", Some(Arrival::Any), Schedule::default());
+        let files = Arrivals::default();
+        files.look(&p, || 100 * MINUTE);
+        std::fs::write(dir.join("daten/a_2.csv"), "x\n2\n").unwrap();
+        // The folder takes long, and a run began at minute 105. The time counts when the answer is there.
+        let clock = std::cell::Cell::new(104 * MINUTE);
+        files.look(&p, || { clock.set(106 * MINUTE); clock.get() });
+        let due = moment(&p, &log(&[("x", "a", 105 * MINUTE, true)]), &files, 110 * MINUTE, |m| m.due().len());
+        assert_eq!(due, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_clock_and_further_tries_wait_for_files_that_grow() {
+        let every = Schedule { every: Some(1), again: Some(Again { most: 3, minutes: 1 }), ..Schedule::default() };
+        for (name, s, good) in [("clock", every.clone(), true), ("again", Schedule { every: None, ..every }, false)] {
+            let (dir, p) = folder(name, Some(Arrival::Any), s);
+            let (one, two) = (dir.join("daten/a_1.csv"), dir.join("daten/a_2.csv"));
+            let begin = 1_000_000 * MINUTE;
+            let runs = log(&[(CLOCK, "a", begin, good)]);
+            let (files, mut held) = (Arrivals::default(), Held::default());
+            let mut next = |seconds: i64| moment(&p, &runs, &files, begin + 3 * MINUTE + seconds * SECOND, |m| held.next(m).is_some());
+            written(&one, begin - MINUTE);
+            written(&two_of(&two), begin + 3 * MINUTE);
+            assert!(!next(0) && !next(29), "{name}");
+            written(&two, begin + 4 * MINUTE);
+            assert!(!next(61) && next(91), "{name}");
+            // One that grows all the time holds them for an hour, many small ones for some minutes.
+            let mut until = |path: &dyn Fn(i64) -> PathBuf| (0..).map(|n| n * 20).find(|n| {
+                let f = path(*n);
+                written(&two_of(&f), begin + 3 * MINUTE + n * SECOND);
+                next(*n)
+            }).unwrap();
+            assert_eq!(until(&|_| two.clone()), 3600, "{name}");
+            assert_eq!(until(&|n| dir.join(format!("daten/a_{n}.csv"))), 300, "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Create the file if it is not there.
+    fn two_of(path: &Path) -> PathBuf {
+        std::fs::File::options().append(true).create(true).open(path).unwrap();
+        path.into()
+    }
+
+    #[test]
+    fn a_failure_that_nobody_could_write_down_is_tried_again() {
+        let p = project(&[("a", Schedule { file: Some((Arrival::Any, 1)), again: Some(Again { most: 3, minutes: 5 }), ..Schedule::default() })], None);
+        let unwritten = log(&[("Wiederholung 1 von 3", "a", HOUR, false)]);
+        let all = with_unwritten(log(&[("x", "a", MINUTE, true)]).into_iter(), unwritten.into_iter());
+        let due = |now| moment(&p, &all, &Arrivals::default(), now, |m| m.due().first().map(|d| d.reason.clone()));
+        assert_eq!((due(HOUR + 5 * MINUTE), due(HOUR + 6 * MINUTE).unwrap().as_str()), (None, "Wiederholung 2 von 3"));
     }
 }
