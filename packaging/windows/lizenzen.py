@@ -17,6 +17,11 @@ HERE = Path(__file__).resolve().parent
 SAME = {"cranelift-assembler-x64": "cranelift-codegen", "cranelift-bitset": "cranelift-codegen",
         "wasmtime-internal-core": "cranelift-codegen", "wasmtime-internal-jit-icache-coherence": "cranelift-codegen",
         "profiling": "wgpu", "spirv": "wgpu"}
+# Zstandard comes under BSD or GPL 2, whichever one likes. JSSDB takes BSD, so the text of the GPL stays out.
+NOT_TAKEN = {"zstd-sys": "COPYING"}
+# What is no crate: data of others that are compiled into the program. Name, license, file in packaging/lizenzen.
+DATA = [("Liste häufiger Passwörter aus SecLists", "MIT", "SecLists.txt"),
+        ("Aufbau der Systemtabellen von PostgreSQL 16", "PostgreSQL", "PostgreSQL.txt")]
 
 
 def cargo(*args):
@@ -29,6 +34,17 @@ def files(folder):
              and p.suffix.lower() in ("", ".txt", ".md", ".mit", ".apache", ".bsd", ".apache-2.0", ".html")]
     skip = ("test", "tests", "fuzz", "examples", "benches")
     return [p for p in found if not set(p.relative_to(folder).parts[:-1]) & set(skip)]
+
+
+def taken(name, folder):
+    """The same without the license that JSSDB does not choose. Fails if that is gone, because the choice may be, too."""
+    found = files(folder)
+    if other := NOT_TAKEN.get(name):
+        rest = [f for f in found if f.name != other]
+        if len(rest) == len(found):
+            sys.exit(f"{name} has no file {other} any more: look at its licenses again")
+        return rest
+    return found
 
 
 def libraries(target):
@@ -57,6 +73,8 @@ def bill(target, commit):
     rust = subprocess.run(["rustc", "--version"], check=True, capture_output=True, text=True).stdout.split()[1]
     parts.append({"type": "library", "bom-ref": "rust-std", "name": "rust-std", "version": rust,
                   "licenses": [{"expression": "MIT OR Apache-2.0"}]})
+    for name, license, _ in DATA:
+        parts.append({"type": "data", "bom-ref": name, "name": name, "licenses": [{"expression": license}]})
     if "windows" in target:
         for name, package in (("mingw-w64", "mingw-w64-x86-64-dev"), ("libgcc", "gcc-mingw-w64-base")):
             version = subprocess.run(["dpkg-query", "-W", "-f", "${Version}", package], check=True, capture_output=True, text=True).stdout
@@ -77,13 +95,15 @@ def main():
     if sys.argv[2:3] == ["--liste"]:
         return bill(target, sys.argv[3])
     used, packages = libraries(target)
-    folders = {name: Path(packages[name, version]["manifest_path"]).parent for name, version in used}
+    # Some crates are there in two versions, and each has its own texts.
+    folders = {key: Path(packages[key]["manifest_path"]).parent for key in sorted(used)}
+    names = {name: folder for (name, _), folder in folders.items()}
     texts, missing = {}, []   # text -> packages, so that equal texts appear once
     for key in sorted(used):
         p = packages[key]
         label = f"{p['name']} {p['version']} ({p['license'] or 'siehe Text'})"
-        found = files(folders[p["name"]])
-        if not found and (other := folders.get(SAME.get(p["name"]))):
+        found = taken(p["name"], folders[key])
+        if not found and (other := names.get(SAME.get(p["name"]))):
             found = [f for f in files(other) if "MIT" not in f.name]
         if not found:
             missing.append(f"{label}  {p['repository']}")
@@ -100,11 +120,14 @@ def main():
                  ("Laufzeit von mingw-w64 und winpthreads", Path("/usr/share/doc/mingw-w64-x86-64-dev/copyright")),
                  ("Laufzeit von GCC (libgcc), mit der GCC Runtime Library Exception", Path("/usr/share/doc/gcc-mingw-w64-base/copyright"))]
     out = ["Software anderer in JSSDB", "",
-           f"{'jssdb.exe' if 'windows' in target else 'jssdb'} enthält die folgenden Bibliotheken. Jede behält ihre eigene Lizenz.", ""]
+           f"{'jssdb.exe' if 'windows' in target else 'jssdb'} enthält die folgenden Bibliotheken und Daten. Alle behalten ihre eigene Lizenz.", ""]
     out += [f"- {packages[k]['name']} {packages[k]['version']}: {packages[k]['license'] or 'siehe Text'}" for k in sorted(used)]
     out += [f"- {name}" for name, _ in toolchain]
+    out += [f"- {name}: {license}" for name, license, _ in DATA]
     for text, names in texts.items():
         out += ["", "=" * 78, *dict.fromkeys(names), "-" * 78, text]
+    for name, _, file in DATA:
+        out += ["", "=" * 78, name, "-" * 78, (HERE.parent / "lizenzen" / file).read_text(encoding="utf-8").strip()]
     for name, path in toolchain:
         text = path.read_text(encoding="utf-8")
         if path.suffix == ".html":
