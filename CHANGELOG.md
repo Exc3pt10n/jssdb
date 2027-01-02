@@ -74,6 +74,7 @@ Noch in Arbeit.
 - `vorschlag` fragt bei jeder Spalte nach, deren Zahlen sich auf zwei Arten lesen lassen, und nennt Spalten mit dem anderen Dezimalzeichen.
 - `vorschlag` bei Monaten nebeneinander: Eine Spalte mit deren Summe zählte in jedem Monat mit. Sie bleibt jetzt weg. Andere Zahlen daneben, etwa ein Budget, zählen über die Monate nur einmal. Bestehende Modelle ändern sich nicht: Seht nach, ob dort eine solche Spalte summiert wird.
 - Fehlt eine Tabelle mit Rohdaten, etwa nach einem Schaden, und die früheren Lieferungen sind nicht mehr da, bricht der Lauf ab. Vorher wurden die Berichte ohne Meldung kleiner.
+- Kopien aus Datenbanken mit mehr als 4 Millionen Zeilen: Tauschten zwei Zeilen dort ihre Werte, konnte der Lauf „unverändert“ melden. Solche Kopien werden nach dem Update einmal neu geschrieben.
 - Zahlen mit mehr als 15 Ziffern aus OData, REST, Kafka und MQTT verloren die letzten Stellen. Schon geladene berichtigt `--tabelle NAME`, wo die Quelle alles noch einmal liefert.
 
 ## 0.2.0
