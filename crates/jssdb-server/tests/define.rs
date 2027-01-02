@@ -4,8 +4,10 @@ mod disk;
 
 use common::Client;
 use disk::{SOON, assert_error, disk, start, start_with, vectorized};
+use jssdb_execution::{Backend, VectorOptions};
 use jssdb_persist::{Dir, Store};
 use jssdb_server::{Options, Runner, ServerHandle, Writes, serve_writes};
+use jssdb_types::Value;
 use std::io;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,16 +72,39 @@ fn many_rows_are_stored_like_few() {
     for (a, b) in [("whole", "parts"), ("added", "parts"), ("parts", "whole")] {
         assert_eq!(c.sql(&format!("SELECT count(*) AS n FROM (SELECT * FROM {a} EXCEPT ALL SELECT * FROM {b}) x"))[1], "ROW 0");
     }
-    // The order of a query that has one stays.
-    assert_eq!(c.sql("CREATE TABLE sorted AS SELECT i, k FROM big ORDER BY k DESC, i"), ["DONE 200000 created"]);
     assert_error(&c.sql("CREATE TABLE bad AS SELECT 1 / (i - 150000) AS a FROM big"), "execution integer division by zero");
     assert_error(&c.sql("SELECT * FROM bad"), "sql");
-    drop(c);
-    s.shutdown();
-    let store = disk.store();
-    let sorted = store.database().table("sorted").unwrap();
-    let row = |r| sorted.columns().iter().map(|c| c.get(r).to_string()).collect::<Vec<_>>();
-    assert_eq!([row(0), row(1), row(199_999)], [["96", "96"], ["193", "96"], ["199917", "0"]]);
+}
+
+/// Also with several threads, and if the rows do not fit into memory.
+#[test]
+fn many_rows_keep_the_order_of_their_query() {
+    let mut want: Vec<(i64, i64)> = (0..200_000).map(|i| (i, i % 97)).collect();
+    want.sort_by_key(|(i, k)| (-k, *i));
+    for room in [usize::MAX, 0] {
+        for threads in [1, 4] {
+            let disk = disk();
+            let mut w = disk::writes(&disk, vectorized());
+            w.store.set_room(room);
+            let options = Options { backend: Backend::Vectorized(VectorOptions::default().with_threads(threads)), ..Options::default() };
+            let s = serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), w, options, vectorized()).unwrap();
+            let mut c = Client::new(&s);
+            let sorted = "SELECT i, k, 'text ' || CAST(i AS VARCHAR) AS s FROM big ORDER BY k DESC, i";
+            assert_eq!(c.sql(&format!("CREATE TABLE made AS {sorted}")), ["DONE 200000 created"]);
+            assert_eq!(c.sql("CREATE TABLE added (i BIGINT, k BIGINT, s TEXT)"), ["DONE 0 created"]);
+            assert_eq!(c.sql(&format!("INSERT INTO added {sorted}")), ["DONE 200000 inserted"]);
+            drop(c);
+            s.shutdown();
+            let store = disk.store();
+            for name in ["made", "added"] {
+                let t = store.database().table(name).unwrap();
+                t.load().unwrap();
+                let row = |r| [0, 1, 2].map(|c: usize| t.columns()[c].get(r));
+                let is = |r, (i, k): (i64, i64)| row(r) == [Value::Int64(i), Value::Int64(k), Value::Utf8(format!("text {i}"))];
+                assert!(t.rows() == want.len() && want.iter().enumerate().all(|(r, w)| is(r, *w)), "{name}, {threads} threads, room {room}");
+            }
+        }
+    }
 }
 
 #[test]
