@@ -458,6 +458,11 @@ impl Checker<'_> {
             Ok(d) => d,
             Err(e) => return self.sql_problem(file, &e),
         };
+        // A table stays as it is until its data change, and the result of a run must not depend on when it was.
+        if crate::database::reads_clock(sql, &db) {
+            self.problem(file, 1, format!("die Umrechnung fragt nach der aktuellen Zeit, aber die Tabelle '{name}' wird nur neu berechnet, wenn sich Daten ändern. \
+                Lass die Zeit hier weg und grenze im Bericht ein, mit 'filter' und 'zeitraum' oder einem 'stichtag'"));
+        }
         let raw: Vec<_> = found.tables.iter().filter(|t| self.p.tables.get(*t).is_some_and(|t| t.kind == Kind::Raw)).collect();
         if raw.len() > 1 {
             let names: Vec<_> = raw.iter().map(|r| r.as_str()).collect();
@@ -621,6 +626,9 @@ impl Checker<'_> {
             Ok(found) => found,
             Err((line, m)) => return self.problem(own, line, format!("SQL: {m}")),
         };
+        if crate::database::reads_clock(&sql, &db) {
+            self.problem(own, 1, format!("die Sicht fragt nach der aktuellen Zeit. Nimm ':{DAY}', das ist heute oder der Tag, den der Leser wählt"));
+        }
         for (name, _, ty) in &wanted {
             match found.iter().find(|f| f.name == *name) {
                 None => self.problem(own, 1, format!("die Abfrage liefert '{name}' nicht, das die Sicht nennt")),

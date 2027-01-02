@@ -31,6 +31,10 @@ Noch in Arbeit.
 - SQL: `STDDEV` und `VARIANCE` geben Standardabweichung und Varianz, `SQRT(x)` die Wurzel. `STRING_AGG(x, ', ' ORDER BY y)` schreibt alle Werte einer Gruppe in einen Text.
 - SQL: Fensterfunktionen mit Rahmen, etwa ein gleitender Durchschnitt über sieben Tage. Dazu `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `NTILE`, `PERCENT_RANK` und `CUME_DIST`, ein Ersatzwert bei `LAG` und `LEAD`, benannte Fenster mit `WINDOW` und `QUALIFY`, um danach zu filtern.
 - SQL: `UPDATE ... FROM` und `DELETE ... USING` ändern und löschen Zeilen anhand anderer Tabellen, `MERGE` ändert, löscht und ergänzt in einem Schritt. Passen mehrere Zeilen mit verschiedenen Werten zu einer, bricht die Anweisung ab, statt eine davon zu nehmen.
+- SQL: viele Funktionen für den Alltag. Für Zahlen unter anderem `ABS`, `MOD` oder `%`, `FLOOR`, `CEIL`, `GREATEST` und `LEAST`, für Texte `TRIM`, `REPLACE`, `LEFT`, `RIGHT`, `LENGTH`, `POSITION`, `SPLIT_PART` und `CONCAT_WS`, für Daten `CURRENT_DATE`, `NOW()`, `YEAR(d)`, Kalenderwoche, Quartal, `LAST_DAY` und `INTERVAL 1 MONTH` auch bei Spalten. `CURRENT_DATE` ist der Tag in UTC.
+- SQL: `JOIN ... USING (spalte)`, `SELECT` ohne `FROM` und `DISTINCT ON (kunde)`, das zu jedem Kunden nur die erste Zeile nimmt, etwa den neuesten Auftrag.
+- SQL: Zwischensummen und Gesamtsumme in einer Abfrage mit `GROUP BY ROLLUP (jahr, monat)`, `CUBE` und `GROUPING SETS`. `GROUPING(monat)` sagt, welche Zeile eine Zwischensumme ist.
+- SQL: `PIVOT` macht aus Werten Spalten, etwa je Jahr eine, `UNPIVOT` macht aus Spalten wieder Zeilen.
 - Filter „alle außer“: in Berichten mit `region: {ausser: [Nord]}`, im Browser mit „alle außer angekreuzten“. Neue Werte erscheinen damit von selbst.
 - Fünf Farbvarianten für alle Seiten, hell und dunkel: `aussehen.yaml` mit `farben: gruen`, `violett`, `orange`, `kontrast` oder `blau` wie bisher.
 - Planungen lassen sich mit `aktiv: nein` abschalten, ohne etwas zu löschen.

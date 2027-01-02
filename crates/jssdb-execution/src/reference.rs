@@ -207,6 +207,7 @@ fn eval(e: &Expr, row: &Row) -> Result<Value> {
         },
         Expr::Text(f, a) => f.apply(&eval(a, row)?),
         Expr::Long(f, args) => f.apply(&args.iter().map(|a| eval(a, row)).collect::<Result<Vec<_>>>()?)?,
+        Expr::Call(f, args) => f.apply(&args.iter().map(|a| eval(a, row)).collect::<Result<Vec<_>>>()?)?,
         Expr::Zone(z, a) => match eval(a, row)? {
             Value::Int64(t) => Value::Int64(z.of(t)),
             _ => Value::Null,

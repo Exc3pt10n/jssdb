@@ -9,7 +9,7 @@ use crate::change::One;
 use crate::compile::{compile, compile_values};
 use crate::insert::Constants;
 use crate::lexer::lex;
-use crate::parser::{Ast, Constraint, Demand, Kind, clip, parse_check, parse_select};
+use crate::parser::{Ast, Constraint, Demand, Kind, clip, clock_in, parse_check, parse_select};
 use crate::types::Type;
 use crate::{Content, Failure, Res, schema_of, semantic, unsupported};
 use jssdb_jqir::{Catalog, ValidatedPlan, validate};
@@ -98,6 +98,9 @@ pub(crate) fn add_constraints(
             }
             Demand::Check(at, sql) => {
                 compile_check(&sql, fields).map_err(|(_, kind, m)| (at, kind, m))?;
+                if parse_check(&sql).is_ok_and(|a| clock_in(&a).is_some()) {
+                    return unsupported(at, "the current time in CHECK, since rows that fulfil it now might not do so later");
+                }
                 rules.checks.push(Check { name: name.clone(), sql });
             }
             Demand::Foreign { columns, table: (at, target), to } => {
@@ -192,6 +195,9 @@ pub(crate) fn compile_defaults(defaults: Vec<(Ast, Type)>, catalog: &dyn Catalog
     for (a, ty) in defaults {
         if a.has_subquery {
             return unsupported(a.pos, "subqueries in DEFAULT");
+        }
+        if let Some(at) = clock_in(&a) {
+            return unsupported(at, "the current time in DEFAULT, which is one value for all rows; write it in INSERT");
         }
         row.push(a);
         types.push(ty);

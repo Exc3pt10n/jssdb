@@ -1693,6 +1693,9 @@ fn wrong_lines_are_set_aside_and_rules_are_kept() {
     f.change("p/tabellen/absatz.yaml", "menge >= 0", "mege >= 0");
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
     assert!(e.contains("tabellen/absatz.yaml:10: die Regel 'menge_positiv' geht nicht: SQL: "), "{e}");
+    f.change("p/umrechnungen/absatz.sql", "\"menge\"", "\"menge\" + 0 * YEAR(CURRENT_DATE)");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("umrechnungen/absatz.sql:1: die Umrechnung fragt nach der aktuellen Zeit, aber die Tabelle 'absatz'"), "{e}");
 }
 
 /// A workbook as people keep it: a title, an empty line, dates and sums of formulas.

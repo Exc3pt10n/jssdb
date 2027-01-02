@@ -1,6 +1,6 @@
-use crate::parser::{Ast, Directions, Distance, Edge, Func, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
+use crate::parser::{Ast, BEFORE, Calendar, Directions, Distance, Edge, Func, Function, HERE, Input, Item, Join, Kind, Pivot, Recursive, Select, Source, Unpivot, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, LongFn, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, Share, SortKey, WindowFunc, Windowed, ZoneFn, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CallFn, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, LongFn, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, Share, SortKey, TextFn, WindowFunc, Windowed, ZoneFn, build};
 use crate::lexer::lex;
 use crate::params::Inferred;
 use crate::types::{Step, Type, Unit};
@@ -31,7 +31,7 @@ pub fn compile(select: &Select, catalog: &dyn Catalog) -> Res<Query> {
     let mut c = Compiler::new(catalog);
     let r = c.select(select, None)?;
     let meanings = r.columns.iter().map(|(_, t)| t.meaning()).collect();
-    Ok(Query { plan: c.plan(r.node), hidden: r.hidden, meanings })
+    Ok(Query { plan: c.plan(r.node), hidden: r.hidden, meanings, clock: false })
 }
 
 /// A query whose first columns have the given types, for a table that gets its rows. Its order stays.
@@ -74,7 +74,7 @@ pub fn compile_rows(at: usize, select: &Select, types: &[Type], catalog: &dyn Ca
 /// Constant expressions of the given types, each with its size.
 pub fn compile_values(rows: &[(usize, Vec<Ast>)], types: &[Type], catalog: &dyn Catalog) -> Res<Vec<Vec<(Expr, usize)>>> {
     let mut c = Compiler::new(catalog);
-    let scope = Scope { tables: vec![], columns: vec![], parent: None };
+    let scope = Scope { tables: vec![], columns: vec![], merged: vec![], parent: None };
     let mut out = Vec::new();
     for (at, row) in rows {
         if row.len() != types.len() {
@@ -110,9 +110,25 @@ struct Column {
     at: usize,
 }
 
+/// Columns that USING has made one.
+struct Merged {
+    /// The source behind which USING stands.
+    source: usize,
+    name: String,
+    /// The value is the first of these columns that is not NULL.
+    value: Vec<usize>,
+    /// The same for the sources before.
+    before: Vec<usize>,
+    here: usize,
+    /// All columns that the name no longer stands for alone.
+    parts: Vec<usize>,
+}
+
 struct Scope<'p> {
     tables: Vec<Option<String>>,
     columns: Vec<Column>,
+    /// Later ones can contain earlier ones.
+    merged: Vec<Merged>,
     /// Of the query around a subquery, whose rows the subquery's WHERE may refer to.
     parent: Option<&'p Scope<'p>>,
 }
@@ -210,6 +226,8 @@ struct Compiler<'a> {
     values: HashMap<usize, Bound>,
     /// What SELECT has named, while QUALIFY is bound.
     aliases: Vec<(String, Bound)>,
+    /// The keys of GROUP BY that are names, and which of the different keys they are.
+    key_names: Vec<(String, usize)>,
     recursions: Vec<Recursion>,
     /// Table and columns of recursive definitions, by number.
     computed: HashMap<usize, (String, Vec<(String, Type)>)>,
@@ -228,7 +246,7 @@ fn node_weight(n: &Node) -> usize {
             Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => expr(a),
             Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => expr(a) + expr(b),
             Expr::If(c, a, b) => expr(c) + expr(a) + expr(b),
-            Expr::Long(_, args) => args.iter().map(expr).sum(),
+            Expr::Long(_, args) | Expr::Call(_, args) => args.iter().map(expr).sum(),
         }
     }
     let named = |es: &[(String, Expr)]| es.iter().map(|(n, e)| 1 + n.len() / 64 + expr(e)).sum::<usize>();
@@ -311,17 +329,23 @@ fn windows<'a>(a: &'a Ast, out: &mut Vec<(usize, &'a Window)>) {
     a.kind.children().into_iter().for_each(|c| windows(c, out));
 }
 
+/// A column as an item of SELECT.
+fn selected(a: &Ast) -> Item {
+    let Kind::Column { name, .. } = &a.kind else { unreachable!("only columns") };
+    Item::Expr { ast: a.clone(), alias: None, name: name.clone() }
+}
+
 fn is_grouped(s: &Select) -> bool {
     let in_items = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_aggregate);
     let filter = s.qualify.as_ref().is_some_and(|a| a.has_aggregate);
-    !s.group.is_empty() || s.having.is_some() || filter || s.items.iter().any(in_items) || s.order.iter().any(|o| o.ast.has_aggregate)
+    !s.group.is_empty() || s.sets.is_some() || s.having.is_some() || filter || s.items.iter().any(in_items) || s.last().any(|a| a.has_aggregate)
 }
 
 /// Whether all but SELECT, FROM and WHERE is missing, apart from grouping. DISTINCT does not
 /// count, since it changes neither what EXISTS and IN find nor a single row.
 fn is_plain(s: &Select) -> bool {
     let window = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_window);
-    !s.items.iter().any(window) && s.group.is_empty() && s.having.is_none() && s.qualify.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
+    !s.items.iter().any(window) && s.on.is_empty() && s.group.is_empty() && s.sets.is_none() && s.having.is_none() && s.qualify.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
 }
 
 fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
@@ -341,6 +365,7 @@ fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
         Expr::DatePart(p, a) => Expr::DatePart(p, g(a)),
         Expr::Zone(z, a) => Expr::Zone(z, g(a)),
         Expr::Long(w, args) => Expr::Long(w, args.into_iter().map(|a| replace_columns(a, f)).collect()),
+        Expr::Call(c, args) => Expr::Call(c, args.into_iter().map(|a| replace_columns(a, f)).collect()),
         Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
         Expr::ToText(m, a) => Expr::ToText(m, g(a)),
         Expr::FromText(r, a) => Expr::FromText(r, g(a)),
@@ -577,7 +602,7 @@ fn late_key(conditions: &[Condition], source: usize, placed: &BTreeSet<usize>) -
 /// The sources that an expression refers to. Unknown names are reported when it is bound.
 fn sources(a: &Ast, scope: &Scope, tables: usize) -> BTreeSet<usize> {
     let mut found = BTreeSet::new();
-    for_each_column(a, &mut |t, n| found.extend(scope.resolve(a.pos, t, n, tables).ok().map(|c| c.source)));
+    for_each_column(a, &mut |t, n| found.extend(scope.resolve(a.pos, t, n, tables).unwrap_or_default().into_iter().map(|i| scope.columns[i].source)));
     found
 }
 
@@ -612,10 +637,10 @@ impl Scope<'_> {
     fn sides(&self, a: &Ast) -> (bool, bool) {
         let (mut own, mut outer) = (false, false);
         for_each_column(a, &mut |t, n| {
-            if self.matches(t, n, self.tables.len()).next().is_some() {
+            if self.has(t, n, self.tables.len()) {
                 own = true;
             } else {
-                outer |= self.parent.is_some_and(|p| p.matches(t, n, p.tables.len()).next().is_some());
+                outer |= self.parent.is_some_and(|p| p.has(t, n, p.tables.len()));
             }
         });
         (own, outer)
@@ -630,16 +655,78 @@ impl Scope<'_> {
         (0..self.columns.len()).filter(move |i| hit(&self.columns[*i]))
     }
 
-    fn resolve(&self, at: usize, table: Option<&str>, name: &str, tables: usize) -> Res<&Column> {
-        let mut hits = self.matches(table, name, tables);
+    /// Those of the first `tables` sources that no later one contains.
+    fn merges(&self, tables: usize) -> Vec<&Merged> {
+        let mut found: Vec<&Merged> = Vec::new();
+        for m in self.merged.iter().rev().filter(|m| m.source < tables) {
+            if !found.iter().any(|f| f.parts.contains(&m.here)) {
+                found.push(m);
+            }
+        }
+        found
+    }
+
+    /// What a name can stand for. Each time it is the first of some columns that is not NULL, and mostly there is only one.
+    fn meanings(&self, table: Option<&str>, name: &str, tables: usize) -> Vec<Vec<usize>> {
+        let of = |m: &&Merged| m.name == name;
+        if let Some(side @ (BEFORE | HERE)) = table {
+            let m = self.merged.iter().filter(|m| m.source + 1 == tables).find(of);
+            return m.map(|m| if side == HERE { vec![m.here] } else { m.before.clone() }).into_iter().collect();
+        }
+        let merges = if table.is_none() && !self.merged.is_empty() { self.merges(tables) } else { vec![] };
+        let single = self.matches(table, name, tables).filter(|i| !merges.iter().any(|m| m.parts.contains(i))).map(|i| vec![i]);
+        merges.iter().copied().filter(of).map(|m| m.value.clone()).chain(single).collect()
+    }
+
+    fn has(&self, table: Option<&str>, name: &str, tables: usize) -> bool {
+        self.matches(table, name, tables).next().is_some()
+    }
+
+    /// Make one column of each pair that USING names.
+    fn merge(&mut self, s: &Select) -> Res<()> {
+        for (source, src) in s.from.iter().enumerate().filter(|(_, src)| !src.using.is_empty()) {
+            let first = (0..source).rev().find(|i| s.from[*i].apart).unwrap_or(0);
+            let mut new = Vec::new();
+            for (pos, name) in &src.using {
+                let lacks = |which: &str| semantic(*pos, format!("USING needs a column '{}' {which}", clip(name)));
+                let Some(here) = self.matches(None, name, source + 1).find(|i| self.columns[*i].source == source) else {
+                    return lacks("in the table behind JOIN, too");
+                };
+                let mut before = self.meanings(None, name, source);
+                before.retain(|m| self.columns[m[0]].source >= first);
+                let before = match before.len() {
+                    0 => return lacks("in a table before JOIN, too"),
+                    1 => before.remove(0),
+                    _ => return semantic(*pos, format!("column '{}' is ambiguous in the tables before JOIN; write ON", clip(name))),
+                };
+                let value = match src.join {
+                    Join::Inner | Join::Left => before.clone(),
+                    Join::Right => vec![here],
+                    Join::Full => before.iter().copied().chain([here]).collect(),
+                };
+                let within = self.merges(source).into_iter().find(|m| m.name == *name && m.value == before);
+                let parts = within.map_or(before.clone(), |m| m.parts.clone()).into_iter().chain([here]).collect();
+                new.push(Merged { source, name: name.clone(), value, before, here, parts });
+            }
+            for m in new {
+                m.before.iter().chain([&m.here]).for_each(|i| self.columns[*i].used = true);
+                self.merged.push(m);
+            }
+        }
+        Ok(())
+    }
+
+    /// The columns that the name stands for, see `meanings`.
+    fn resolve(&self, at: usize, table: Option<&str>, name: &str, tables: usize) -> Res<Vec<usize>> {
+        let mut hits = self.meanings(table, name, tables).into_iter();
         match (hits.next(), hits.next()) {
-            (Some(i), None) => Ok(&self.columns[i]),
+            (Some(found), None) => Ok(found),
             (Some(_), Some(_)) => {
                 semantic(at, format!("column {} is ambiguous; qualify it", show(table, name)))
             }
             _ => {
                 let mut around = std::iter::successors(self.parent, |p| p.parent);
-                if around.any(|p| p.matches(table, name, p.tables.len()).next().is_some()) {
+                if around.any(|p| p.has(table, name, p.tables.len())) {
                     let m = "of an outer query; only WHERE may refer to it, and only one level up";
                     return unsupported(at, format!("here the column {} {m}", show(table, name)));
                 }
@@ -652,7 +739,7 @@ impl Scope<'_> {
 impl<'a> Compiler<'a> {
     fn new(catalog: &'a dyn Catalog) -> Compiler<'a> {
         Compiler {
-            catalog, work: 0, values: HashMap::new(), aliases: vec![], recursions: vec![], computed: HashMap::new(),
+            catalog, work: 0, values: HashMap::new(), aliases: vec![], key_names: vec![], recursions: vec![], computed: HashMap::new(),
             views: HashMap::new(), open_views: vec![],
         }
     }
@@ -667,11 +754,12 @@ impl Compiler<'_> {
     /// FROM and WHERE. Returns also the parts of WHERE that refer to the query around this one.
     /// The rows have the columns that SELECT names only if `selected`.
     fn rows<'s, 'p>(&mut self, s: &'s Select, parent: Option<&'p Scope<'p>>, selected: bool) -> Res<(Rows, Scope<'p>, Vec<&'s Ast>)> {
-        let mut scope = Scope { tables: vec![], columns: vec![], parent };
+        let mut scope = Scope { tables: vec![], columns: vec![], merged: vec![], parent };
         let mut inputs = Vec::new();
         for src in &s.from {
             inputs.push(self.open(src, &mut scope)?);
         }
+        scope.merge(s)?;
         self.mark_used(s, &mut scope, selected)?;
         let (rows, correlated) = self.join(s, inputs, &mut scope)?;
         Ok((rows, scope, correlated))
@@ -848,18 +936,21 @@ impl Compiler<'_> {
         let all = s.from.len();
 
         let grouped = is_grouped(s);
-        let mut keys = Vec::new();
+        let (mut keys, mut places) = (Vec::new(), Vec::new());
         for g in &s.group {
             let k = self.group_key(g, s, scope)?;
             self.spend(g.pos, k.size + keys.len() / 8)?;
-            if !keys.iter().any(|x: &Bound| same(&x.expr, &k.expr)) {
+            places.push(keys.iter().position(|x: &Bound| same(&x.expr, &k.expr)).unwrap_or(keys.len()));
+            if places.last() == Some(&keys.len()) {
                 keys.push(k);
             }
         }
+        // The same expression can stand in the text several times.
+        let sets: Option<Vec<BTreeSet<usize>>> = s.sets.as_ref().map(|all| all.iter().map(|set| set.iter().map(|i| places[*i]).collect()).collect());
         // Subqueries used as values are joined to the rows, or to the groups if there are any.
         let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
         let mut found = Vec::new();
-        items.chain(&s.having).chain(s.qualify.as_deref()).chain(s.order.iter().map(|o| &o.ast)).for_each(|a| subqueries(a, &mut found));
+        items.chain(&s.having).chain(s.qualify.as_deref()).chain(s.last()).for_each(|a| subqueries(a, &mut found));
         only_values(&mut found);
         let mut late = Vec::new();
         if grouped {
@@ -872,6 +963,8 @@ impl Compiler<'_> {
             }
         }
         let mut aggs = Vec::new();
+        let named = s.group.iter().zip(&places).filter_map(|(g, i)| if let Kind::Column { table: None, name } = &g.kind { Some((name.clone(), *i)) } else { None });
+        self.key_names = named.collect();
         let mut ctx = if grouped {
             Context::Groups { scope, keys: &keys, aggs: &mut aggs }
         } else {
@@ -879,7 +972,7 @@ impl Compiler<'_> {
         };
         let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
         let mut calls = Vec::new();
-        items.chain(s.qualify.as_deref()).chain(s.order.iter().map(|o| &o.ast)).for_each(|a| windows(a, &mut calls));
+        items.chain(s.qualify.as_deref()).chain(s.last()).for_each(|a| windows(a, &mut calls));
         let mut over = Vec::new();
         for (pos, w) in &calls {
             let value = self.window(*pos, w, &mut ctx, &mut over)?;
@@ -903,9 +996,10 @@ impl Compiler<'_> {
             self.aliases.clear();
             qualify = bound?;
         }
+        let on = s.on.iter().map(|a| self.order_key(a, "DISTINCT ON", visible, &mut outputs, &mut ctx)).collect::<Res<Vec<_>>>()?;
         let mut sort = Vec::new();
         for o in &s.order {
-            let column = self.order_key(o, visible, &mut outputs, &mut ctx)?;
+            let column = self.order_key(&o.ast, "ORDER BY", visible, &mut outputs, &mut ctx)?;
             if s.distinct && column >= visible {
                 return semantic(o.ast.pos, "with SELECT DISTINCT, ORDER BY can only use what is selected");
             }
@@ -917,13 +1011,14 @@ impl Compiler<'_> {
         });
 
         // Groups differ in their keys, so rows that contain all of them are distinct already.
-        let repeats = !grouped || (0..keys.len()).any(|i| !outputs.iter().any(|o| o.bound.expr == build::col(i)));
+        let repeats = !grouped || sets.is_some() || (0..keys.len()).any(|i| !outputs.iter().any(|o| o.bound.expr == build::col(i)));
         if grouped {
             if keys.is_empty() && aggs.is_empty() {
                 aggs.push((Func::Plain(AggFunc::Count), vec![], Type::Int64));
             }
+            let sets = sets.unwrap_or_else(|| vec![(0..keys.len()).collect()]);
             let names = (0..keys.len()).map(|i| format!("k{i}")).chain((0..aggs.len()).map(|i| format!("a{i}"))).collect();
-            rows = Rows { node: self.grouping(s, keys, aggs, scope, rows.node)?, names };
+            rows = Rows { node: self.sets(s, sets, keys, aggs, scope, rows.node)?, names };
             let width = rows.names.len();
             for l in late {
                 rows = rows.with(l).0;
@@ -955,6 +1050,12 @@ impl Compiler<'_> {
             Node::Project { exprs: exprs.collect(), input: node.into() }
         };
         let hidden = columns.len() - visible;
+        if !on.is_empty() {
+            let names: Vec<_> = columns.iter().map(|(n, _)| n.clone()).collect();
+            let number = Windowed { name: unused(&names, 1).remove(0), func: WindowFunc::RowNumber, arg: None };
+            let first = build::cmp(CmpOp::Eq, build::col(names.len()), build::int(1));
+            node = Node::Project { exprs: columns_in_order(names), input: node.window(&on, sort.clone(), vec![number]).filter(first).into() };
+        }
         // With no keys the sort orders by all columns, which makes LIMIT deterministic.
         if !sort.is_empty() || s.limit.is_some() || s.offset > 0 {
             node = Node::Sort { keys: sort, input: node.into() };
@@ -1060,6 +1161,43 @@ impl Compiler<'_> {
                 add(call, arg, ty)
             }),
         }
+    }
+
+    /// Group `input` by each set of keys and put the results one below the other. Keys that are not in the set are NULL.
+    fn sets(&mut self, s: &Select, sets: Vec<BTreeSet<usize>>, keys: Vec<Bound>, aggs: Vec<Agg>, scope: &Scope, input: Node) -> Res<Node> {
+        let grouping = |a: &Agg| a.0 == Func::Grouping;
+        if let [only] = &sets[..] && only.len() == keys.len() && !aggs.iter().any(grouping) {
+            return self.grouping(s, keys, aggs, scope, input);
+        }
+        let pos = s.group.first().map_or(0, |g| g.pos);
+        self.spend(pos, (node_weight(&input) + keys.len() + aggs.len()).saturating_mul(sets.len()))?;
+        let mut parts = Vec::new();
+        for set in sets {
+            let own: Vec<Bound> = set.iter().map(|i| keys[*i].clone()).collect();
+            let mut computed: Vec<Agg> = aggs.iter().filter(|a| !grouping(a)).cloned().collect();
+            if own.is_empty() && computed.is_empty() {
+                computed.push((Func::Plain(AggFunc::Count), vec![], Type::Int64));
+            }
+            let node = self.grouping(s, own, computed, scope, input.clone())?;
+            let key = |(i, k): (usize, &Bound)| match set.iter().position(|x| *x == i) {
+                Some(at) => build::col(at),
+                None => null(k.ty.expect("keys are typed")),
+            };
+            let mut exprs: Vec<_> = keys.iter().enumerate().map(key).collect();
+            let mut next = set.len();
+            for a in &aggs {
+                exprs.push(if grouping(a) {
+                    let missing = |e: &Expr| matches!(e, Expr::Column(i) if !set.contains(i));
+                    build::int(a.1.iter().fold(0, |bits, e| bits * 2 + i64::from(missing(e))))
+                } else {
+                    next += 1;
+                    build::col(next - 1)
+                });
+            }
+            let names = (0..keys.len()).map(|i| format!("k{i}")).chain((0..aggs.len()).map(|i| format!("a{i}")));
+            parts.push(Node::Project { exprs: names.zip(exprs).collect(), input: node.into() });
+        }
+        Ok(together(parts))
     }
 
     /// Group `input`. The output has the columns `k0`, `k1`, ... and then `a0`, `a1`, ...
@@ -1171,6 +1309,38 @@ impl Compiler<'_> {
         Ok(Node::Project { exprs: names.zip(from).collect(), input: joined.expect("two or more parts").into() })
     }
 
+    /// The columns of a source, apart from those that are used otherwise.
+    fn others(&mut self, pos: usize, source: &Source, used: &dyn Fn(&str) -> bool) -> Res<Vec<Ast>> {
+        let mut scope = Scope { tables: vec![], columns: vec![], merged: vec![], parent: None };
+        self.open(source, &mut scope)?;
+        let names = scope.columns.into_iter().map(|c| c.name).filter(|n| !used(n));
+        Ok(names.map(|name| Ast::leaf(pos, Kind::Column { table: None, name })).collect())
+    }
+
+    fn pivot(&mut self, pos: usize, p: &Pivot, parent: Option<&Scope>) -> Res<Relation> {
+        let group = match &p.group {
+            Some(g) => g.clone(),
+            None => self.others(pos, &p.source, &|n| p.used.iter().any(|u| u == n))?,
+        };
+        let items = group.iter().map(selected).chain(p.items.iter().cloned()).collect();
+        self.select(&Select { items, from: vec![p.source.clone()], group, ..Select::default() }, parent)
+    }
+
+    fn unpivot(&mut self, pos: usize, u: &Unpivot, parent: Option<&Scope>) -> Res<Relation> {
+        let others = self.others(pos, &u.source, &|n| u.columns.iter().any(|c| c.1 == n))?;
+        let mut parts = Vec::new();
+        for (at, column, label) in &u.columns {
+            self.spend(*at, others.len())?;
+            let value = Ast::leaf(*at, Kind::Column { table: None, name: column.clone() });
+            let filter = (!u.nulls).then(|| Ast::of(*at, Kind::Not(Ast::of(*at, Kind::IsNull(value.clone().into())).into())));
+            let named = |ast, name: &String| Item::Expr { ast, alias: Some(name.clone()), name: name.clone() };
+            let own = [named(Ast::leaf(*at, Kind::Literal(Value::Utf8(label.clone()))), &u.name), named(value, &u.value)];
+            let items = others.iter().map(selected).chain(own).collect();
+            parts.push(Select { items, from: vec![u.source.clone()], filter, ..Select::default() });
+        }
+        self.union(pos, &parts, 0, parent)
+    }
+
     /// The rows of a view. What is wrong with it is reported where it is used.
     fn view(&mut self, pos: usize, name: &str, view: &View) -> Res<Relation> {
         if self.open_views.iter().any(|v| v == name) {
@@ -1212,6 +1382,8 @@ impl Compiler<'_> {
             Input::Subquery(s) => self.select(s, scope.parent)?,
             Input::Union { parts, distinct } => self.union(src.pos, parts, *distinct, scope.parent)?,
             Input::Compared { parts, except, all } => self.compared(src.pos, parts, *except, *all, scope.parent)?,
+            Input::Pivot(p) => self.pivot(src.pos, p, scope.parent)?,
+            Input::Unpivot(u) => self.unpivot(src.pos, u, scope.parent)?,
             Input::Recursive(r) => self.recursion(src.pos, r)?,
             Input::Working(number) => self.computed(*number),
             Input::Table(t) => {
@@ -1259,7 +1431,7 @@ impl Compiler<'_> {
         }
         asts.extend(s.from.iter().filter_map(|f| f.on.as_ref()));
         asts.extend(s.filter.iter().chain(&s.group).chain(&s.having).chain(s.qualify.as_deref()));
-        asts.extend(s.order.iter().map(|o| &o.ast));
+        asts.extend(s.last());
         for a in asts {
             let mut names = Vec::new();
             let mut add = |a: &Ast| for_each_column(a, &mut |t, n| names.push((t.map(str::to_string), n.to_string())));
@@ -1606,9 +1778,10 @@ impl Compiler<'_> {
     /// computed once for each value it compares them with, not once for each row.
     fn scalar(&mut self, pos: usize, s: &Select, outer: &Scope) -> Res<Scalar> {
         self.spend(pos, 1)?;
-        let one_row = is_grouped(s) && s.group.is_empty();
+        let one_row = is_grouped(s) && s.group.is_empty() && s.sets.is_none();
         if !(one_row && is_plain(s)) {
-            if !one_row && s.limit.is_none_or(|n| n > 1) {
+            let without_from = matches!(&s.from[..], [one] if !one.input.is_named());
+            if !one_row && !without_from && s.limit.is_none_or(|n| n > 1) {
                 return unsupported(pos, "a subquery that may return several rows as a value");
             }
             let r = self.select(s, Some(outer))?;
@@ -1677,7 +1850,7 @@ impl Compiler<'_> {
             let names = unused(&[], r.columns.len() + r.hidden);
             let y = x.map(|_| self.only(pos, r.columns)).transpose()?;
             let y = y.map(|(_, ty)| Bound { expr: build::col(0), ty: Some(ty), fallible: false, size: 1, param: None });
-            (Rows { node: r.node, names }, Scope { tables: vec![], columns: vec![], parent: None }, y)
+            (Rows { node: r.node, names }, Scope { tables: vec![], columns: vec![], merged: vec![], parent: None }, y)
         };
         // `x NOT IN (s)` is NULL and not true if x is NULL or a value of s is, unless s is empty.
         let mut unknown = None;
@@ -1763,7 +1936,7 @@ impl Compiler<'_> {
                 continue;
             }
             // An aggregate cannot be a key, so a column of that name is meant.
-            if ast.has_aggregate && scope.matches(None, name, s.from.len()).next().is_some() {
+            if ast.has_aggregate && scope.has(None, name, s.from.len()) {
                 continue;
             }
             let b = item(self, ast)?;
@@ -1774,7 +1947,7 @@ impl Compiler<'_> {
         }
         match found {
             None => self.bind(g, &mut rows("GROUP BY")),
-            Some(f) if scope.matches(None, name, s.from.len()).next().is_none() => Ok(f),
+            Some(f) if !scope.has(None, name, s.from.len()) => Ok(f),
             Some(f) => {
                 let column = self.bind(g, &mut rows("GROUP BY"))?;
                 if same(&column.expr, &f.expr) {
@@ -1801,9 +1974,15 @@ impl Compiler<'_> {
                         let t = clip(table.as_deref().unwrap_or_default());
                         return semantic(*pos, format!("unknown table '{t}'"));
                     }
-                    for c in &scope.columns {
+                    // A merged column stands where the first of its parts does.
+                    let merges = if table.is_none() { scope.merges(scope.tables.len()) } else { vec![] };
+                    for (i, c) in scope.columns.iter().enumerate() {
                         if table.is_none() || scope.tables[c.source] == *table {
-                            let bound = self.column(*pos, c, ctx)?;
+                            let merged = merges.iter().find(|m| m.parts.contains(&i));
+                            if merged.is_some_and(|m| m.parts[0] != i) {
+                                continue;
+                            }
+                            let bound = self.first(*pos, merged.map_or(&[i], |m| &m.value), scope, ctx)?;
                             out.push(Output { name: c.name.clone(), named: false, bound });
                         }
                     }
@@ -1817,25 +1996,25 @@ impl Compiler<'_> {
     }
 
     /// The output column to sort by, added as a hidden one if there is none yet.
-    fn order_key(&mut self, o: &Order, visible: usize, outputs: &mut Vec<Output>, ctx: &mut Context) -> Res<usize> {
-        let pos = o.ast.pos;
+    fn order_key(&mut self, ast: &Ast, clause: &str, visible: usize, outputs: &mut Vec<Output>, ctx: &mut Context) -> Res<usize> {
+        let pos = ast.pos;
         self.spend(pos, 1 + outputs.len() / 8)?;
-        if let Kind::Literal(Value::Int64(n)) = &o.ast.kind {
+        if let Kind::Literal(Value::Int64(n)) = &ast.kind {
             return match usize::try_from(*n) {
                 Ok(n) if (1..=visible).contains(&n) => Ok(n - 1),
-                _ => semantic(pos, format!("ORDER BY position {n} is out of range")),
+                _ => semantic(pos, format!("{clause} position {n} is out of range")),
             };
         }
-        if let Kind::Column { table: None, name } = &o.ast.kind {
+        if let Kind::Column { table: None, name } = &ast.kind {
             let mut hits = (0..visible).filter(|i| outputs[*i].name == *name);
             if let Some(first) = hits.next() {
                 if hits.all(|i| same(&outputs[i].bound.expr, &outputs[first].bound.expr)) {
                     return Ok(first);
                 }
-                return semantic(pos, format!("ORDER BY '{}' matches several outputs", clip(name)));
+                return semantic(pos, format!("{clause} '{}' matches several outputs", clip(name)));
             }
         }
-        let b = self.bind(&o.ast, ctx)?;
+        let b = self.bind(ast, ctx)?;
         let bound = typed(pos, b)?;
         if let Some(i) = outputs.iter().position(|x| same(&x.bound.expr, &bound.expr)) {
             return Ok(i);
@@ -1856,6 +2035,23 @@ impl Compiler<'_> {
             None => Ok(b.adopt(Type::Bool)),
             Some(Type::Bool) => Ok(b),
             Some(t) => semantic(a.pos, format!("expected a condition, found {t}")),
+        }
+    }
+
+    /// The first of these columns that is not NULL, seen from the current context.
+    fn first(&mut self, pos: usize, found: &[usize], scope: &Scope, ctx: &mut Context) -> Res<Bound> {
+        if let [one] = found {
+            return self.column(pos, &scope.columns[*one], ctx);
+        }
+        let mut rows = Context::Rows { scope, tables: scope.tables.len(), clause: "SELECT" };
+        let all = found.iter().map(|i| self.column(pos, &scope.columns[*i], &mut rows)).collect::<Res<Vec<_>>>()?;
+        let there = |b: &Bound| Bound { expr: build::not(build::is_null(b.expr.clone())), ty: Some(Type::Bool), size: 3, ..b.clone() };
+        let b = choose(pos, all[..all.len() - 1].iter().map(there).collect(), all)?;
+        self.spend(pos, b.size)?;
+        let Context::Groups { keys, .. } = ctx else { return Ok(b) };
+        match keys.iter().position(|k| same(&k.expr, &b.expr)) {
+            Some(i) => Ok(Bound { expr: build::col(i), size: 1, ..b }),
+            None => semantic(pos, format!("column '{}' must appear in GROUP BY or inside an aggregate", clip(&scope.columns[found[0]].name))),
         }
     }
 
@@ -1906,20 +2102,20 @@ impl Compiler<'_> {
             Kind::Column { table, name } => {
                 let (scope, tables) = match ctx {
                     Context::Both { scope, width } => {
-                        let here = scope.matches(table.as_deref(), name, scope.tables.len()).next().is_some();
+                        let here = scope.has(table.as_deref(), name, scope.tables.len());
                         let (from, by) = match scope.parent {
                             Some(p) if !here => (p, 0),
                             _ => (*scope, *width),
                         };
                         self.spend(pos, 1 + from.columns.len() / 16)?;
-                        let c = from.resolve(pos, table.as_deref(), name, from.tables.len())?;
-                        return Ok(moved(self.column(pos, c, ctx)?, by));
+                        let found = from.resolve(pos, table.as_deref(), name, from.tables.len())?;
+                        return Ok(moved(self.first(pos, &found, from, ctx)?, by));
                     }
                     Context::Rows { scope, tables, .. } => (*scope, *tables),
                     Context::Groups { scope, .. } => (*scope, scope.tables.len()),
                 };
                 self.spend(pos, scope.columns.len() / 16)?;
-                if table.is_none() && !self.aliases.is_empty() && scope.matches(None, name, tables).next().is_none() {
+                if table.is_none() && !self.aliases.is_empty() && !scope.has(None, name, tables) {
                     self.spend(pos, 1 + self.aliases.len() / 8)?;
                     let mut hits = self.aliases.iter().filter(|a| a.0 == *name).map(|a| a.1.clone());
                     if let (Some(b), None) = (hits.next(), hits.next()) {
@@ -1927,8 +2123,8 @@ impl Compiler<'_> {
                         return Ok(b);
                     }
                 }
-                let c = scope.resolve(pos, table.as_deref(), name, tables)?;
-                self.column(pos, c, ctx)?
+                let found = scope.resolve(pos, table.as_deref(), name, tables)?;
+                self.first(pos, &found, scope, ctx)?
             }
             Kind::Literal(v) => {
                 let size = weight(v);
@@ -2090,9 +2286,14 @@ impl Compiler<'_> {
                 };
                 new(f.output().into(), build::text_fn(f.clone(), e), &[&x])
             }
-            Kind::Shift { from, months, days } => {
+            Kind::Now(v, ty) => Bound { ty: Some(*ty), ..literal(Value::Int64(*v)) },
+            Kind::Func(f, args) => {
+                let args = args.iter().map(|x| self.bind(x, ctx)).collect::<Res<Vec<_>>>()?;
+                self.function(pos, *f, args)?
+            }
+            Kind::Shift { from, months, days, micros } => {
                 let x = self.bind(from, ctx)?;
-                shift(pos, x, *months, *days)?
+                self.shift(pos, x, *months, *days, *micros)?
             }
             Kind::DatePart(part, x) => {
                 let x = self.bind(x, ctx)?;
@@ -2285,6 +2486,251 @@ impl Compiler<'_> {
         Ok(Bound { ty: Some(ty), expr: build::date_part(part, days.expr), fallible: days.fallible, size: days.size + 1, param: None })
     }
 
+    fn function(&mut self, pos: usize, f: Function, args: Vec<Bound>) -> Res<Bound> {
+        use ArithOp::{Add, Div, Mul, Sub};
+        let only = |args: Vec<Bound>| args.into_iter().next().expect("counted by the parser");
+        let number = |x: Bound| match x.ty {
+            None => Ok(x.adopt(Type::Int64)),
+            _ if is_number(&x) => Ok(exact(x)),
+            Some(t) => semantic(pos, format!("expected a number, found {t}")),
+        };
+        let text = |x: Bound| match x.ty {
+            None => Ok(x.adopt(Type::Utf8)),
+            Some(Type::Utf8) => Ok(x),
+            Some(t) => semantic(pos, format!("expected a text, found {t}; write CAST(x AS VARCHAR)")),
+        };
+        let count = |x: Bound| match x.ty {
+            None => Ok(x.adopt(Type::Int64)),
+            Some(Type::Int64) => Ok(x),
+            Some(t) => semantic(pos, format!("expected an integer, found {t}")),
+        };
+        Ok(match f {
+            Function::Call(f) => {
+                let mut fitting = Vec::new();
+                for (x, ty) in args.into_iter().zip(f.inputs()) {
+                    fitting.push(match ty {
+                        DataType::Utf8 => text(x)?,
+                        DataType::Int64 => count(x)?,
+                        _ => {
+                            let x = number(x)?;
+                            self.cast(pos, x, Type::Float64)?
+                        }
+                    });
+                }
+                call(f, fitting, f.output().into())
+            }
+            Function::Abs => {
+                let x = number(only(args))?;
+                self.copies(pos, &x, 2)?;
+                if x.ty == Some(Type::Float64) {
+                    // Of both zeros it is the positive one.
+                    let zero = literal(Value::Float64(0.0));
+                    choose(pos, vec![compare(pos, CmpOp::Le, x.clone(), zero.clone())?], vec![arith(pos, Sub, zero, x.clone())?, x])?
+                } else {
+                    choose(pos, vec![compare(pos, CmpOp::Lt, x.clone(), int(0))?], vec![arith(pos, Sub, int(0), x.clone())?, x])?
+                }
+            }
+            Function::Sign => {
+                let x = number(only(args))?;
+                self.copies(pos, &x, 2)?;
+                let conditions = [CmpOp::Gt, CmpOp::Lt, CmpOp::Eq].map(|op| compare(pos, op, x.clone(), int(0)));
+                choose(pos, conditions.into_iter().collect::<Res<_>>()?, vec![int(1), int(-1), int(0), literal(Value::Null)])?
+            }
+            Function::Mod => {
+                let mut both = args.into_iter().map(number);
+                let (a, b) = (both.next().expect("counted by the parser")?, both.next().expect("counted by the parser")?);
+                let (a, b, ty) = unify(pos, a, b)?;
+                match ty {
+                    Type::Float64 => call(CallFn::Mod, vec![a, b], ty),
+                    Type::Long(_) => return unsupported(pos, "the rest of a division with more than 18 digits; CAST both operands to fewer"),
+                    _ => {
+                        self.copies(pos, &a, 1)?;
+                        self.copies(pos, &b, 1)?;
+                        let whole = |x: Bound| Bound { ty: Some(Type::Int64), ..x };
+                        let (a, b) = (whole(a), whole(b));
+                        let times = arith(pos, Mul, arith(pos, Div, a.clone(), b.clone())?, b)?;
+                        Bound { ty: Some(ty), ..arith(pos, Sub, a, times)? }
+                    }
+                }
+            }
+            Function::Floor | Function::Ceil | Function::Trunc => {
+                let x = number(only(args))?;
+                match x.ty {
+                    Some(Type::Float64) => {
+                        let f = if f == Function::Floor { CallFn::Floor } else if f == Function::Ceil { CallFn::Ceil } else { CallFn::Trunc };
+                        call(f, vec![x], Type::Float64)
+                    }
+                    Some(Type::Decimal(scale @ 1..)) => {
+                        self.copies(pos, &x, 3)?;
+                        let x = Bound { ty: Some(Type::Int64), ..x };
+                        let divided = |x| arith(pos, Div, x, int(decimal::power(scale)));
+                        let whole = divided(x.clone())?;
+                        // One towards 0 first, then the division, which also goes there, leaves out the integers.
+                        let (op, by) = if f == Function::Floor { (CmpOp::Lt, 1) } else { (CmpOp::Gt, -1) };
+                        let out = if f == Function::Trunc {
+                            whole
+                        } else {
+                            let beyond = compare(pos, op, x.clone(), int(0))?;
+                            let away = arith(pos, Sub, divided(arith(pos, Add, x, int(by))?)?, int(by))?;
+                            choose(pos, vec![beyond], vec![away, whole])?
+                        };
+                        Bound { ty: Some(Type::Decimal(0)), ..out }
+                    }
+                    Some(Type::Long(1..)) => {
+                        self.copies(pos, &x, 4)?;
+                        let near = self.cast(pos, x.clone(), Type::Long(0))?;
+                        self.copies(pos, &near, 4)?;
+                        let corrected = |op, by: i64| {
+                            let beyond = compare(pos, op, near.clone(), x.clone())?;
+                            choose(pos, vec![beyond], vec![arith(pos, Add, near.clone(), int(by))?, near.clone()])
+                        };
+                        match f {
+                            Function::Floor => corrected(CmpOp::Gt, -1)?,
+                            Function::Ceil => corrected(CmpOp::Lt, 1)?,
+                            _ => choose(pos, vec![compare(pos, CmpOp::Lt, x.clone(), int(0))?], vec![corrected(CmpOp::Lt, 1)?, corrected(CmpOp::Gt, -1)?])?,
+                        }
+                    }
+                    _ => x,
+                }
+            }
+            Function::Greatest | Function::Least => {
+                let common = common_type(pos, &args)?;
+                if common.ty.is_none() {
+                    return Ok(only(args));
+                }
+                let args = args.into_iter().map(|x| unify(pos, x, common.clone()).map(|(x, ..)| x)).collect::<Res<Vec<_>>>()?;
+                let op = if f == Function::Greatest { CmpOp::Ge } else { CmpOp::Le };
+                let missing = |x: &Bound| Bound { expr: build::is_null(x.expr.clone()), ty: Some(Type::Bool), size: x.size + 1, param: None, ..*x };
+                let mut conditions = Vec::new();
+                for (i, x) in args[..args.len() - 1].iter().enumerate() {
+                    let later = &args[i + 1..];
+                    // None of those before it has won, so one of these is beyond them.
+                    let mut parts = Vec::new();
+                    for y in later {
+                        self.copies(pos, x, 1)?;
+                        self.copies(pos, y, 2)?;
+                        parts.push(chain(vec![missing(y), compare(pos, op, x.clone(), y.clone())?], build::or));
+                    }
+                    if later.len() > 1 {
+                        let there = missing(x);
+                        parts.push(Bound { expr: build::not(there.expr), ..there });
+                    }
+                    conditions.push(chain(parts, build::and));
+                }
+                choose(pos, conditions, args)?
+            }
+            Function::Contains | Function::StartsWith | Function::EndsWith => {
+                let mut both = args.into_iter().map(text);
+                let (s, part) = (both.next().expect("counted by the parser")?, both.next().expect("counted by the parser")?);
+                if let Expr::Literal(_, Value::Utf8(p)) = &part.expr && !p.contains(['%', '_', '\\']) {
+                    let pattern = match f {
+                        Function::Contains => format!("%{p}%"),
+                        Function::StartsWith => format!("{p}%"),
+                        _ => format!("%{p}"),
+                    };
+                    return Ok(Bound { expr: build::text_fn(TextFn::like(&pattern), s.expr), ty: Some(Type::Bool), size: s.size + 1, ..s });
+                }
+                if f == Function::Contains {
+                    return compare(pos, CmpOp::Gt, call(CallFn::Position, vec![s, part], Type::Int64), int(0));
+                }
+                self.copies(pos, &part, 1)?;
+                let length = call(CallFn::Length, vec![part.clone()], Type::Int64);
+                let end = call(if f == Function::StartsWith { CallFn::Left } else { CallFn::Right }, vec![s, length], Type::Utf8);
+                compare(pos, CmpOp::Eq, end, part)?
+            }
+            Function::AddMonths => {
+                let mut both = args.into_iter();
+                let (x, by) = (both.next().expect("counted by the parser"), count(both.next().expect("counted by the parser"))?);
+                self.later(pos, x, by)?
+            }
+            Function::LastDay => {
+                let first = self.date_part(pos, DatePart::MonthStart, only(args))?;
+                let next = self.later(pos, first, int(1))?;
+                moved_by(pos, next, -1)?
+            }
+            Function::Calendar(part) => {
+                let x = only(args);
+                let x = match x.ty {
+                    Some(Type::Date) => x,
+                    _ => {
+                        let x = Bound { ty: Some(Type::Timestamp), ..micros(pos, x)? };
+                        self.cast(pos, x, Type::Date)?
+                    }
+                };
+                self.copies(pos, &x, 4)?;
+                let of = |part, x: &Bound| Bound { expr: build::date_part(part, x.expr.clone()), ty: Some(Type::Int64), size: x.size + 1, param: None, ..*x };
+                let days = Bound { ty: Some(Type::Int64), ..x };
+                let week = of(DatePart::WeekStart, &days);
+                let thursday = arith(pos, Add, week.clone(), int(3))?;
+                let since = |x: Bound, start: Bound| arith(pos, Sub, x, start);
+                match part {
+                    Calendar::Quarter => arith(pos, Div, arith(pos, Add, of(DatePart::Month, &days), int(2))?, int(3))?,
+                    Calendar::WeekYear => of(DatePart::Year, &thursday),
+                    Calendar::Week => {
+                        let start = of(DatePart::YearStart, &thursday);
+                        arith(pos, Add, arith(pos, Div, since(thursday, start)?, int(7))?, int(1))?
+                    }
+                    Calendar::Weekday => arith(pos, Add, since(days, week)?, int(1))?,
+                    // Sunday is the first day of a week that begins one day earlier.
+                    Calendar::FromSunday => {
+                        let next = arith(pos, Add, days, int(1))?;
+                        let start = of(DatePart::WeekStart, &next);
+                        since(next, start)?
+                    }
+                    Calendar::YearDay => {
+                        let start = of(DatePart::YearStart, &days);
+                        arith(pos, Add, since(days, start)?, int(1))?
+                    }
+                }
+            }
+        })
+    }
+
+    /// A date or timestamp so many months later.
+    fn later(&mut self, pos: usize, x: Bound, months: Bound) -> Res<Bound> {
+        let (x, ty) = match x.ty {
+            Some(t @ (Type::Date | Type::Timestamp | Type::Instant)) => (x, t),
+            None => (x.adopt(Type::Date), Type::Date),
+            Some(t) => return semantic(pos, format!("expected a date or timestamp, found {t}")),
+        };
+        if let (Expr::Literal(_, Value::Int64(v)), Expr::Literal(_, Value::Int64(by))) = (&x.expr, &months.expr) {
+            let day = if ty == Type::Date { 1 } else { time::MICROS_PER_DAY };
+            return match time::add_months(v.div_euclid(day), *by) {
+                Some(d) => Ok(Bound { ty: Some(ty), ..int(d * day + v.rem_euclid(day)) }),
+                None => semantic(pos, "the date leaves the years 0001 to 9999"),
+            };
+        }
+        if ty == Type::Date {
+            return Ok(call(CallFn::AddMonths, vec![x, months], ty));
+        }
+        self.copies(pos, &x, 6)?;
+        let day = int(time::MICROS_PER_DAY);
+        let days = whole_units(pos, x.clone(), Unit::Day)?;
+        let midnight = arith(pos, ArithOp::Mul, days.clone(), day.clone())?;
+        let rest = arith(pos, ArithOp::Sub, Bound { ty: Some(Type::Int64), ..x }, midnight)?;
+        let moved = arith(pos, ArithOp::Mul, call(CallFn::AddMonths, vec![days, months], Type::Int64), day)?;
+        Ok(Bound { ty: Some(ty), ..arith(pos, ArithOp::Add, moved, rest)? })
+    }
+
+    fn shift(&mut self, pos: usize, x: Bound, months: i64, days: i64, micros: i64) -> Res<Bound> {
+        let x = match x.ty {
+            None => x.adopt(if micros == 0 { Type::Date } else { Type::Timestamp }),
+            Some(Type::Date) if micros != 0 => to_timestamp(pos, x)?,
+            Some(Type::Date | Type::Timestamp | Type::Instant) => x,
+            Some(t) => return semantic(pos, format!("expected a date or timestamp before INTERVAL, found {t}")),
+        };
+        if matches!(x.expr, Expr::Literal(_, Value::Null)) {
+            return Ok(x);
+        }
+        let x = if months == 0 { x } else { self.later(pos, x, int(months))? };
+        // One of the two is 0.
+        let by = if x.ty == Some(Type::Date) { Some(days) } else { days.checked_mul(time::MICROS_PER_DAY).map(|d| d + micros) };
+        match by {
+            Some(by) => moved_by(pos, x, by),
+            None => semantic(pos, "the INTERVAL is too long"),
+        }
+    }
+
     fn cast(&mut self, pos: usize, x: Bound, to: Type) -> Res<Bound> {
         Ok(match (x.ty, to) {
             (None, to) => x.adopt(to),
@@ -2377,6 +2823,26 @@ impl Compiler<'_> {
 
     fn aggregate(&mut self, pos: usize, func: Func, args: &[Ast], ctx: &mut Context) -> Res<Bound> {
         let (scope, keys, aggs) = match ctx {
+            Context::Groups { scope, keys, aggs } if func == Func::Grouping => {
+                let mut found = Vec::new();
+                for a in args {
+                    let name = if let Kind::Column { table: None, name } = &a.kind { self.key_names.iter().find(|k| k.0 == *name) } else { None };
+                    let at = match name {
+                        Some(k) => Some(k.1),
+                        None => {
+                            let b = self.bind(a, &mut Context::Rows { scope, tables: scope.tables.len(), clause: "GROUPING" })?;
+                            keys.iter().position(|k| same(&k.expr, &b.expr))
+                        }
+                    };
+                    let Some(at) = at else { return semantic(a.pos, "GROUPING needs what stands in GROUP BY") };
+                    found.push(build::col(at));
+                }
+                let i = aggs.iter().position(|a| a.0 == func && same(&a.1, &found)).unwrap_or(aggs.len());
+                if i == aggs.len() {
+                    aggs.push((func, found, Type::Int64));
+                }
+                return Ok(Bound { expr: build::col(keys.len() + i), ty: Some(Type::Int64), fallible: false, size: 1, param: None });
+            }
             Context::Groups { scope, keys, aggs } => (*scope, keys.len(), aggs),
             Context::Both { .. } => return semantic(pos, "aggregates are not allowed in WHERE"),
             Context::Rows { clause, .. } => {
@@ -2651,37 +3117,46 @@ fn parse_time(at: usize, b: Bound, ty: Type) -> Res<Bound> {
     }
 }
 
-/// Months can only be added to constants: their length depends on the date.
-fn shift(at: usize, b: Bound, months: i64, days: i64) -> Res<Bound> {
-    let (ty, day) = match b.ty {
-        Some(t @ Type::Date) => (t, 1),
-        Some(t @ (Type::Timestamp | Type::Instant)) => (t, time::MICROS_PER_DAY),
-        None => return Ok(b.adopt(Type::Date)),
-        Some(t) => return semantic(at, format!("expected a date or timestamp before INTERVAL, found {t}")),
-    };
-    let x = match b.expr {
-        Expr::Literal(_, Value::Int64(v)) if months != 0 => {
-            let (date, rest) = (v.div_euclid(day), v.rem_euclid(day));
-            match time::add_months(date, months) {
-                Some(d) => literal(Value::Int64(d * day + rest)),
-                None => return semantic(at, "the date leaves the years 0001 to 9999"),
-            }
-        }
-        Expr::Literal(_, Value::Null) => return Ok(Bound { expr: null(ty), ty: Some(ty), ..b }),
-        _ if months != 0 => return unsupported(at, "adding months or years to anything but a constant date"),
-        expr => Bound { expr, ty: Some(Type::Int64), ..b },
-    };
-    if days == 0 {
-        return Ok(Bound { ty: Some(ty), ..x });
+/// The same with a fixed number of days or microseconds, whichever `b` counts.
+fn moved_by(at: usize, b: Bound, by: i64) -> Res<Bound> {
+    let ty = b.ty;
+    if by == 0 {
+        return Ok(b);
     }
-    // At most 2^31 days, which are fewer than 2^63 microseconds.
-    let by = days * day;
+    let x = Bound { ty: Some(Type::Int64), ..b };
     let moved = match x.expr {
         Expr::Literal(_, Value::Int64(v)) if v.checked_add(by).is_some() => literal(Value::Int64(v + by)),
         _ => arith(at, ArithOp::Add, x, literal(Value::Int64(by)))?,
     };
-    Ok(Bound { ty: Some(ty), ..moved })
+    Ok(Bound { ty, ..moved })
 }
+
+/// Computed at once if the operands are constants. What fails then fails only if a row needs it.
+fn call(f: CallFn, args: Vec<Bound>, ty: Type) -> Bound {
+    let known = args.iter().map(|a| if let Expr::Literal(_, v) = &a.expr { Some(v.clone()) } else { None }).collect::<Option<Vec<_>>>();
+    // Long results would be copied with the plan.
+    match known.map(|v| f.apply(&v)) {
+        Some(Ok(Value::Null)) => return Bound { expr: null(ty), ty: Some(ty), ..literal(Value::Null) },
+        Some(Ok(v)) if weight(&v) <= 1 + args.iter().map(|a| a.size).sum::<usize>() => return Bound { ty: Some(ty), size: weight(&v), ..literal(v) },
+        _ => {}
+    }
+    let size = 1 + args.iter().map(|a| a.size).sum::<usize>();
+    let fallible = f.can_fail() || args.iter().any(|a| a.fallible);
+    Bound { expr: build::call(f, args.into_iter().map(|a| a.expr).collect()), ty: Some(ty), fallible, size, param: None }
+}
+
+/// A literal such as 2.5 as the exact decimal it is.
+fn exact(b: Bound) -> Bound {
+    match b.ty {
+        Some(Type::Float64) => as_decimal(&b).map_or(b, |(x, _)| x),
+        _ => b,
+    }
+}
+
+fn int(v: i64) -> Bound {
+    literal(Value::Int64(v))
+}
+
 
 fn to_timestamp(at: usize, b: Bound) -> Res<Bound> {
     let days = Bound { ty: Some(Type::Int64), ..b };

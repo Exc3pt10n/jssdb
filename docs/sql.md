@@ -25,29 +25,35 @@ offset, and a line and column. `Unsupported` means the query may be valid SQL.
 
 ```
 [WITH [RECURSIVE] name [(column, ...)] AS (SELECT ...), ...]
-SELECT [DISTINCT] expr [[AS] name], *, table.*
-FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
-, ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT | RIGHT | FULL [OUTER] JOIN ... ON condition
-WHERE, GROUP BY, HAVING
+SELECT [DISTINCT | DISTINCT ON (key, ...)] expr [[AS] name], *, table.*
+[FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
+, ... | CROSS JOIN ... | [INNER | LEFT | RIGHT | FULL [OUTER]] JOIN ... ON condition | USING (column, ...)]
+  a table or subquery can be followed by PIVOT (...) or UNPIVOT (...)
+WHERE, GROUP BY key | ROLLUP (key, ...) | CUBE (key, ...) | GROUPING SETS ((key, ...), ...), HAVING
 UNION | INTERSECT | EXCEPT [ALL] SELECT ...
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
 LIMIT n [OFFSET m]
 ```
 
 - Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`, `IS [NOT] TRUE`, `IS [NOT] FALSE`; `= <> != < <= > >=`;
-  `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`, `[NOT] LIKE 'pattern'`, `[NOT] ILIKE 'pattern'`; `+ -`; `* /`; unary `-`.
+  `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`, `[NOT] LIKE 'pattern'`, `[NOT] ILIKE 'pattern'`; `+ -`; `* / %`; unary `-`.
 - `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each also with `DISTINCT`, and `COUNT_IF(c)`, `BOOL_AND(c)`, `BOOL_OR(c)`.
 - `MODE(x)`, the most frequent value; `ARG_MAX(x, y)` and `ARG_MIN(x, y)`, also `MAX_BY` and `MIN_BY`, the x where y is largest or smallest; `ANY_VALUE(x)`.
 - `MEDIAN(x)`, `QUANTILE_CONT(x, 0.9)`, `QUANTILE_DISC(x, 0.9)` and `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)`, `PERCENTILE_DISC` likewise.
 - `STDDEV(x)` or `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE(x)` or `VAR_SAMP`, `VAR_POP`.
 - `STRING_AGG([DISTINCT] x, ', ' [ORDER BY y, ...])`, also `GROUP_CONCAT` and `LISTAGG`, and with `WITHIN GROUP (ORDER BY y)`: all values as one text.
 - `aggregate(...) FILTER (WHERE condition)` for all of them.
+- `GROUPING(key, ...)`, which tells [subtotals](#rules) from groups.
 - Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year', t)`,
   `DATE_DIFF('unit', a, b)`, also `DATEDIFF`, with the same units: how many of them begin after `a` and up to `b`, so it is 1 hour from 9:59 to 10:01, and only for `week` how often seven days have passed,
   `EXTRACT(EPOCH FROM b - a)`, the seconds between two points in time as f64, and `EXTRACT(EPOCH FROM t)` or `EPOCH(t)`, those since 1970,
   `TO_DATE('text', 'format')` and `TO_TIMESTAMP('text', 'format')` of constants, a date plus or
-  minus days, the days between two dates, `t + INTERVAL '3' DAY` and, for constant dates, `MONTH` and `YEAR`.
+  minus days, the days between two dates, and `t + INTERVAL '3' DAY`, also in `WEEK`, `MONTH`, `QUARTER`, `YEAR`, `HOUR`, `MINUTE` and `SECOND`.
+  A day that the new month lacks becomes its last one: a month after January 31 it is February 28.
+- `CURRENT_DATE` or `TODAY()`, `NOW()` or `CURRENT_TIMESTAMP`, a point in time, and `LOCALTIMESTAMP`, the same as a `TIMESTAMP`. See [the current time](#rules).
+- `YEAR(t)`, `MONTH(t)`, `DAY(t)`, `HOUR(t)`, `MINUTE(t)` and `SECOND(t)`, `DATE_PART('unit', t)` and `EXTRACT` also with `QUARTER`, `WEEK` and `ISOYEAR` of ISO 8601, `ISODOW`, 1 on Mondays and 7 on Sundays,
+  `DOW`, 0 on Sundays, and `DOY`, the day of the year; `LAST_DAY(t)`, `ADD_MONTHS(t, n)`, `DATE_ADD(t, INTERVAL 3 MONTH)` and `DATE_SUB`.
 - `CAST(x AS DOUBLE)`, `BIGINT` and `DECIMAL(digits, places)` between all numbers, and `CAST` between dates and timestamps and of text literals to them.
   `x::type` means the same. `INTEGER` is read as `BIGINT`. `BOOLEAN` is accepted only for texts, for a value that already has the type and for `NULL`.
 - **Rounding.** A half is rounded away from zero, so 2.5 becomes 3 and -2.5 becomes -3, with one exception: `CAST` of an f64 to `BIGINT` takes the even one, 2.
@@ -58,7 +64,8 @@ LIMIT n [OFFSET m]
   places are rounded. A text that is no such value stops the query and is named in the message; `TRY_CAST` gives NULL instead.
   Stricter than DuckDB: `1.5` is no `BIGINT`, a date has the form `2027-01-31`, a boolean is `true`, `t`, `1`, `false`, `f` or `0`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
-- `COALESCE(x, ...)` and `NULLIF(x, y)`.
+- `COALESCE(x, ...)`, `IFNULL(x, y)` or `NVL`, `NULLIF(x, y)`, and `IF(c, x, y)` or `IIF`.
+- `GREATEST(x, ...)` and `LEAST(x, ...)`, which leave out what is NULL.
 - `(SELECT ...)` as a value.
 - Window functions in `SELECT`, `QUALIFY` and `ORDER BY`, with `OVER ([PARTITION BY ...] [ORDER BY ...] [frame])`:
   `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`, `CUME_DIST()`, `NTILE(parts)`, `LAG(x [, rows [, default]])` and `LEAD` likewise,
@@ -69,10 +76,15 @@ LIMIT n [OFFSET m]
 - `ROUND(x, places)`; for i64 and decimals it is the same as `CAST(x AS DECIMAL(18, places))`, and with more than 18 digits as `DECIMAL(38, places)`.
   A division of decimals directly inside of either, such as `ROUND(amount * part / total, 2)`, is computed on integers and exact.
 - `SQRT(x)`, NaN for a negative number.
+- `ABS(x)`, `SIGN(x)`, `MOD(x, y)` or `x % y`, which has the sign of `x`; `FLOOR(x)`, `CEIL(x)` and `TRUNC(x)`, without decimal places but of the same type for an f64;
+  `POWER(x, y)`, `EXP(x)`, `LN(x)` and `LOG10(x)` or `LOG(x)`, all f64.
 - `a || b` joins texts and converts other types as `CAST(x AS VARCHAR)` does. It is NULL if one part is, and binds weaker than `+`, stronger than comparisons.
   `CONCAT(a, b, ...)` leaves out what is NULL.
 - `LOWER(s)`, `UPPER(s)`.
-- `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, for constant positions from 1.
+- `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, counted from 1. `LEFT(s, n)` and `RIGHT(s, n)`, where a negative `n` leaves so many characters out at the other end.
+- `LENGTH(s)`, the number of characters; `POSITION(part IN s)`, `STRPOS(s, part)` or `CHARINDEX(part, s)`, from 1, and 0 if it is not there; `CONTAINS(s, part)`, `STARTS_WITH` and `ENDS_WITH`.
+- `TRIM(s)`, `LTRIM` and `RTRIM` for spaces, `TRIM(BOTH | LEADING | TRAILING 'x' FROM s)` or `TRIM(s, 'x')` for other characters.
+- `REPLACE(s, part, other)`, `SPLIT_PART(s, ';', n)`, counted from the end if `n` is negative, and `CONCAT_WS(', ', a, b, ...)`, which leaves out what is NULL.
 - `LPAD(s, length, fill)` and `RPAD`, which also cut longer texts, for a constant length up to 1,000 and a constant fill. Other types become texts first.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - `WITH RECURSIVE r AS (SELECT ... UNION [ALL] SELECT ... FROM r JOIN ...)`: the last part runs again and again on the rows that
@@ -81,8 +93,8 @@ LIMIT n [OFFSET m]
   with `UNION ALL` such a query fails after 10,000 rounds.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: `DISTINCT ON`, `EXCLUDE` in frames, `DISTINCT` and ordered aggregates as window functions, other scalar
-functions, aggregates that give lists such as `ARRAY_AGG`, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
+Everything else is an error. Notably missing: `EXCLUDE` in frames, `DISTINCT` and ordered aggregates as window functions, other scalar
+functions, aggregates that give lists such as `ARRAY_AGG`, and subqueries in `GROUP BY`, `ON` and aggregates. A message about a missing function often says what does the same.
 Tables can be written as `public.name`, but there are no other schemas.
 
 ## INSERT
@@ -116,7 +128,6 @@ UPDATE table [[AS] name] SET column = expr, ... [FROM source, ...] [WHERE condit
 ```
 
 A source is what can stand in `FROM`: tables, views, subqueries and joins. Subqueries can also be used in `SET` and `WHERE`, under the same rules as in `SELECT`.
-Here a `SELECT` needs no `FROM`, so programs can bring values along.
 
 `jssdb sql "DELETE FROM t WHERE ..." --data DIR` changes a stored table. A statement takes effect completely or not at all,
 also if the machine crashes. **Without `WHERE` it applies to every row**, and nothing can be undone. A server accepts
@@ -219,7 +230,7 @@ so `SET id = id + 1` works for a primary key. In a transaction every statement i
 have stored something meanwhile.
 
 - **`DEFAULT`** is what a column gets that `INSERT` or the file of a [`COPY`](#copy) does not name. It is **one value, computed when the table is created**. So there is no number that
-  counts up and no time of the insert.
+  counts up, and the current time is refused, as in `CHECK`. An `INSERT` can name it: `VALUES (7, CURRENT_DATE)`.
 - **`CHECK`** is violated by rows for which the condition is false, not by NULL. It may use all columns of the row, but no subqueries, aggregates and window functions.
 - **`UNIQUE`** allows any number of rows with NULL in one of its columns. `PRIMARY KEY` allows none, and there is one for each table at most.
 - **`FOREIGN KEY`**: each row with no NULL in the columns needs a row with these values in the other table, in columns that are its primary key or `UNIQUE`. Without names,
@@ -409,6 +420,35 @@ A `RIGHT JOIN` is a `LEFT JOIN` with its sides exchanged. A `FULL JOIN` is a `LE
 the right side without a match, so both of its sides are evaluated twice. The tables before either one are joined
 first, by their own `ON` alone. An equality in `WHERE` is therefore no key for them: write
 `a JOIN b ON a.x = b.x RIGHT JOIN c ...`. Behind a comma (`a, b RIGHT JOIN c`) they are refused.
+
+**`JOIN ... USING (id)`** is short for `ON` with `a.id = b.id`. The name `id` alone then means the one column of both, and `SELECT *` shows it once. After a `RIGHT JOIN` it is that of
+the right side, after a `FULL JOIN` the one that is there. `a.id` and `b.id` are still the single columns.
+
+**`DISTINCT ON (customer)`** keeps one row for each customer: the first in the order of `ORDER BY`, so `SELECT DISTINCT ON (customer) customer, day, amount FROM sales ORDER BY day DESC` gives
+the newest sale of each. Unlike in PostgreSQL, `ORDER BY` need not begin with the same keys. Of rows that the order leaves equal it takes the smallest.
+
+**Subtotals.** `GROUP BY ROLLUP (year, month)` gives the groups by year and month, those by year, and the total, all in one result. `CUBE (a, b)` groups by every choice of its keys, and
+`GROUPING SETS ((a, b), (a), ())` by those that are written there; `()` stands for all rows together. Several of them, or keys beside them, are combined: `a, ROLLUP (b)` is `(a, b)` and `(a)`.
+`GROUP BY a, b WITH ROLLUP` means the same as `ROLLUP (a, b)`.
+
+- A key that a row is not grouped by is NULL there. `GROUPING(a)` is 1 for it and 0 otherwise, so a NULL of the data can be told from a subtotal:
+  `CASE WHEN GROUPING(region) = 1 THEN 'Total' ELSE region END`. `GROUPING(a, b)` has a bit for each, 2 and 1.
+- A set that occurs twice gives its rows twice, as in PostgreSQL. There can be 256 sets at most.
+- `ROLLUP` with three keys over 4M rows took 0.09 s in the cloud, where the plain `GROUP BY` takes 0.07, and `CUBE` with its eight groupings and an average 0.27.
+
+**`PIVOT`** makes columns of values: `SELECT * FROM sales PIVOT (SUM(amount) FOR year IN (2026, 2027) GROUP BY region)` has the columns `region`, `2026` and `2027`.
+
+- Without `GROUP BY` the rows are grouped by **all** columns that are not named in `PIVOT`. So either write it or take a subquery with only the columns that matter.
+- The values must be written there, because the columns of a result are settled before any data is read. `2026 AS last_year` gives a column another name.
+- With several aggregates, `SUM(amount) AS s, COUNT(*) AS c`, the columns are `2026_s`, `2026_c` and so on, with several lists, `FOR year IN (2026, 2027) region IN ('North', 'South')`, `2026_North`.
+  They need double quotes in `SELECT`, as all names that begin with a digit.
+- Without a row for a value, `COUNT` is 0 and everything else NULL.
+
+**`UNPIVOT`** is the way back: `FROM plan UNPIVOT (amount FOR month IN (jan, feb AS 'February'))` makes of every row one for each of the columns, with its name in `month` and its value in
+`amount`. Values that are NULL are left out, unless it says `UNPIVOT INCLUDE NULLS (...)`. The columns must have types that fit together.
+
+**The current time** is the same everywhere in a statement, also in its views. `CURRENT_DATE` is the day in UTC, because the database knows no time zone of its own. In the first hours of a day in
+Germany that is still yesterday; `CAST(NOW() AT TIME ZONE 'Europe/Berlin' AS DATE)` is the day there.
 
 **Window functions** see the rows after `WHERE`, `GROUP BY` and `HAVING`, and before `DISTINCT` and `LIMIT`. To filter by one, write
 `QUALIFY`, for example `QUALIFY ROW_NUMBER() OVER (PARTITION BY customer ORDER BY day DESC) = 1` for the newest row of each customer. It can use the names that

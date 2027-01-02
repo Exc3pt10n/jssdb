@@ -24,11 +24,11 @@ pub struct Token {
 const MAX_PARAMS: usize = 65_535;
 
 /// Longest first.
-const SYMBOLS: [&str; 18] =
-    ["||", "::", "<=", ">=", "<>", "!=", "(", ")", ",", ".", ";", "*", "+", "-", "/", "=", "<", ">"];
+const SYMBOLS: [&str; 19] =
+    ["||", "::", "<=", ">=", "<>", "!=", "(", ")", ",", ".", ";", "*", "+", "-", "/", "=", "<", ">", "%"];
 /// Checked before `SYMBOLS`, so that `a // b` or `a == b` is not misread.
-const UNSUPPORTED: [&str; 12] =
-    ["//", "->", "<<", ">>", "==", "%", "^", "|", "&", "~", "[", "?"];
+const UNSUPPORTED: [&str; 11] =
+    ["//", "->", "<<", ">>", "==", "^", "|", "&", "~", "[", "?"];
 
 pub fn lex(sql: &str) -> Res<Vec<Token>> {
     let mut out = Vec::new();
@@ -57,6 +57,8 @@ pub fn lex(sql: &str) -> Res<Vec<Token>> {
             pos += len;
             match c {
                 '"' if s.is_empty() => return syntax(start, "empty identifier"),
+                // Such names are for internal use.
+                '"' if s.contains('\0') => return syntax(start, "a name with the character 0"),
                 '"' => Tok::Quoted(s),
                 _ => Tok::Str(s),
             }

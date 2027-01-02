@@ -375,6 +375,12 @@ fn expr(s: &Sexp) -> Result<Expr> {
             _ => err(format!("wrong operands of {head}")),
         };
     }
+    if let Some(f) = CallFn::parse(head) {
+        if args.len() != f.inputs().len() {
+            return err(format!("{head} needs {} operands", f.inputs().len()));
+        }
+        return Ok(Expr::Call(f, args.iter().map(expr).collect::<Result<_>>()?));
+    }
     Ok(match (head, args) {
         ("not", [a]) => Expr::Not(expr(a)?.into()),
         ("is-null", [a]) => Expr::IsNull(expr(a)?.into()),
@@ -478,6 +484,7 @@ fn show(e: &Expr) -> String {
             let parts = args.iter().map(show).chain(f.number().map(|n| n.to_string()));
             format!("({} {})", f.name(), parts.collect::<Vec<_>>().join(" "))
         }
+        Expr::Call(f, args) => format!("({} {})", f.name(), args.iter().map(show).collect::<Vec<_>>().join(" ")),
         Expr::Zone(z, a) => format!("({} {} {})", if z.to_utc { "to-utc" } else { "from-utc" }, show(a), quote(z.zone.name())),
         Expr::If(c, a, b) => format!("(if {} {} {})", show(c), show(a), show(b)),
         Expr::Concat(a, b) => format!("(concat {} {})", show(a), show(b)),
