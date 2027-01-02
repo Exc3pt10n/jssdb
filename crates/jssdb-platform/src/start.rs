@@ -14,8 +14,11 @@ use std::time::UNIX_EPOCH;
 
 const SECOND: i64 = 1_000_000;
 const MINUTE: i64 = 60 * SECOND;
-/// Files have to stay as they are for so long before they start a run. Otherwise half of one could be loaded.
-const SETTLED: i64 = 10 * SECOND;
+/// Files have to stay as they are for so long before they start a run. Otherwise half of one could be loaded, and
+/// its rows once more with the whole one. A transfer that hangs for a moment is not done yet.
+const SETTLED: i64 = 30 * SECOND;
+/// The same for a file that only says that the others are done.
+const MARKED: i64 = 3 * SECOND;
 /// Nobody is told about a failure for so long if it is tried again meanwhile.
 const QUIET: i64 = 60 * MINUTE;
 
@@ -181,9 +184,10 @@ impl Arrivals {
     }
 
     /// Since when there are files that nobody is writing any more.
-    fn settled(&self, of: Option<&str>, now: i64) -> Option<i64> {
+    fn settled(&self, of: Option<&str>, what: &Arrival, now: i64) -> Option<i64> {
+        let calm = if matches!(what, Arrival::Any) { SETTLED } else { MARKED };
         let all = self.all();
-        let s = all.get(&of.map(String::from)).filter(|s| !s.files.is_empty() && s.noticed + SETTLED <= now)?;
+        let s = all.get(&of.map(String::from)).filter(|s| !s.files.is_empty() && s.noticed + calm <= now)?;
         // Windows does not open a file that somebody is still copying.
         let is_busy = |f: &PathBuf| cfg!(windows) && std::fs::File::open(f).is_err_and(|e| matches!(e.raw_os_error(), Some(32 | 33)));
         (!s.new.iter().any(is_busy)).then_some(s.since)
@@ -284,7 +288,7 @@ impl Moment<'_> {
         let last = self.last(of);
         let next = next_due(s, last, self.zone);
         let clock = next.filter(|t| *t <= self.now).map(|t| (t, Cause::Clock));
-        let file = s.file.as_ref().and_then(|_| self.files.settled(of, self.now)).filter(|t| *t > last).map(|t| (t, Cause::File));
+        let file = s.file.as_ref().and_then(|(what, _)| self.files.settled(of, what, self.now)).filter(|t| *t > last).map(|t| (t, Cause::File));
         // `check` lets no circle pass.
         let open = |name: &str| depth < 50 && self.p.schedule_of(name).is_some_and(|s| !matches!(self.standing_within(Some(name), s, depth + 1), Standing::Calm(_)));
         let finished = |name: &str| self.runs(Some(name)).next().filter(|l| l.result != FAILED && l.begin > last).map(|l| l.end);
@@ -535,14 +539,14 @@ mod tests {
         assert_eq!(due(&[50], 200), None);
         found(&[("/nowhere/1", 5), ("/nowhere/2", 1)], 300);
         found(&[("/nowhere/1", 5), ("/nowhere/2", 9)], 305);
-        assert_eq!((due(&[50], 314), due(&[50], 315).unwrap().as_str()), (None, "Neue Datei"));
+        assert_eq!((due(&[50], 334), due(&[50], 335).unwrap().as_str()), (None, "Neue Datei"));
         // The run looks at the files when it begins.
-        found(&[("/nowhere/1", 5), ("/nowhere/2", 9), ("/nowhere/3", 1)], 320);
-        assert_eq!(due(&[50, 320], 400), None);
+        found(&[("/nowhere/1", 5), ("/nowhere/2", 9), ("/nowhere/3", 1)], 340);
+        assert_eq!(due(&[50, 340], 400), None);
         // Taking files away starts nothing, a changed one does, also with an older date.
         found(&[("/nowhere/3", 1)], 410);
-        assert_eq!(due(&[50, 320], 500), None);
+        assert_eq!(due(&[50, 340], 500), None);
         found(&[("/nowhere/3", 2)], 510);
-        assert!(due(&[50, 320], 520).is_some());
+        assert!(due(&[50, 340], 540).is_some());
     }
 }

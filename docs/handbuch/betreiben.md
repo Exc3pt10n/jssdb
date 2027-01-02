@@ -272,7 +272,7 @@ Ladesteuerung, solange 'jssdb app starten' läuft:
   Ganzes Projekt: Mo, Di, Mi, Do, Fr um 05:00, 13:00 und bei neuer Datei; nach einem Fehler noch 3 Mal, jeweils nach 5 Minuten. Als Nächstes: …
 ```
 
-- **Neue Dateien** lädt JSSDB, sobald sie sich zehn Sekunden lang nicht mehr ändern. Kommen mehrere zusammen, dann lass den Absender zum Schluss eine weitere schreiben und nenne sie: `bei_datei: daten/fertig.txt`.
+- **Neue Dateien** lädt JSSDB, sobald sie sich eine halbe Minute lang nicht mehr ändern. Kommen mehrere zusammen, dann lass den Absender zum Schluss eine weitere schreiben und nenne sie: `bei_datei: daten/fertig.txt`.
 - **Monatsweise:** `monatstage: [1, letzter]` statt `wochentage`.
 - **Nach einem Fehler** kommt erst dann eine Nachricht, wenn auch die Wiederholungen scheitern, spätestens nach einer Stunde.
 

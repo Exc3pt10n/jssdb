@@ -230,7 +230,7 @@ fn areas_start_by_a_file_and_after_each_other() {
     wrong("bei_datei: daten/*.csv", &["eine einzelne Datei ohne *"]);
     wrong("wiederholen: {hoechstens: 3, nach_minuten: 5}", &["nichts startet einen Lauf"]);
     wrong("alle_minuten: 5\nwiederholen: {hoechstens: 30, nach_minuten: 5}", &["muss so aussehen"]);
-    f.write("bereiche/spielplan.yaml", "bereich: spielplan\nbezeichnung: Spielplan\nfreigabe: [vorstellungen]\nbei_datei: ja\nwiederholen: {hoechstens: 3, nach_minuten: 1}\n");
+    f.write("bereiche/spielplan.yaml", "bereich: spielplan\nbezeichnung: Spielplan\nfreigabe: [vorstellungen]\nbei_datei: daten/spielplan.txt\nwiederholen: {hoechstens: 3, nach_minuten: 1}\n");
     f.write("bereiche/werkstatt.yaml", "bereich: werkstatt\nbezeichnung: Werkstatt\nnach: [spielplan, gemeinsam]\n");
     f.write("zeitplan.yaml", "gemeinsam:\n  nach: [werkstatt]\n");
     has(&f.app(&["pruefen"]).unwrap_err(), &["zeitplan.yaml:2: die Bereiche warten im Kreis", "werkstatt.yaml:3: die Bereiche warten im Kreis"]);
@@ -264,8 +264,10 @@ fn areas_start_by_a_file_and_after_each_other() {
     // Both together, the second after a file says that the delivery is complete.
     f.write("daten/fertig.txt", "1");
     f.write("daten/vorstellungen.csv", "vorstellung,haus,monat,besucher\nV3,Oper,kaputt,500\n");
+    f.write("daten/spielplan.txt", "1");
     wait(&["Neue Datei, nur Bereich spielplan", "Neue Datei, nur Bereich gemeinsam", "fehlgeschlagen, Versuch 1 von 3", "wartet auf Spielplan, gemeinsam"]);
     assert!(!runs().contains("nur Bereich werkstatt"), "{}", runs());
     f.write("daten/vorstellungen.csv", "vorstellung,haus,monat,besucher\nV3,Oper,203002,500\n");
+    f.write("daten/spielplan.txt", "zum zweiten Mal");
     wait(&["Nach spielplan und gemeinsam, nur Bereich werkstatt"]);
 }
