@@ -107,6 +107,7 @@ GRANT SELECT ON dbo.auftrag TO leser;
 **A table is read anew as a whole,** with a note in the run, when
 
 - the changes no longer reach back far enough, or the slot is gone, for example after restoring the source or the project from a backup, or when another server of a cluster has taken over;
+- a column that the model uses got another type or name;
 - the table was emptied with `TRUNCATE` (SQL Server refuses that for recorded tables), was created anew, or was taken out of the publication or the recording and put back;
 - its `felder` have changed, or somebody asks for it with `ausfuehren --tabelle NAME` or `--neu`.
 
@@ -116,7 +117,7 @@ The `rohdaten` then begin again, without the changes that were there before. So 
 
 ## What does not work
 
-- **Changes of the table itself** are not in the log. A new column is not noticed. If one that the model uses is renamed or removed, runs stop until the model fits again.
+- **Changes of the table itself** are not in the log. A new column is not noticed. If one that the model uses is missing, runs stop until the model fits again.
 - Views and computed columns; in PostgreSQL also tables with `INHERITS`, rows that the user may not see (row level security), and publications with `WHERE`. Each is refused with a reason; a query with `abfrage` does it.
 - **Partitioned tables** need `publish_via_partition_root = true` in the publication of PostgreSQL. Attaching, detaching or switching a part with rows in it is not in the log, in SQL Server neither; read the table anew afterwards.
 - Reading from a standby of PostgreSQL. The address must be that of the main server.

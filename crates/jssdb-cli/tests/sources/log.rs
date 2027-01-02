@@ -206,13 +206,66 @@ fn what_the_log_no_longer_has_is_read_anew() {
     p.ok(&["sichern", "PROJEKT", copies.0.to_str().unwrap()]);
     let other = Project(fs::read_dir(&copies.0).unwrap().next().unwrap().unwrap().path());
     other.ok(&["quelle", "PROJEKT", "erp", &s.address("127.0.0.1")]);
-    assert!(other.load().contains("nicht mehr vollständig da"));
+    let out = other.load();
+    assert!(out.contains("nicht mehr vollständig da") && out.contains("für das frühere") && out.contains("pg_drop_replication_slot('jssdb_"), "{out}");
     assert_eq!(slots(&s), 2);
     s.sql("DELETE FROM auftrag WHERE id = 4");
     for p in [&p, &other] {
         assert!(!p.load().contains("Achtung"));
         assert_eq!(p.query("SELECT COUNT(*) AS n FROM auftrag"), ["6"]);
     }
+}
+
+/// What changes all values without a change of any row in the log.
+#[test]
+fn another_type_or_name_of_a_column_is_noticed() {
+    let Some((s, p)) = follow("log-types", "CREATE TABLE auftrag (id int PRIMARY KEY, a bigint, b bigint); INSERT INTO auftrag VALUES (1, 1, 2);
+        CREATE PUBLICATION jssdb FOR TABLE auftrag") else { return };
+    propose(&p);
+    p.load();
+    for sql in ["ALTER TABLE auftrag ADD c int", "VACUUM FULL auftrag", "ANALYZE auftrag"] {
+        s.sql(sql);
+    }
+    assert!(p.load().contains("keine neuen Änderungen"));
+    for (sql, want) in [
+        ("ALTER TABLE auftrag ALTER a TYPE numeric USING a * 100", "1|100|2"),
+        ("ALTER TABLE auftrag ALTER a TYPE numeric USING a * 2", "1|200|2"),
+        ("ALTER TABLE auftrag RENAME a TO x; ALTER TABLE auftrag RENAME b TO a; ALTER TABLE auftrag RENAME x TO b", "1|2|200"),
+    ] {
+        s.sql(sql);
+        assert!(p.load().contains("geändert oder neu angelegt"), "{sql}");
+        assert_eq!(p.query("SELECT id, a, b FROM auftrag"), [want]);
+    }
+}
+
+/// A commit that is in the log but that nobody sees yet, because it waits for a standby.
+#[test]
+fn a_commit_that_is_not_done_is_waited_for() {
+    let Some((s, p)) = follow("log-commit", "CREATE TABLE auftrag (id int PRIMARY KEY); CREATE TABLE b (id int PRIMARY KEY);
+        INSERT INTO auftrag VALUES (1); INSERT INTO b VALUES (1); CREATE PUBLICATION jssdb FOR TABLE auftrag, b") else { return };
+    propose(&p);
+    // Making the slot waits by itself, but a second table finds it there.
+    p.load();
+    p.write("tabellen/b_roh.yaml", "tabelle: b_roh\nart: rohdaten\nquelle: erp\naenderungen_von: b\nfelder:\n  id: ganzzahl\n");
+    s.sql("ALTER SYSTEM SET synchronous_standby_names = 'fehlt'");
+    s.sql("SELECT pg_reload_conf()");
+    std::thread::sleep(Duration::from_secs(1));
+    let mut c = s.client();
+    let writer = std::thread::spawn(move || c.batch_execute("INSERT INTO b VALUES (2)").unwrap());
+    std::thread::sleep(Duration::from_secs(1));
+    std::thread::scope(|all| {
+        let run = all.spawn(|| p.load());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!run.is_finished());
+        let mut c = s.client();
+        c.batch_execute("SET synchronous_commit = local").unwrap();
+        c.batch_execute("ALTER SYSTEM RESET synchronous_standby_names").unwrap();
+        c.batch_execute("SELECT pg_reload_conf()").unwrap();
+        run.join().unwrap();
+    });
+    writer.join().unwrap();
+    p.load();
+    assert_eq!(p.query("SELECT id FROM b_roh ORDER BY id"), ["1", "2"]);
 }
 
 /// Several people write at once while runs look again and again. In the end both sides are the same, and no row was

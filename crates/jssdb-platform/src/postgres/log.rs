@@ -424,8 +424,12 @@ impl Postgres {
                 Nimm die Bedingung dort heraus und filtere in der Umrechnung"));
         }
         let published: Vec<String> = row.get(3);
-        let sql = "SELECT attname::text, attgenerated <> '' FROM pg_attribute WHERE attrelid = $1 AND attnum > 0 AND NOT attisdropped ORDER BY attnum";
-        let there: Vec<(String, bool)> = self.0.query(sql, &[&oid]).map_err(|e| message(&e))?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let sql = "SELECT attname::text, attgenerated <> '', concat(attnum, ':', xmin) FROM pg_attribute WHERE attrelid = $1 AND attnum > 0 AND NOT attisdropped ORDER BY attnum";
+        let rows = self.0.query(sql, &[&oid]).map_err(|e| message(&e))?;
+        let there: Vec<(String, bool)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        // Another type or name for a column can change what all rows say, and the log does not tell.
+        let used = rows.iter().filter(|r| columns.unwrap_or_default().iter().any(|c| *c == r.get::<_, &str>(0))).map(|r| r.get::<_, String>(2));
+        let shape = crate::build::checksum(used.collect::<Vec<_>>().join(" ").as_bytes());
         for c in columns.unwrap_or_default() {
             let Some((_, computed)) = there.iter().find(|t| t.0 == *c) else {
                 let names: Vec<&str> = there.iter().map(|t| t.0.as_str()).collect();
@@ -439,7 +443,7 @@ impl Postgres {
             }
         }
         let columns = there.into_iter().filter(|(c, computed)| !computed && (published.is_empty() || published.contains(c))).map(|t| t.0).collect();
-        Ok(Known { columns, oid, name, key: if identity == "f" { Vec::new() } else { key }, stamp: row.get(0) })
+        Ok(Known { columns, oid, name, key: if identity == "f" { Vec::new() } else { key }, stamp: format!("{} {shape}", row.get::<_, String>(0)) })
     }
 
     /// Where the slot begins. `None` if there is none or if the server has thrown away what it should have kept.
@@ -504,6 +508,15 @@ impl PostgresLog {
         let (begin, there, status) = self.now.slot(&self.slot)?;
         // Another copy of the project or a restored one may have a position in a slot that is not ours or has gone on.
         let last = self.now.end()?;
+        let mut others: Vec<String> = self.readers.iter().filter_map(|r| r.2.as_ref()).map(|p| p.slot.clone()).filter(|s| *s != self.slot).collect();
+        others.sort();
+        others.dedup();
+        for other in others {
+            if self.now.slot(&other)?.1 {
+                self.warnings.push(format!("das Projekt ist eine Kopie oder kommt aus einer Sicherung, und die Datenbank hebt ihr Log noch für das frühere auf. Wird das nicht mehr \
+                    gebraucht, führt ein Verwalter der Datenbank dort aus: SELECT pg_drop_replication_slot({}); Sonst läuft dort die Platte voll", text(&other)));
+            }
+        }
         for (_, _, position) in &mut self.readers {
             *position = position.take().filter(|p| p.slot == self.slot && p.at <= last && begin.is_some_and(|b| b <= p.at));
         }
@@ -609,9 +622,16 @@ impl PostgresLog {
         if self.still.is_none() {
             // In this order, so that a transaction is either before both or after the first.
             let from = self.now.end()?;
-            let next: u64 = self.now.one("pg_snapshot_xmax(pg_current_snapshot())")?.parse().map_err(|_| ODD)?;
+            // A number of our own, because the end of a snapshot is only that of the last transaction that is done. One with
+            // a higher number may still wait for its commit, which is in the log before `from`, to reach a disk or a standby.
+            let next: u64 = if self.look { 0 } else {
+                self.now.0.batch_execute("BEGIN").map_err(|e| message(&e))?;
+                let number = self.now.one("pg_current_xact_id()");
+                self.now.0.batch_execute("ROLLBACK").map_err(|e| message(&e))?;
+                number?.parse().map_err(|_| ODD)?
+            };
             let begin = Instant::now();
-            while !self.look && self.now.one("pg_snapshot_xmin(pg_current_snapshot())")?.parse::<u64>().map_err(|_| ODD)? < next {
+            while !self.look && self.now.one("pg_snapshot_xmin(pg_current_snapshot())")?.parse::<u64>().map_err(|_| ODD)? <= next {
                 if begin.elapsed() > PATIENCE {
                     return Err(BUSY.into());
                 }
@@ -766,7 +786,7 @@ impl Log for PostgresLog {
         let missed = "in der Datenbank ist das Log seit dem letzten Lauf nicht mehr vollständig da, deshalb wurde alles neu gelesen";
         match (position, &self.found) {
             _ if anew => {}
-            (Some(p), _) if p.stamp != stamp => heard.why = format!("{name} oder die Freigabe dafür wurde in der Datenbank neu angelegt, deshalb wurde alles neu gelesen"),
+            (Some(p), _) if p.stamp != stamp => heard.why = format!("{name} oder die Freigabe dafür wurde in der Datenbank geändert oder neu angelegt, deshalb wurde alles neu gelesen"),
             (Some(p), Some(_)) if emptied(p) => heard.why = "die Tabelle wurde in der Datenbank geleert (TRUNCATE), deshalb wurde alles neu gelesen".into(),
             (Some(p), Some(found)) => {
                 let (reached, more, any) = (found.reached, found.more, found.any);

@@ -99,6 +99,10 @@ fn sql_server_tells_its_changes() {
     assert!(out.contains("nicht mehr vollständig da"), "{out}");
     assert_eq!(p.query("SELECT COUNT(*) AS n, SUM(betrag) AS s FROM auftrag"), ["3|21.00"]);
 
+    // Another type can change what all rows say.
+    sql("ALTER TABLE dbo.auftrag ALTER COLUMN zeit datetime2(0)");
+    assert!(load().contains("wurde geändert"));
+
     // A new column needs a second recording.
     sql("ALTER TABLE dbo.auftrag ADD neu int");
     let raw = p.read("tabellen/auftrag_roh.yaml");

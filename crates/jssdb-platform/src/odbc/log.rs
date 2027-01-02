@@ -130,7 +130,7 @@ impl Odbc {
         Ok(())
     }
 
-    fn known(&self, table: &str) -> Result<Known, String> {
+    fn known(&self, table: &str, columns: &[String]) -> Result<Known, String> {
         let there: Vec<String> = parts(table).iter().map(|p| ident(p)).collect();
         let sql = format!("SELECT object_id, SCHEMA_NAME(schema_id), name, RTRIM(type) FROM sys.objects WHERE object_id = OBJECT_ID({})", text(&there.join(".")));
         let row: Vec<String> = self.rows(&sql)?.into_iter().next().unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
@@ -166,7 +166,11 @@ impl Odbc {
             return Err(format!("Änderungen von {name} werden dort nicht aufgezeichnet. Ein Verwalter der Datenbank führt dort aus: {}{long}", enable(schema, short)));
         }
         let fork = self.one("CONVERT(varchar(36), recovery_fork_guid) FROM sys.database_recovery_status WHERE database_id = DB_ID()")?.unwrap_or_default();
-        Ok(Known { name, stamp: format!("{fork} {id}"), recordings })
+        // Another type for a column changes values, and nothing is recorded about that.
+        let sql = format!("SELECT name, CONCAT(column_id, ':', system_type_id, ':', max_length, ':', precision, ':', scale) FROM sys.columns WHERE object_id = {id} ORDER BY column_id");
+        let used = self.rows(&sql)?.into_iter().filter(|r| r[0].as_ref().is_some_and(|n| columns.contains(n))).filter_map(|mut r| r.pop().flatten());
+        let shape = crate::build::checksum(used.collect::<Vec<_>>().join(" ").as_bytes());
+        Ok(Known { name, stamp: format!("{fork} {id} {shape}"), recordings })
     }
 }
 
@@ -202,7 +206,7 @@ impl SqlServerLog {
     pub fn check(a: &Access, table: &str) -> Result<Logged, String> {
         let now = open(a)?;
         now.can_record()?;
-        let newest = now.known(table)?.recordings.swap_remove(0);
+        let newest = now.known(table, &[])?.recordings.swap_remove(0);
         Ok(Logged { columns: newest.columns, key: newest.key })
     }
 
@@ -210,7 +214,7 @@ impl SqlServerLog {
         let now = open(a)?;
         now.can_record()?;
         let readers = readers.into_iter().map(|r| {
-            let known = now.known(&r.relation);
+            let known = now.known(&r.relation, &r.columns);
             (r, known)
         }).collect();
         let end = now.one("CONVERT(varchar(20), sys.fn_cdc_get_max_lsn(), 2)")?.unwrap_or_else(|| "0".repeat(20));
@@ -319,7 +323,7 @@ impl SqlServerLog {
         let (reader, Ok(known)) = &self.readers[at] else { return Err(ODD.into()) };
         for second in 0..=BEGIN_SECONDS {
             // Another connection's view may be older, this one sees what is there now.
-            let all = self.now.known(&reader.relation)?;
+            let all = self.now.known(&reader.relation, &reader.columns)?;
             if let Some(begin) = all.with(&reader.columns)?.into_iter().filter_map(|r| r.begin.clone()).min() {
                 return Ok(begin);
             }
@@ -343,7 +347,7 @@ impl Log for SqlServerLog {
             _ if anew => {}
             // If the server does not say which restored state this is, only an earlier end of the log tells.
             Some(p) if p.stamp != known.stamp || p.at > self.end && p.stamp.starts_with(' ') => {
-                heard.why = format!("{} oder die ganze Datenbank wurde neu angelegt oder aus einer Sicherung geholt, deshalb wurde alles neu gelesen", known.name);
+                heard.why = format!("{} oder die ganze Datenbank wurde geändert, neu angelegt oder aus einer Sicherung geholt, deshalb wurde alles neu gelesen", known.name);
             }
             Some(p) => match known.since(&reader.columns, &p.at)? {
                 Some(r) => {
