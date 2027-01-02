@@ -50,7 +50,9 @@ fn only_queries_that_can_gain_are_rewritten() {
     let nested = "SELECT * FROM (SELECT product, SUM(amount) AS total FROM sales GROUP BY product) AS s WHERE product = 3";
     let simple = "SELECT product, SUM(amount) AS total FROM sales WHERE amount > 5 GROUP BY product ORDER BY product";
     let (small, large) = (setup(1_000), setup(30_000));
-    for (sql, db, changed) in [(STAR, &small, false), (STAR, &large, true), (nested, &large, true), (simple, &large, false)] {
+    // Only the sum under the average changes.
+    let average = "SELECT product, AVG(amount) AS mean FROM sales WHERE amount > 5 GROUP BY product ORDER BY product";
+    for (sql, db, changed) in [(average, &small, false), (average, &large, true), (STAR, &small, false), (STAR, &large, true), (nested, &large, true), (simple, &large, false)] {
         let (seen, r) = runs(sql, db, |_| false);
         assert_eq!(r.unwrap(), want(sql, db));
         assert_eq!(seen.len(), 1);
@@ -111,4 +113,17 @@ fn recursive_queries_and_errors_stay_the_same() {
     cancel.cancel();
     let r = planner.execute(&plan(STAR, &db), &db, Backend::Reference, Limits::default(), &cancel);
     assert_eq!(r.err(), Some(Error::Cancelled));
+}
+
+/// Aggregates that differ only in what they go by are two.
+#[test]
+fn the_same_value_by_different_measures() {
+    let sql = "SELECT product, ARG_MAX(amount, product + amount) AS a, ARG_MAX(amount, 0 - amount) AS b, ARG_MAX(amount, 0 - amount) AS c, AVG(amount) AS m \
+        FROM sales GROUP BY product ORDER BY product";
+    let db = setup(30_000);
+    let (seen, r) = runs(sql, &db, |_| false);
+    let rows = r.unwrap();
+    assert_eq!(rows, want(sql, &db));
+    assert!(rows.iter().any(|row| row[1] != row[2]) && rows.iter().all(|row| row[2] == row[3]));
+    assert_ne!(seen[0], *plan(sql, &db).plan());
 }

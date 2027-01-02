@@ -119,8 +119,10 @@ fn a_left_join_becomes_an_inner_one_if_rows_without_a_partner_vanish() {
     let left = |c| big().join_as(JoinKind::Left, small(), on, c);
     let near = |c, v| cmp(CmpOp::Gt, col(c), float(v));
     let sum = |n: Node| n.aggregate(vec![("a", col(0))], vec![agg("s", AggFunc::Count, Some(col(4)))]);
+    // Without NULLs, counting values is counting rows.
+    let rows = |n: Node| n.aggregate(vec![("a", col(0))], vec![agg("s", AggFunc::Count, None)]);
     let inner = || big().join(small().filter(near(1, 1.0)), on);
-    check(sum(left(None).filter(near(4, 1.0))), sum(inner()));
+    check(sum(left(None).filter(near(4, 1.0))), rows(inner()));
     check(
         left(None).filter(near(4, 1.0)),
         inner().project(vec![
@@ -132,7 +134,7 @@ fn a_left_join_becomes_an_inner_one_if_rows_without_a_partner_vanish() {
         ]),
     );
     // The condition of the join holds for all rows that stay.
-    check(sum(left(Some(lt(1, 9))).filter(near(4, 1.0))), sum(big().filter(lt(1, 9)).join(small().filter(near(1, 1.0)), on)));
+    check(sum(left(Some(lt(1, 9))).filter(near(4, 1.0))), rows(big().filter(lt(1, 9)).join(small().filter(near(1, 1.0)), on)));
     // These filters keep rows without a partner, or could fail for them.
     for f in [is_null(col(4)), or(near(4, 1.0), lt(1, 9)), and(near(4, 1.0), cmp(CmpOp::Lt, plus_one(3), int(9)))] {
         let n = sum(left(None).filter(f));
@@ -145,7 +147,7 @@ fn smaller_join_input_moves_to_the_right() {
     let names = || vec![("k", col(3)), ("y", col(4)), ("a", col(0)), ("b", col(1)), ("x", col(2))];
     check(small().join(big(), &[(0, 1)]), big().join(small(), &[(1, 0)]).project(names()));
     // The restoring projection disappears into the aggregate.
-    let count = |c| vec![agg("n", AggFunc::Count, Some(col(c)))];
+    let count = |c| vec![agg("n", AggFunc::Max, Some(col(c)))];
     check(
         small().join(big(), &[(0, 1)]).aggregate(vec![("k", col(0))], count(4)),
         big().join(small(), &[(1, 0)]).aggregate(vec![("k", col(3))], count(2)),
@@ -272,5 +274,44 @@ fn a_semi_join_moves_to_where_its_key_comes_from() {
             dim().join(fact, on).project(vec![("id", col(0)), ("tag", col(1)), ("k", nullable(2, DataType::Int64)), ("v", nullable(3, DataType::Int64))])
         };
         check_reduced(plan(), if kind == JoinKind::Semi { inner() } else { plan() });
+    }
+}
+
+#[test]
+fn averages_add_up_integers() {
+    let sum = |name, e| agg(name, AggFunc::Sum, Some(e));
+    let count = |name, e| agg(name, AggFunc::Count, e);
+    let by = || vec![("g", col(1))];
+    check(
+        big().aggregate(by(), vec![count("n", Some(col(0))), sum("s", to_f64(col(0))), count("m", None), sum("i", col(0)), sum("t", to_f64(col(1)))]),
+        big().aggregate(by(), vec![count("n", None), sum("s", col(0)), sum("t", col(1))])
+            .project(vec![("g", col(0)), ("n", col(1)), ("s", to_f64(col(2))), ("m", col(1)), ("i", col(2)), ("t", to_f64(col(3)))]),
+    );
+    // NULLs are not counted, and nothing is known about the size of a sum behind a join or an expression.
+    for kept in [
+        || big().aggregate(vec![], vec![agg("n", AggFunc::Count, Some(col(1))), agg("m", AggFunc::Count, None)]),
+        || big().aggregate(vec![], vec![agg("s", AggFunc::Sum, Some(to_f64(plus_one(0))))]),
+        || big().join(small(), &[(0, 0)]).aggregate(vec![], vec![agg("s", AggFunc::Sum, Some(to_f64(col(0))))]),
+    ] {
+        check(kept(), kept());
+    }
+    // Zeros of both signs are equal, but not what is divided by them.
+    let least = |name, zero| agg(name, AggFunc::Min, Some(arith(ArithOp::Div, col(2), float(zero))));
+    let kept = || big().aggregate(vec![], vec![least("a", 0.0), least("b", -0.0)]);
+    check(kept(), kept());
+}
+
+/// A float has room for 53 bits, so longer integers are rounded before they are added.
+#[test]
+fn averages_of_long_integers_stay_sums_of_floats() {
+    for (long, turned) in [((1i64 << 53) / 3, true), ((1 << 53) / 3 + 1, false), (i64::MIN, false)] {
+        let mut db = Database::default();
+        let rows: Vec<_> = [long, 1, 2].iter().map(|v| vec![Value::Int64(*v)]).collect();
+        db.insert("t", Table::from_rows(vec![Field::new("a", DataType::Int64, false)], &rows).unwrap());
+        let mut stats = Statistics::default();
+        stats.collect("t", db.table("t").unwrap());
+        let p = scan("t", &[0]).aggregate(vec![], vec![agg("s", AggFunc::Sum, Some(to_f64(col(0))))]);
+        let new = rewrite(&validate(p.into_plan(&db), &db).unwrap(), &db, &stats);
+        assert_eq!(matches!(new.root(), Node::Project { .. }), turned, "{long}");
     }
 }

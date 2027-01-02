@@ -1,5 +1,6 @@
 //! Runs plans on a given backend, rewritten if that can pay. What chooses the backend too is `jssdb-engine`.
 
+use crate::sums::has_averages;
 use crate::{Statistics, repeated, rewrite};
 use jssdb_execution::{Backend, Limits, QueryResult, execute_with, recursions, share};
 use jssdb_jqir::{Node, ValidatedPlan};
@@ -42,7 +43,12 @@ impl Planner {
     ) -> Result<T> {
         cancel.check()?;
         if !can_gain(plan, db) {
-            return run(plan, db, limits);
+            if !(reads_much(plan, db) && plan.plan().recursions.is_empty() && has_averages(plan.root())) {
+                return run(plan, db, limits);
+            }
+            // How large the sums get is known only of columns that are loaded. Nothing else here needs statistics.
+            db.load_within(plan.root(), cancel)?;
+            return run(&rewrite(plan, db, &Statistics::default()), db, limits);
         }
         plan.check_dependencies(db)?;
         if let Some(p) = recursions(plan, db, backend, limits, cancel)? {
@@ -113,11 +119,16 @@ fn outdated(s: Option<&Statistics>, plan: &ValidatedPlan, db: &Database) -> Vec<
 /// Whether a plan reads a large table in a way that leaves something to improve.
 fn can_gain(plan: &ValidatedPlan, db: &Database) -> bool {
     let p = plan.plan();
+    (!p.recursions.is_empty() || !is_simple(&p.root)) && reads_much(plan, db)
+}
+
+fn reads_much(plan: &ValidatedPlan, db: &Database) -> bool {
+    let p = plan.plan();
     let mut large = false;
     let mut look = |n: &Node| n.each_scan(&mut |table, _| large |= db.table(table).is_some_and(|t| t.rows() >= MIN_ROWS));
     look(&p.root);
     p.recursions.iter().for_each(|r| [&r.first, &r.step].into_iter().for_each(&mut look));
-    large && (!p.recursions.is_empty() || !is_simple(&p.root))
+    large
 }
 
 /// Whether a plan reads one table and drops rows before anything else. The backend does that as well as it can.
