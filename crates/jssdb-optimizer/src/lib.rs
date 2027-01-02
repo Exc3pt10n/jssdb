@@ -26,6 +26,7 @@ pub use cost::{
     BackendId, BackendKind, CalibrationConfig, CalibrationReport, CostModel, FitOutcome, FitReport,
     ModelStore, PlanFeatures, Prediction, Rejection, calibrate,
 };
+pub use expr::{children, for_each_column, substitute, substituted_size};
 pub use estimate::{ColumnUse, Estimate, estimate, q_error, unpruned_features};
 pub use learner::{Candidate, ChangeReason, Choice, Decision, Learner, LearnerConfig, Loaded, Outcome, PolicyChange};
 pub use planner::Planner;

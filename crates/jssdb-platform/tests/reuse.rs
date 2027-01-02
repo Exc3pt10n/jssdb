@@ -342,7 +342,7 @@ fn numbers_that_begin_again_replace_nothing() {
     let old = repairs(1, 2032, &["Nord", "Ost", "West", "Nord", "Mitte", "Ost", "Ost", "West", "Ost", "Ost", "West", "Süd", "Ost"]);
     f.write("daten/Reparaturen 2033.csv", &old);
     let run = f.ok(&["ausfuehren"]);
-    assert!(run.contains("1 Zeilen neu, 12 geändert") && !run.contains("Beginnen die Nummern"), "{run}");
+    assert!(run.contains("1 Zeilen neu, 1 geändert") && !run.contains("Beginnen die Nummern"), "{run}");
 
     // Months, a text before the number, and numbers that go on.
     let said = suggest("Pannen_2030-04.csv", "Fall;Ort;Tag\nP-001;Ulm;01.04.2030\nP-002;Kiel;02.04.2030\nP-003;Ulm;02.04.2030\n");

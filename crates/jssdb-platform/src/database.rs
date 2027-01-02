@@ -490,6 +490,17 @@ pub fn adds_floats(sql: &str, db: &Database) -> bool {
     within(plan.root(), &plan, db)
 }
 
+/// What expressions over the columns of a table yield for each of its rows, in their order. For few rows at a time.
+pub fn each_row(t: Table, exprs: Vec<Expr>) -> jssdb_types::Result<Table> {
+    let root = Node::Scan { table: "t".into(), columns: (0..t.columns().len()).collect() };
+    let exprs = exprs.into_iter().enumerate().map(|(i, e)| (format!("c{i}"), e)).collect();
+    let mut db = Database::default();
+    db.insert("t", t);
+    let plan = validate(Node::Project { exprs, input: root.into() }.into_plan(&db), &db)?;
+    let room = Room { bytes: usize::MAX, dir: None };
+    collect(&plan, &db, VectorOptions::default().with_threads(1), limits(&db), room, &Cancel::new())
+}
+
 /// The columns that a query yields, or the line of a mistake and what it is.
 pub fn output(sql: &str, db: &Database) -> Result<Vec<Field>, (usize, String)> {
     let q = jssdb_sql::compile(sql, db).map_err(|e| (e.line, e.to_string()))?;

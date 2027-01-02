@@ -1593,17 +1593,31 @@ fn computed_tables_follow_others() {
         ("rang_aller", false, "SELECT produkt, monat, gruppe, RANK() OVER (ORDER BY menge) AS menge FROM stand"),
         ("enthalten", true, "SELECT produkt, monat, gruppe, menge FROM stand WHERE produkt IN (SELECT produkt FROM alle WHERE menge > 6)"),
         ("nicht_enthalten", true, "SELECT produkt, monat, gruppe, menge FROM stand s WHERE NOT EXISTS (SELECT 1 FROM alle a WHERE a.produkt = s.produkt AND a.menge > 6)"),
+        ("nicht_in", false, "SELECT produkt, monat, gruppe, menge FROM stand WHERE produkt NOT IN (SELECT produkt FROM alle WHERE menge > 6)"),
+        ("nicht_in_leer", false, "SELECT 'x' AS produkt, 0 AS monat, 'x' AS gruppe, menge FROM stand WHERE gruppe NOT IN (SELECT gruppe FROM alle WHERE menge > 6)"),
         ("anteil", false, "SELECT produkt, monat, gruppe, (SELECT SUM(menge) FROM stand) AS menge FROM stand"),
         ("erste", false, "SELECT produkt, monat, gruppe, menge FROM stand ORDER BY menge DESC, produkt, monat LIMIT 3"),
         ("mit_sich", true, "SELECT a.produkt, a.monat, b.gruppe, b.menge FROM stand a JOIN stand b ON a.produkt = b.produkt AND a.monat < b.monat"),
         ("mit_sich_quer", false, "SELECT a.produkt, a.monat, b.gruppe, b.menge FROM stand a JOIN stand b ON a.produkt = b.gruppe"),
         ("verschiedene", true, "SELECT DISTINCT produkt, 0 AS monat, gruppe, 0 AS menge FROM stand"),
-        ("gerechnet", false, "SELECT 'x' AS produkt, monat + 1 AS monat, 'x' AS gruppe, SUM(menge) AS menge FROM stand GROUP BY monat + 1"),
+        ("gerechnet", true, "SELECT 'x' AS produkt, monat + 1 AS monat, 'x' AS gruppe, SUM(menge) AS menge FROM stand GROUP BY monat + 1"),
+        ("gerechnet_zwei", true, "SELECT k AS produkt, 0 AS monat, 'x' AS gruppe, SUM(menge) AS menge FROM (SELECT CASE WHEN gruppe IS NULL THEN 'ohne' ELSE gruppe || produkt END AS k, menge FROM stand) a GROUP BY k"),
+        ("gerechnet_gleich", true, "SELECT a.k AS produkt, 0 AS monat, b.gruppe, a.menge FROM (SELECT produkt || monat AS k, menge FROM stand) a JOIN (SELECT produkt || monat AS k, gruppe FROM stand) b ON a.k = b.k"),
+        ("gerechnet_ungleich", false, "SELECT a.k AS produkt, 0 AS monat, b.gruppe, a.menge FROM (SELECT produkt || monat AS k, menge FROM stand) a JOIN (SELECT gruppe || monat AS k, gruppe FROM stand) b ON a.k = b.k"),
+        ("gemischt", false, "SELECT 'x' AS produkt, SUM(menge) + 1 AS monat, 'x' AS gruppe, COUNT(*) AS menge FROM stand"),
+        ("zwei_wege", true, "SELECT s.produkt || s.monat AS produkt, 0 AS monat, g.gruppe || g.produkt AS gruppe, SUM(s.menge) AS menge FROM stand s JOIN gruppen g ON g.produkt = s.produkt GROUP BY s.produkt || s.monat, g.gruppe || g.produkt"),
+        ("zwei_wege_links", true, "SELECT s.produkt || s.monat AS produkt, 0 AS monat, g.gruppe, s.menge FROM stand s LEFT JOIN gruppen g ON g.produkt = s.produkt"),
+        ("nach_ganzer", true, "SELECT produkt, monat, gruppe, menge FROM rang_aller WHERE menge > 3"),
+        ("stufen", false, "WITH RECURSIVE r AS (SELECT gruppe, 0 AS tiefe FROM stand WHERE menge > 9 UNION SELECT gruppe, tiefe + 1 AS tiefe FROM r WHERE tiefe < 3) \
+            SELECT s.produkt, s.monat, r.gruppe, s.menge FROM stand s JOIN r ON r.tiefe = s.monat"),
         ("kette", true, "SELECT produkt, monat, gruppe, SUM(menge) AS menge FROM vereint GROUP BY produkt, monat, gruppe HAVING SUM(menge) > 2"),
         ("kette_zwei", true, "SELECT k.produkt, k.monat, k.gruppe, k.menge - f.menge AS menge FROM kette k JOIN fenster f ON f.produkt = k.produkt AND f.monat = k.monat"),
     ];
     let mut followed = std::collections::BTreeMap::new();
-    for round in 0..5 {
+    // Steps in which a table without a column that comes from both of two changed tables followed them, and in which one
+    // that was computed as a whole was not stored as one.
+    let (mut both, mut partly) = (0, 0);
+    for round in 0..8 {
         let f = Folder::new("follow");
         for (name, ty) in [("produkt", "text"), ("monat", "ganzzahl"), ("gruppe", "text")] {
             f.write(&format!("p/merkmale/{name}.yaml"), format!("merkmal: {name}\ntyp: {ty}\n"));
@@ -1623,13 +1637,15 @@ fn computed_tables_follow_others() {
         f.write("p/tabellen/je_produkt.yaml", format!("tabelle: je_produkt\nart: bestand\nschluessel: produkt\n{measure}aus: je_produkt.sql\n"));
         f.write("p/je_produkt.sql", "SELECT produkt, menge FROM stand");
         for step in 0..6 {
-            if step == 0 || random(3) == 0 {
-                let lines: String = (0..20).filter(|_| random(4) > 0).map(|p| format!("p{p},g{}\n", (p * 7 + usize::from(p % 6 == step)) % 3)).collect();
+            if step == 0 || step == 3 || random(3) == 0 {
+                let lines: String = (0..20).filter(|p| random(4) > 0 || *p == 3).map(|p| format!("p{p},g{}\n", (p * 7 + usize::from(p % 6 == step)) % 3)).collect();
                 f.write("p/g.csv", format!("produkt,gruppe\n{lines}"));
             }
             let count = if step == 0 { 80 } else { random(4) };
             let mut line = |_| format!("p{},{},{},{}\n", random(20), random(4), ["", "g0", "g1", "p1"][random(4) as usize], random(9) as i64 - 1);
-            f.write("p/a.csv", format!("produkt,monat,gruppe,menge\n{}", (0..count).map(&mut line).collect::<String>()));
+            // In this step p3 moves to another group and sells something.
+            let both_change = if step == 3 { format!("p3,1,g0,{}\n", 20 + round) } else { String::new() };
+            f.write("p/a.csv", format!("produkt,monat,gruppe,menge\n{}{both_change}", (0..count).map(&mut line).collect::<String>()));
             let out = f.ok(&["ausfuehren", "@p"]);
             for (name, sql) in queries.iter().map(|q| (q.0, q.2)).chain([("je_produkt", "SELECT produkt, SUM(menge) AS menge FROM stand GROUP BY produkt")]) {
                 let (mut got, mut want) = (f.query(&format!("SELECT * FROM {name}")), f.query(sql));
@@ -1637,14 +1653,17 @@ fn computed_tables_follow_others() {
                 want.sort();
                 assert_eq!(got, want, "{name} in round {round} step {step}: {out}");
                 let line = out.lines().find(|l| l.starts_with(&format!("{name}: "))).unwrap();
-                *followed.entry(name).or_insert(0) += usize::from(line.contains("davon anders") || line.contains("betreffen sie nicht"));
+                *followed.entry(name).or_insert(0) += usize::from(line.contains("Zeilen neu berechnet") || line.contains("betreffen sie nicht"));
             }
+            let says = |table: &str, what: &str| out.lines().any(|l| l.starts_with(&format!("{table}: ")) && l.contains(what));
+            both += usize::from(step > 0 && says("gruppen", "geändert") && says("stand", "geändert") && says("zwei_wege", "Zeilen neu berechnet"));
+            partly += usize::from(says("rang_aller", "Zeilen davon anders"));
         }
     }
     for (name, may, _) in queries {
         assert_eq!(followed[name] > 0, may, "{name}: {followed:?}");
     }
-    assert!(followed["je_produkt"] > 0);
+    assert!(followed["je_produkt"] > 0 && both > 0 && partly > 0, "{followed:?} {both} {partly}");
 }
 
 #[test]
@@ -1655,7 +1674,7 @@ fn a_run_stores_everything_or_nothing_and_only_what_is_new() {
     assert!(out.contains("absatz: 6 Zeilen (vorher 6), unverändert") && !out.contains("plattform_stand"), "{out}");
     f.write("p/daten/absatz.csv", SALES.replace("8.02.2027;0020", "8.02.2027;0030").replace("05.01.2027;0020;Mutter;Nord;50", "05.01.2027;0020;Mutter;Nord;51"));
     let out = f.ok(&["ausfuehren", "@p"]);
-    assert!(out.contains("absatz: 7 Zeilen (vorher 6), 1 Zeilen neu, 5 geändert"), "{out}");
+    assert!(out.contains("absatz: 7 Zeilen (vorher 6), 1 Zeilen neu, 1 geändert"), "{out}");
     // How the file is written was wrong: what it still holds is read again.
     f.change("p/tabellen/absatz_roh.yaml", "umsatz: {typ: \"dezimal(15,2)\"", "umsatz: {typ: text");
     let e = f.app(&["ausfuehren", "@p"]).unwrap_err();
@@ -1996,10 +2015,10 @@ fn every_run_says_what_it_did_to_each_table() {
     f.ok(&["ausfuehren", "@p"]);
     assert!(!f.ok(&["laeufe", "@p"]).contains("Fehler seit"));
 
-    // One table anew, with what follows from it.
+    // One table anew, with what follows from it. That comes out as before, so it is no news.
     let before = steps().len();
     assert!(f.ok(&["ausfuehren", "@p", "--tabelle", "absatz_roh"]).contains("absatz_roh: 11 Zeilen (vorher 11), neu eingelesen"));
-    assert_eq!(steps().len(), before + 2);
+    assert_eq!(steps().len(), before + 1);
     assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["6"]);
     let e = |args: &[&str]| f.app(args).unwrap_err();
     assert!(e(&["ausfuehren", "@p", "--tabelle", "absatz_rho"]).contains("'absatz_rho' gibt es im Modell nicht"));
