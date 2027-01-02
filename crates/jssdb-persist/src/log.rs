@@ -75,6 +75,21 @@ fn head_at(log: &[u8], at: usize, mark: u32) -> Option<(u32, u64, u32)> {
     candidate(log, at).filter(|(_, m)| *m == mark).map(|(head, _)| head)
 }
 
+/// Whether an intact frame or seal of this log is at `at` that was written to another place. No torn
+/// write leaves one, so bytes before it were inserted or are missing.
+fn moved(log: &[u8], at: usize, mark: u32) -> bool {
+    let Some(((_, len, payload_crc), _)) = candidate(log, at) else { return false };
+    let from = at + HEAD;
+    let end = usize::try_from(len).ok().and_then(|n| from.checked_add(n)).filter(|e| *e <= log.len());
+    if end.is_none_or(|e| crc32c(&log[from..e]) != payload_crc) {
+        return false;
+    }
+    let head: &[u8; HEAD] = log[at..from].try_into().expect("a whole head");
+    let crc = u32::from_le_bytes(head[16..].try_into().expect("4 bytes")) ^ mark;
+    // Seldom gets here, so it may take as long as reading the log.
+    (HEADER..log.len() * 2).any(|p| p != at && head_crc(head, 0, p as u64) == crc)
+}
+
 /// The intact content of a log.
 pub(crate) struct Scan {
     pub payloads: Vec<Range<usize>>,
@@ -122,7 +137,10 @@ pub(crate) fn scan(log: &[u8], id: u64) -> Result<Scan> {
             None => break (at, at + 1),
         }
     };
-    if (behind..log.len()).any(|p| head_at(log, p, mark).is_some()) {
+    // Where bytes are missing, what came behind a broken frame now begins inside of it. Nothing
+    // came behind a seal.
+    let shifted = || kept == at && (at + 1..log.len()).any(|p| moved(log, p, mark));
+    if (behind..log.len()).any(|p| head_at(log, p, mark).is_some()) || shifted() {
         return corrupt(format!("log is damaged at byte {at}, before intact entries"));
     }
     let discarded = log.len().saturating_sub(kept) as u64;
@@ -323,6 +341,31 @@ mod tests {
             assert_eq!(read(&dir, "l").unwrap()[..before], bytes[..before]);
             assert_eq!(read(&dir, "l").unwrap().len(), before + HEAD);
         }
+        drop(dir);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_log_whose_bytes_have_moved_is_damaged() {
+        let path = std::env::temp_dir().join(format!("jssdb-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let dir = RealDir::open(&path).unwrap();
+        let entries: Vec<Vec<u8>> = (1..6).map(|n| vec![n; 300]).collect();
+        drop(Log::create(&dir, "l", 1, entries.iter().map(Vec::as_slice)).unwrap());
+        let whole = read(&dir, "l").unwrap();
+        for at in (HEADER..whole.len() - HEAD).step_by(7) {
+            for bytes in [[&whole[..at], b"x", &whole[at..]].concat(), [&whole[..at], &whole[at + 1..]].concat(), [&whole[..at], &[0; 700], &whole[at..]].concat()] {
+                assert!(scan(&bytes, 1).is_err(), "{at}");
+            }
+            // What a crash leaves is no damage, neither with an entry of another log in it.
+            assert!(scan(&whole[..at], 1).is_ok(), "{at}");
+        }
+        let other = whole[HEADER..HEADER + 340].to_vec();
+        drop(Log::create(&dir, "m", 1, [&other[..], &other].into_iter()).unwrap());
+        let mut torn = read(&dir, "m").unwrap();
+        torn[HEADER + HEAD + 1] ^= 1;
+        torn.truncate(HEADER + HEAD + 340);
+        assert!(scan(&torn, 1).is_ok());
         drop(dir);
         std::fs::remove_dir_all(&path).unwrap();
     }
