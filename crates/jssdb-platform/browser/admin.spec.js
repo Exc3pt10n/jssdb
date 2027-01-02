@@ -91,7 +91,7 @@ test.describe("with the package for Linux", () => {
   test("the pages name its commands, with the project", async ({ platform }) => {
     const name = platform.project.split(/[\\/]/).at(-1);
     const page = await platform.signIn("adam", "#verwaltung/zustand");
-    await expect(page.locator("#inhalt")).toContainText(`jssdb-server app nachricht ${name}`);
+    await expect(page.locator("#inhalt")).toContainText(`jssdb-server app quelle ${name}`);
     await expect(page.locator("#inhalt")).not.toContainText("jssdb app");
     await page.goto("/#verwaltung/sicherungen");
     await expect(page.locator("#inhalt pre")).toContainText("jssdb-server app wiederherstellen");

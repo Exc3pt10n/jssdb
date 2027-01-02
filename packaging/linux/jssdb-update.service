@@ -1,0 +1,12 @@
+# Von jssdb-server installiert und bei jedem Update ersetzt. Ein Proxy gehört in 'systemctl edit jssdb-update', als
+# Environment=HTTPS_PROXY=http://proxy.firma.de:3128
+[Unit]
+Description=JSSDB, update to the newest version
+Documentation=https://github.com/Exc3pt10n/jssdb/blob/main/docs/running-on-a-server.md
+
+[Service]
+Type=oneshot
+# Through bash, because SELinux lets services start that, but not every script.
+ExecStart=/bin/bash /opt/jssdb/aktuell/jssdb-server update --auf-anfrage
+PrivateTmp=yes
+ProtectHome=yes

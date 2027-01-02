@@ -1,6 +1,7 @@
 //! Reports and planning forms in a browser.
 
 mod admin;
+mod settings;
 
 use crate::answers::Answers;
 use crate::functions;
@@ -103,6 +104,8 @@ pub struct Options {
     pub second_backup: Option<PathBuf>,
     /// Bytes that should be free on the disks of the project and the backups, instead of what is usual.
     pub least_room: Option<u64>,
+    /// Where to ask for a new version of the program, if that goes from the browser. See `updates`.
+    pub updates: Option<PathBuf>,
 }
 
 /// From one check of all table files to the next, and if one of them is damaged.
@@ -250,6 +253,8 @@ struct Web {
     current: Mutex<Option<Current>>,
     /// Whom to tell about failed runs, by name and kind, and why somebody could not be reached.
     told: Mutex<Vec<(String, String, String)>>,
+    /// See `Options`.
+    updates: Option<PathBuf>,
     /// How many bytes of the table files stay in memory between requests.
     cache: usize,
 }
@@ -272,7 +277,7 @@ fn tell_deletion(watch: &Watch, done: bool) {
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
     jssdb_hardware::return_large_memory();
     let addr = listener.local_addr()?;
-    let Options { data, tls, backups, second_backup, least_room } = options;
+    let Options { data, tls, backups, second_backup, least_room, updates } = options;
     let start = now();
     let mut store = store;
     let verify = store.verifier();
@@ -320,7 +325,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     watch::expect_rooms(&watch, &folders);
     watch.expect(DELETION, ANY_TIME);
     tell_deletion(&watch, deleted);
-    let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), updates, cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();

@@ -65,7 +65,14 @@ Die anderen Seiten der Verwaltung zeigen:
 - **Sicherungen:** wann zuletzt wohin gesichert wurde, welche Kopien es gibt und mit welchem Befehl du sie zurückholst.
 - **Ausgelieferte Stände:** wer wann welches Modell gebracht hat, was hier freigegeben ist und wer freigeben darf.
 
-**Nur auf dem Server** gehen weiterhin: wer freigeben darf, Passwörter von Quellen, Firmenanmeldung, Zertifikat, Nachrichten, Sicherungen zurückholen und neue Versionen. Wer nur an ein Passwort gelangt, kommt daran also nicht.
+Zwei weitere Seiten stellen etwas ein, auch sie nur mit deinem eigenen Passwort:
+
+- **Quellen:** Adresse und Passwort einer Quelle einrichten, testen, ändern und löschen. Gespeichert wird erst, wenn die Quelle antwortet. Ein gespeichertes Passwort zeigt die Seite nie. Änderst du die Adresse, gib es noch einmal ein, damit es nie an einen fremden Rechner geht. Adressen mit `odbc:` richtest du nur auf dem Server ein, denn sie laden dort ein Programm. Ihr Passwort kannst du im Browser erneuern.
+- **Nachrichten:** wer per Mail oder Teams erfährt, dass etwas nicht stimmt. Vor dem Speichern geht eine Probe hinaus. Wer bisher benachrichtigt wurde, erfährt von der Änderung.
+
+Unter **Zustand** spielst du auch [eine neue Version](#eine-neue-version-einspielen) ein, wenn das auf dem Server erlaubt ist.
+
+**Nur auf dem Server** gehen weiterhin: wer freigeben darf, Adressen mit `odbc:`, Firmenanmeldung, Zertifikat, Sicherungen zurückholen, das Geheimnis für `/metrics`, und ob Updates im Browser erlaubt sind. Wer nur an ein Passwort gelangt, kommt daran also nicht.
 
 **Die Rollen schützen die Seite, nicht die Dateien.** Wer den Ordner des Projekts lesen kann, kann auch die Datenbank lesen. Gib den Ordner also nur denen frei, die alles sehen dürfen.
 
@@ -249,7 +256,7 @@ Stand der Tabellen:
 
 ### Nachrichten bei Fehlern
 
-JSSDB schreibt eine Mail oder in einen Kanal von Teams, wenn etwas nicht stimmt:
+JSSDB schreibt eine Mail oder in einen Kanal von Teams, wenn etwas nicht stimmt. Das richtest du im Browser unter **Verwaltung**, **Nachrichten** ein oder mit einem Befehl:
 
 ```sh
 jssdb app nachricht verkauf it smtp://lader@mail.firma.de:587 --an it@firma.de --von jssdb@firma.de
@@ -379,7 +386,17 @@ Was neu ist und was du vorher tun musst, steht in der [Liste der Änderungen](..
 
 **Dass es eine neue Version gibt,** zeigt die Seite allen mit der Rolle `alles`. Dafür fragt JSSDB einmal am Tag bei GitHub nach. Installiert wird dabei nichts. GitHub erfährt nur, von welcher Internetadresse gefragt wurde, nichts über euer Projekt oder eure Version. Ohne Internet geschieht nichts. Mit `--ohne-versionshinweis` beim Starten schaltest du die Nachfrage ab, auf einem Linux-Server in der Zeile `OPTIONEN` von `/etc/jssdb/verkauf.conf`.
 
-Auf einem Linux-Server mit dem [Paket](#als-dienst-auf-einem-linux-server) macht das ein einziger Befehl. Sonst:
+Auf einem Linux-Server mit dem [Paket](#als-dienst-auf-einem-linux-server) macht das ein einziger Befehl, `jssdb-server update`. Er holt die neueste Version, sichert alle Projekte und tauscht das Programm. Startet ein Projekt damit nicht, kommt die alte Version zurück.
+
+**Im Browser** geht es dort auch, wenn du es einmal auf dem Server erlaubst:
+
+```sh
+jssdb-server update-im-browser an
+```
+
+Danach steht unter **Verwaltung**, **Zustand** neben einer neuen Version der Knopf **Update einspielen**. Er betrifft alle Projekte auf dem Server, und alle müssen sich danach neu anmelden. Die Seite gibt nur den Anstoß: Was installiert wird, bestimmt der Server, und das ist immer die neueste veröffentlichte Version. Ob sie unverändert ist, prüft er an einer Prüfsumme, die ebenfalls bei GitHub liegt. Eine eigene Signatur gibt es noch nicht.
+
+Ohne das Paket:
 
 1. Beende die Seite und mach eine Sicherung.
 2. Ersetze das Programm. Unter Windows installierst du das neue Setup einfach darüber. Behalte das alte.

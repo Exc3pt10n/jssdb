@@ -28,7 +28,7 @@ Wer ausliefert, braucht einen eigenen Nutzer mit der Rolle `alles`. So steht im 
 jssdb-server app nutzer verkauf dora --rollen alles
 ```
 
-Lädt das Modell aus Datenbanken oder Datenströmen, richtest du auch diese auf dem Server ein, mit `jssdb-server app quelle verkauf …`.
+Lädt das Modell aus Datenbanken oder Datenströmen, richtest du auch diese auf dem Server ein, mit `jssdb-server app quelle verkauf …` oder im Browser unter [Verwaltung, Quellen](betreiben.md#nutzer-im-browser-verwalten).
 
 ## Einmal: das Projekt in Git legen
 

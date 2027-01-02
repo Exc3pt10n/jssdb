@@ -23,7 +23,7 @@ use crate::setup;
 use crate::ship;
 use crate::source::{Look, fits};
 use crate::testdata;
-use crate::newer::keep_asking;
+use crate::newer::{fetch, keep_asking};
 use crate::transport::Transport;
 use crate::build::testdata as tests;
 use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
@@ -31,7 +31,7 @@ use crate::forward::Goal;
 use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
 use crate::company::{self, Company, Way};
-use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
+use crate::connect::{Access, Links, Sources, Trust};
 use crate::stream::is_stream;
 use crate::suggest::{check_new, sap_part, InCloud, Sample, Suggestion, name_of, series, suggest, suggest_from, suggest_stream, suggest_table, Told};
 use crate::web::{FOR_OTHERS, Options, serve};
@@ -114,6 +114,8 @@ jssdb app - Anwendungen aus Textdateien
            [--frei-mindestens 50GB]               eine Nachricht schicken, wenn auf der Platte weniger
                                                   frei ist (sonst unter 10 %, höchstens 20 GB)
            [--ohne-versionshinweis]               nicht bei GitHub nachsehen, ob es eine neuere Version gibt
+  jssdb app neue-version ORDNER                   das Linux-Paket der neuesten Version in diesen Ordner holen, wenn
+                                                  sie neuer ist, und mit seiner Prüfsumme vergleichen
   jssdb app ueberwachung PROJEKT [--neu | --loeschen]
                                                   das Geheimnis, mit dem eure Überwachung die Messwerte
                                                   der Seite unter /metrics lesen darf, erneuern oder löschen
@@ -464,7 +466,9 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             Ok(())
         }
         ["quelle", project, name] if delete => {
-            let_go_of_log(Path::new(project), name, out)?;
+            if let Some(said) = setup::let_go_of_log(Path::new(project), name)? {
+                say(out, &said)?;
+            }
             Sources::of(&existing(Path::new(project))?).change(&user(), |all| all.remove(name).map(|_| ()).ok_or(format!("die Quelle '{name}' gibt es nicht")))?;
             say(out, &format!("'{name}' ist gelöscht. Geladene Daten bleiben"))
         }
@@ -544,6 +548,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             })?;
             say(out, &format!("'{name}' ist eingerichtet: {shown}. Das steht nur auf diesem Rechner, in zugang/{}.\nProbe schicken: jssdb app nachricht {project} {name} --testen", notify::FILE))
         }
+        ["neue-version", folder] => say(out, &fetch(&existing(Path::new(folder))?)?),
         ["ueberwachung", project] => {
             let secret = Secret::of(&existing(Path::new(project))?);
             match (delete, anew) {
@@ -924,7 +929,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             if !quiet {
                 keep_asking();
             }
-            serve(&listener, p, s, Options { data: Some(database(project)), tls, backups: into.map(PathBuf::from), second_backup: second.map(PathBuf::from), least_room }).map_err(|e| e.to_string())
+            serve(&listener, p, s, Options { data: Some(database(project)), tls, backups: into.map(PathBuf::from), second_backup: second.map(PathBuf::from), least_room, updates: std::env::var_os(crate::updates::VARIABLE).map(PathBuf::from) }).map_err(|e| e.to_string())
         }
         _ => Err(format!("so geht der Befehl nicht\n\n{USAGE}")),
     }
@@ -1348,15 +1353,9 @@ fn fetch_tests(
 
 /// Remember a database once it has answered.
 fn add_source(project: &Path, name: &str, mut access: Access, out: &mut dyn Write) -> Done {
+    setup::check_source(name, &access)?;
     let address = access.address.clone();
-    let (address, is_rest) = (address.as_str(), address.starts_with(crate::rest::PREFIX));
-    if (access.sign.is_some() || access.sends) && !is_rest {
-        return Err("--anmeldung und --darf-senden gehören nur zu Adressen, die mit rest: beginnen".into());
-    }
-    if !is_name(name) {
-        return Err(format!("'{name}' geht nicht als Name: nur Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
-    }
-    check_address(address)?;
+    let address = address.as_str();
     access.password = Some(ask_password(name)?).filter(|p| !p.is_empty());
     if let Some(a) = advice(address) {
         say(out, &a)?;
@@ -1364,42 +1363,21 @@ fn add_source(project: &Path, name: &str, mut access: Access, out: &mut dyn Writ
     if address.starts_with(crate::odata::PREFIX) {
         say(out, crate::odata::ADVICE)?;
     }
-    let stream = is_stream(address);
-    let cloud = is_cloud(address);
-    let found = match stream {
-        _ if cloud => Cloud::connect(&access)?.check().map(|()| "Dateien lassen sich auflisten".into())?,
-        true => crate::stream::connect(&access, project, name)?.check()?,
-        false => format!("{} Tabellen sind lesbar", connect(&access)?.tables()?.len()),
-    };
+    let found = setup::try_source(project, name, &access)?;
     fs::create_dir_all(project).map_err(|e| format!("{}: {e}", project.display()))?;
     Sources::of(project).change(&user(), |all| {
         all.insert(name.into(), access);
         Ok(())
     })?;
-    if is_rest {
+    if address.starts_with(crate::rest::PREFIX) {
         return say(out, &format!(
             "'{name}' ist eingerichtet, {found}. Adresse und Geheimnis stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
              Was es dort gibt, sagt die Beschreibung der Schnittstelle. Weiter mit einem Pfad daraus: jssdb app vorschlag {} \"orders?limit=50\" --quelle {name} --name bestellung", project.display()));
     }
     say(out, &format!(
         "'{name}' ist eingerichtet, {found}. Adresse und Passwort stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
-         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(), if cloud { "\"ORDNER/*.csv\"" } else if address.starts_with(crate::odata::PREFIX) { "ENTITAET" } else if stream { "THEMA" } else { "TABELLE" }))
-}
-
-/// A source that is forgotten must not go on keeping its log for us. If it cannot be told, it is forgotten all the same.
-fn let_go_of_log(project: &Path, name: &str, out: &mut dyn Write) -> Done {
-    let Some(access) = Sources::of(project).read()?.remove(name) else { return Ok(()) };
-    let place = crate::log::name_there(project, name, true)?;
-    // Without a name of our own, no log was ever read.
-    if !project.join("zugang").join(crate::log::FILE).exists() {
-        return Ok(());
-    }
-    match crate::log::end(&access, &place) {
-        Ok(false) => Ok(()),
-        Ok(true) => say(out, "Die Datenbank hebt ihr Log nicht länger für JSSDB auf"),
-        Err(e) => say(out, &format!("Achtung: Falls JSSDB Änderungen aus dem Log dieser Datenbank las, hebt sie es weiter auf, bis ihre Platte voll ist. Abmelden ging nicht: {e}. \
-            Ein Verwalter der Datenbank führt dort aus: SELECT pg_drop_replication_slot('{place}');")),
-    }
+         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(),
+        if is_cloud(address) { "\"ORDNER/*.csv\"" } else if address.starts_with(crate::odata::PREFIX) { "ENTITAET" } else if is_stream(address) { "THEMA" } else { "TABELLE" }))
 }
 
 /// So many rows tell what a table is like.

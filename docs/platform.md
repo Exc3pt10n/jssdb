@@ -1239,7 +1239,11 @@ It opens a way that only accounts on the server had before, so it has rules of i
 - **Only local users change users.** For people with a company account the platform has no password to ask for. Roles of people from the company follow from their groups and are only shown.
 - **One person must not become two** on a server where models are [released](#by-way-of-a-test-server). Names in `--freigeber` get neither created nor a new password there, and who may release cannot change users at all, unless `--auch-eigene` is given. Who may release is shown, and changed only on the server.
 - **Roles are given, not edited.** They belong to the model.
-- **Only on the server** remain: who may release, secrets of sources, messages and the company sign-in, the certificate, the secret for `/metrics`, restoring, and updating.
+- **Secrets go in and never come out.** Sources and messages can be set, tried and deleted. The page learns only whether there is a secret, and of a Teams webhook only that it exists. A new address needs the secret again, so that nobody sends a stored one to a computer of their own. Nothing is saved before the other side has answered.
+- **An address is only an address.** One with `odbc:` names a driver, a library that the platform would load, so it is set only on the server; its password can be changed in the browser. Addresses for the metadata of cloud machines are refused. Other addresses in the own network are allowed, because most sources are there. So an administrator can find out which computers answer.
+- **Whoever got the messages is told** when the browser changes or deletes where they go.
+- **An update is only asked for.** See [updating](running-on-a-server.md#updating-the-program). It has to be allowed on the server first.
+- **Only on the server** remain: who may release, addresses with `odbc:`, the company sign-in, the certificate, the secret for `/metrics`, restoring, and whether the browser may update.
 
 What it cannot prevent: an administrator who gives somebody a new password can sign in as this person. The protocol shows it.
 
@@ -1395,7 +1399,7 @@ Settings for Prometheus are in `packaging/linux/ueberwachung`. Tried on 1 Januar
 
 ## When a newer version is out
 
-`starten` asks GitHub once a day whether a newer version of JSSDB is published. If so, a link to its changes and files stands on the page, for people with the role `alles` and while nobody signs in, and a line in the log. Nothing is downloaded or installed.
+`starten` asks GitHub once a day whether a newer version of JSSDB is published. If so, a link to its changes and files stands on the page, for people with the role `alles` and while nobody signs in, and a line in the log. Nothing is downloaded or installed, unless an administrator [asks for it](running-on-a-server.md#updating-the-program).
 
 GitHub sees the address from which the computer reaches the internet and the word `jssdb`, but not which version runs, and nothing about the project. Without a way to the internet nothing happens and nobody is told. A proxy is taken from `HTTPS_PROXY`. `--ohne-versionshinweis` switches it off.
 

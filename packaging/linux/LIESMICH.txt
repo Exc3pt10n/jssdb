@@ -5,6 +5,10 @@ Installieren und aktualisieren, als root in diesem Ordner:
 
   ./jssdb-server installieren
 
+Später holt dieser Befehl die neueste Version und installiert sie:
+
+  jssdb-server update
+
 Ein Projekt anlegen und starten. Der Befehl nennt das Passwort des ersten Nutzers:
 
   /usr/local/sbin/jssdb-server projekt verkauf
