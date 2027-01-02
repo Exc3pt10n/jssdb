@@ -242,7 +242,11 @@ fn merge_and_other_tables() {
     sql(&mut set, "MERGE INTO x USING s ON x.k = s.k WHEN MATCHED AND s.k = 4 THEN UPDATE SET n = DEFAULT WHEN NOT MATCHED BY SOURCE THEN UPDATE SET c = DEFAULT").unwrap();
     assert_eq!(all(&set), ["1 1 1 0 new", "2 1 5 12500 old", "3 NULL 5 12500 new", "4 NULL 5 12500 new"]);
     sql(&mut set, "UPDATE x SET n = DEFAULT").unwrap();
+    let before = all(&set);
+    // `k` has none and cannot be NULL.
     fails(&mut set, "UPDATE x SET k = DEFAULT WHERE k = 1", "NULL");
+    fails(&mut set, "MERGE INTO x USING s ON x.k = s.k WHEN MATCHED AND s.k = 4 THEN UPDATE SET k = DEFAULT", "NULL");
+    assert_eq!(all(&set), before);
     fails(&mut set, "UPDATE x SET n = DEFAULT + 1", "");
     let mut all_columns = with(&["CREATE TABLE y (a BIGINT, b DECIMAL(9,2) DEFAULT 0.5)", "MERGE INTO y USING (SELECT 1 AS a) s ON y.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (DEFAULT, DEFAULT)"]);
     assert_eq!(rows(&all_columns, "SELECT a, b * 100 FROM y"), ["NULL 5000"]);
