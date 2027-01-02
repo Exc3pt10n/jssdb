@@ -1037,7 +1037,7 @@ A new column can be added to `rohdaten` later; old deliveries have no value ther
 
 **The log.** The table `plattform_laeufe` gets a row for every run: `beginn` and `ende` (UTC), `anlass` (`Befehl`, `Seite`, `Zeitplan` or `Neue Zeilen`), `nutzer`, `ergebnis` (`in Ordnung`, `mit Hinweisen` or `Fehler`) and `meldung`. The row of a successful run is stored together with its data. A run that was killed leaves no row.
 
-The table `plattform_schritte` says what each run did to each table: `lauf` (the `beginn` of the run), `tabelle`, `quelle` (file or database), `beginn`, `dauer_ms`, the rows `gelesen`, `neu`, `geaendert`, `entfernt` and `aussortiert`, the `zeilen` afterwards, `ergebnis` and `meldung`. Tables without news get no row. If a run fails, only the table where it failed has one, because nothing else was stored. A table that is read or computed as a whole counts all its rows as `neu` and those before as `entfernt`.
+The table `plattform_schritte` says what each run did to each table: `lauf` (the `beginn` of the run), `tabelle`, `quelle` (file or database), `beginn`, `dauer_ms`, the rows `gelesen`, `neu`, `geaendert`, `entfernt` and `aussortiert`, the `zeilen` afterwards, `ergebnis` and `meldung`. Tables without news get no row. If a run fails, only the table where it failed has one, because nothing else was stored. A row that comes again as it was does not count. A table that is stored as a whole, as with `--neu`, counts all its rows as `neu` and those before as `entfernt`.
 
 ```
 jssdb app laeufe verkauf               the last 20 runs, and how fresh each table is
@@ -1113,12 +1113,16 @@ SELECT kunde, monat, SUM(betrag) AS betrag FROM einzeln GROUP BY kunde, monat
 
 All rows of the result for one customer and month depend only on the rows of `einzeln` for the same ones. So the run computes just the combinations that occur in changed rows, and replaces them. The result is the same as that of computing everything; the tests compare both for joins, unions, window functions and subqueries. `vorschau` and `ausfuehren` say `100 Zeilen neu berechnet, 3 davon anders`. Rows that come out as before are left alone, and so are tables that read only those.
 
+The columns may also be computed from columns of the changed table, such as the month of a day, a name for an empty value or two texts put together. If several tables have changed and no column comes from all of them, such as new sales in the same run as a product that moved to another group, the run looks at one table after the other.
+
 Everything is computed as before if
 
-- no column is passed on, as in the sum of everything, a share of a total, `LIMIT`, or a grouping only by something computed. For a `bestand` it must be a column of the `schluessel`;
-- a `kommazahl` is added up, because the last digits depend on the order. Use a decimal type for amounts;
-- a table that is read was itself computed as a whole, or more than half of the rows would be needed anyway;
+- no column is passed on or computed like that, as in the sum of everything, a share of a total or `LIMIT`. For a `bestand` it must be a column of the `schluessel`;
+- a `kommazahl` is added up, because the last digits depend on the order, or the column is computed by way of one. Use a decimal type for amounts;
+- more than half of the rows of the changed tables would be needed anyway, or more than an eighth of the rows (and more than 4,096) of this table or of one that it reads are concerned;
 - the table reads `rohdaten` as well as another table that has changed.
+
+Even then only what is different is stored: the run compares the new rows with the old ones and says `neu berechnet, 3 Zeilen davon anders`. So a table that reads this one can follow it again, and nothing at all happens to it if nothing is different. Only if more than an eighth of the rows (and more than 4,096) are different, the table is stored as a whole. The same holds for deliveries: of a file with all products, in which one has changed, only this one counts as `geändert`. `--neu` and `--tabelle` store the table as a whole.
 
 ## Reports and planning in the browser
 

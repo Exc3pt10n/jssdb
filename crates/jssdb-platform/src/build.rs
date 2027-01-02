@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime};
 
 mod buckets;
 mod depot;
+mod difference;
 mod gather;
 mod log;
 mod repeated;
@@ -1197,21 +1198,16 @@ fn affected(old: &Stored, keys: usize, new: &[Stored]) -> Result<Rows, String> {
     Ok((places, rows))
 }
 
-/// Leave rows alone that are taken out only to be added again.
-fn without_same(old: &Stored, places: Vec<Range<usize>>, new: Vec<Vec<Value>>) -> Result<Rows, String> {
-    let mut there: HashMap<String, Vec<usize>> = HashMap::new();
-    for (at, row) in places.iter().cloned().flatten().zip(rows_at(old, &places)?) {
-        there.entry(format!("{row:?}")).or_default().push(at);
+/// What is left to take out and to add if `new` takes the place of these rows, and some are the same.
+fn replacing(old: &Stored, places: Vec<Range<usize>>, new: Stored) -> Result<(Vec<Range<usize>>, Stored), String> {
+    if places.is_empty() {
+        return Ok((places, new));
     }
-    let mut stays = HashSet::new();
-    let changed = new.into_iter().filter(|r| match there.get_mut(&format!("{r:?}")).and_then(Vec::pop) {
-        Some(at) => {
-            stays.insert(at);
-            false
-        }
-        None => true,
-    }).collect();
-    Ok((steps::ranges(places.into_iter().flatten().filter(|r| !stays.contains(r))), changed))
+    let room = Room { bytes: usize::MAX, dir: None };
+    let found = difference::between(&at(old, &places).map_err(storage)?, &new, usize::MAX, room).map_err(storage)?;
+    let Some((gone, come)) = found else { return Ok((places, new)) };
+    let rows: Vec<usize> = places.into_iter().flatten().collect();
+    Ok((steps::ranges(gone.into_iter().flatten().map(|r| rows[r])), come))
 }
 
 /// Check the rules for new rows. An error if one is broken that stops the run.
@@ -1240,6 +1236,12 @@ struct Before<'a> {
     bases: &'a Bases,
     /// The rows that changed in computed tables. Missing for those that were computed as a whole.
     deltas: BTreeMap<String, Delta>,
+}
+
+/// Following more changes in a table with so many rows takes a lot of memory and is no faster than computing everything.
+/// Neither is taking so many rows out one by one.
+fn most_followed(db: &Database, rows: usize) -> usize {
+    (db.room() / 1000).max(1 << 16).min((rows / 8).max(1 << 12))
 }
 
 /// Fill a table from its query, which runs once for each delivery in turn.
@@ -1290,22 +1292,18 @@ fn derive(
         let changed: Vec<_> = reads.iter().filter(|r| run.bases.get(*r).map(|b| b.version) != bases.get(*r).map(|b| b.version)).collect();
         let deltas: Option<HashMap<&str, &Delta>> = changed.into_iter().map(|r| Some((r.as_str(), run.deltas.get(r)?))).collect();
         let split = if t.kind == Kind::State { t.key.len() } else { schema.len() };
-        if let Some(a) = deltas.and_then(|d| follow::affected(sql, &names, old, split, &d, &input)) {
-            let rows = rows_for(name, &names, sql, &a.input).and_then(|r| a.counted(&r).map_err(storage)).map_err(wrong)?;
-            let mut rows = match t.kind {
-                Kind::State => {
-                    let mut state = State::new(t, &schema, false);
-                    state.add(&rows, 0).map_err(wrong)?;
-                    state.rows()
-                }
-                _ if rows.rows() == 0 => Vec::new(),
-                _ => rows_at(&rows, &[Range { start: 0, end: rows.rows() }])?,
+        if let Some(a) = deltas.and_then(|d| follow::affected(sql, &names, old, split, &d, &input, most_followed(db, old.rows()))) {
+            let rows = a.rows(|input| rows_for(name, &names, sql, input)).map_err(wrong)?;
+            let rows = if t.kind == Kind::State {
+                let mut state = State::new(t, &schema, false);
+                state.add(&rows, 0).map_err(wrong)?;
+                Stored::from_rows(schema, &state.rows()).map_err(storage)?
+            } else {
+                rows
             };
-            let computed = rows.len();
-            let places;
-            (places, rows) = without_same(old, a.places, rows)?;
+            let computed = rows.rows();
+            let (places, added) = replacing(old, a.places, rows)?;
             let gone: usize = places.iter().map(Range::len).sum();
-            let added = Stored::from_rows(schema, &rows).map_err(storage)?;
             let warnings = broken(name, t, &added, &input)?;
             let after = old.rows() - gone + added.rows();
             let same = gone == 0 && added.rows() == 0;
@@ -1365,9 +1363,34 @@ fn derive(
     }
     let mut warnings = broken(name, t, &added, &input)?;
     warnings.extend(again);
+    if let Some(base) = base && whole.is_none() && !removed.is_empty() && added.rows() <= most_followed(db, usize::MAX) {
+        // A file often has everything again, and hardly anything in it is new.
+        (removed, added) = replacing(base, removed, added)?;
+    }
     let gone: usize = removed.iter().map(Range::len).sum();
     let after = base.map_or(0, |t| t.rows() - gone) + added.rows();
     now.rows = after as i64;
+    if let (Some(b), None, 0, 0) = (last, &whole, gone, added.rows()) {
+        // Whoever reads this table need not look at it.
+        now.version = b.version;
+        bases.insert(name.into(), now);
+        return Ok(Change { table: name.into(), before, after, note: "die neuen Lieferungen ändern nichts".into(), warnings, work: Work::default(), what: What::Nothing });
+    }
+    // What was there is only known if nobody else has changed the table, and whoever wants everything anew gets that.
+    let known = old.zip(stored.as_ref()).filter(|(t, b)| base.is_none() && !b.definition.is_empty() && b.rows == t.rows() as i64);
+    if let Some((old, b)) = known && let Some((places, rows)) = difference::between(old, &added, most_followed(db, added.rows()), room).map_err(storage)? {
+        // Most of it is as before, so there is little to store, and tables that read this one can follow it.
+        let (note, what) = if places.is_empty() && rows.rows() == 0 {
+            now.version = b.version;
+            ("neu berechnet, nichts davon anders".into(), What::Nothing)
+        } else {
+            let gone: usize = places.iter().map(Range::len).sum();
+            let less = if gone > rows.rows() { format!(", {} gelöscht", gone - rows.rows()) } else { String::new() };
+            (format!("neu berechnet, {} Zeilen davon anders{less}", rows.rows()), What::Part(places, rows))
+        };
+        bases.insert(name.into(), now);
+        return Ok(Change { table: name.into(), before, after, note, warnings, work: Work::default(), what });
+    }
     bases.insert(name.into(), now);
     let (note, what) = match base {
         None => ("neu berechnet".into(), What::All(added)),
@@ -1551,9 +1574,8 @@ fn compute_with(p: &Project, db: &Database, load: Load, progress: &Progress, mut
         let taken = c.what.held(room);
         budget.take(taken, &mut db);
         progress.done(&mut c);
-        // Following many changes takes a lot of memory and is no faster than computing everything.
-        let few = |n: usize| n <= (db.room() / 1000).max(1 << 16);
-        if let (What::Part(removed, added), Some(old)) = (&c.what, db.table(name)) && few(removed.iter().map(Range::len).sum::<usize>() + added.rows()) {
+        let changed = |removed: &[Range<usize>], added: &Stored| removed.iter().map(Range::len).sum::<usize>().max(added.rows());
+        if let (What::Part(removed, added), Some(old)) = (&c.what, db.table(name)) && changed(removed, added) <= most_followed(&db, old.rows()) {
             run.deltas.insert(name.into(), Delta { removed: at(old, removed).map_err(storage)?, added: added.clone() });
         }
         c.what.apply(name, &mut db)?;
