@@ -5,10 +5,11 @@ use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
 use crate::convert::{UNIT, decimals};
 use crate::formula;
+use crate::lights::{Colour, Light};
 use crate::hierarchy::{self, Tree};
 use crate::model::{Chart, Convert, Course, How, Limit, NOT_KNOWN, Project, Report, Sort, Type};
 use crate::planning::{Key, planned_by, planned_with_unit};
-use crate::structure::{Across, DEVIATION, Filled, Look, Rows, Spot, with_needs};
+use crate::structure::{Across, DEVIATION, Filled, Look, Origin, Rows, Spot, with_needs};
 use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
@@ -51,6 +52,17 @@ pub struct Pivot {
     pub rest: Option<usize>,
     /// Whether the lines come from a structure.
     pub structure: bool,
+    /// For each `Kennzahl` its limits.
+    lights: Vec<Option<Light>>,
+    /// Whether amounts of different units are converted to the one that the model names first, for which limits are meant.
+    usual_unit: bool,
+    /// What stands behind the lines of a hierarchy or structure, and for each line which of these.
+    origins: Vec<Origin>,
+    from: Vec<Option<usize>>,
+    /// With `rest` the values of the first `Merkmal` that have a line of their own, each with what this line says.
+    firsts: Vec<(Value, Value)>,
+    /// What the line with everything else says there, whatever other `Merkmale` the report has.
+    rest_of: Option<Value>,
 }
 
 /// Today in UTC, in days since 1970-01-01.
@@ -102,6 +114,13 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
     }
     if let Some(unit) = &choice.unit {
         let all = r.convert.take().ok_or("dieser Bericht rechnet nichts um")?;
+        let usual = all.to.first().is_some_and(|t| t.0 == *unit);
+        if !usual {
+            // Limits are meant for the unit that the model names first.
+            let foreign: Vec<String> = r.lights.iter().map(|l| l.0.clone()).filter(|n| r.has_unit(p, n)).collect();
+            r.lights.retain(|l| !foreign.contains(&l.0));
+            r.other_unit = true;
+        }
         if !unit.is_empty() {
             let to: Vec<_> = all.to.iter().filter(|t| t.0 == *unit).cloned().collect();
             if to.is_empty() {
@@ -261,6 +280,14 @@ pub fn as_text(p: &Project, name: &str, day: Option<i64>, reach: &Reach, db: &Da
 const MAX_SERIES: usize = 8;
 
 impl Report {
+    /// Whether a figure is an amount in the unit of its rows. A ratio says its own unit, such as percent.
+    pub fn has_unit(&self, p: &Project, name: &str) -> bool {
+        match self.computed.iter().find(|c| c.name == name) {
+            Some(c) => c.unit.is_none() && formula::names(c).iter().any(|n| *n != name && self.has_unit(p, n.split('.').next().unwrap_or(n))),
+            None => p.figure(&self.view.0, name).is_some_and(|f| f.unit.is_some()),
+        }
+    }
+
     /// How a `Kennzahl` is converted, if it is.
     fn converts(&self, p: &Project, f: &Figure) -> Option<&Convert> {
         let of = |c: &&Convert| p.rates.get(&c.rates.0).is_some_and(|r| f.unit.as_ref() == Some(&r.of.0));
@@ -292,6 +319,7 @@ impl Report {
         });
         r.plans.retain(|(plan, _, _)| p.plannings.get(plan).is_none_or(|plan| !is_gone(&gone, &plan.measure.0)));
         r.drawn.retain(|(m, _)| !is_gone(&gone, m));
+        r.lights.retain(|(m, _)| !is_gone(&gone, m));
         r.sort = r.sort.filter(|s| !is_gone(&gone, &s.by));
         (r, gone)
     }
@@ -363,7 +391,7 @@ fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>, columns: 
     let from = |cells: &[Value]| if r.course.is_some() { cells.len() - count } else { 0 };
     // The columns of a structure stay, since formulas compare them.
     let once = if columns.is_some() { lines.clone() } else { lines.iter().map(|(k, cells)| Ok((k.clone(), totals.sum(cells[from(cells)..].chunks(count))?))).collect::<Result<_, String>>()? };
-    let mut groups = Arranged { rows, totals, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new(), blocks: 0 };
+    let mut groups = Arranged { rows, totals, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new(), blocks: 0, origins: Vec::new() };
     groups.add(once, 0, Place::default())?;
     let mut fields = fields.to_vec();
     let mut units = totals.finish(&mut groups.lines, columns.map(|c| c.1), &mut fields)?;
@@ -465,27 +493,8 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     let days = r.course.as_ref().map(|c| c.days(day));
     let needed: Vec<_> = r.rows.iter().chain(column).map(|(t, _)| p.base(t)).collect();
     let more: Vec<_> = r.filters.iter().map(|f| p.base(&f.0)).collect();
-    let mut lists = String::from("1 = 1");
-    let mut limits = Vec::new();
     let mut db = reach.with_lists(p, db)?;
-    for (i, (t, _, limit)) in r.filters.iter().enumerate() {
-        if p.hierarchies.contains_key(t) {
-            let (Limit::Values(names) | Limit::Except(names)) = limit else { return Err(format!("nach '{t}' filtert man mit Knoten")) };
-            let names: Vec<_> = names.iter().map(|n| n.0.clone()).collect();
-            let values = Tree::read(p, t, day, &db)?.values_of(&names);
-            let ty = p.traits.get(p.base(t)).map_or(Type::TEXT, |t| t.ty);
-            db.insert(format!("jssdb_filter_{i}"), list_table(&values, ty)?);
-            let column = ident(p.base(t));
-            lists.push_str(&if matches!(limit, Limit::Except(_)) {
-                // Also true without a value, unlike NOT IN.
-                format!(" AND NOT EXISTS (SELECT {LISTED} FROM jssdb_filter_{i} WHERE {LISTED} = {column})")
-            } else {
-                format!(" AND {column} IN (SELECT {LISTED} FROM jssdb_filter_{i})")
-            });
-            continue;
-        }
-        limits.push((t, limit));
-    }
+    let (lists, limits) = filtered(p, &r.filters, day, &mut db)?;
     // A period is another one on each day of a course.
     let within = |day| limits.iter().try_fold(lists.clone(), |all, (t, l)| Ok::<_, String>(format!("{all} AND {}", limit_sql(p, t, l, day).map_err(|e| e.1)?)));
     let db = &db;
@@ -594,6 +603,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     };
     let r = given;
     let mut rest_of = None;
+    let mut firsts: Vec<(Value, Value)> = Vec::new();
     if let Some(sort) = &r.sort {
         sortable(p, r)?;
         let rest;
@@ -601,7 +611,13 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
         if rest {
             // Its name is no value of the `Merkmal`, so all of them are texts from here on.
             let count = lines.len() - 1;
-            lines[..count].iter_mut().for_each(|(k, _)| k[0] = Value::Utf8(show_with(&fields[0], &k[0], &texts[0])));
+            for (k, _) in &mut lines[..count] {
+                let shown = Value::Utf8(show_with(&fields[0], &k[0], &texts[0]));
+                let value = std::mem::replace(&mut k[0], shown);
+                if firsts.last().is_none_or(|f| f.0 != value) {
+                    firsts.push((value, k[0].clone()));
+                }
+            }
             fields[0] = Type::TEXT.field(&fields[0].name, true);
             texts[0] = HashMap::new();
             rest_of = lines.last().map(|l| l.0[0].clone());
@@ -614,9 +630,9 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     };
     let of = structure.as_ref().map(|(at, s)| (*at, s.of));
     let tree = tree.or(structure.map(|(at, s)| (at, Shape::Structure(s))));
-    let mut out = Arranged { rows, totals: &totals, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new(), starts: Vec::new(), blocks: 0 };
+    let mut out = Arranged { rows, totals: &totals, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new(), starts: Vec::new(), blocks: 0, origins: Vec::new() };
     out.add(lines, 0, Place::default())?;
-    let Arranged { mut lines, places, starts, .. } = out;
+    let Arranged { mut lines, places, starts, origins, .. } = out;
     if let Some(rest) = &rest_of && rows > 1 {
         // One line is enough for what is left out.
         if r.subtotals {
@@ -644,7 +660,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     if filled.is_some() || columns.is_some() {
         looks.extend((0..lines.len()).map(|n| {
             let own = filled.as_ref().and_then(|f| f.look(n));
-            columns.as_ref().map_or_else(|| vec![own.cloned(); across.len()], |c| c.looks(own))
+            columns.as_ref().map_or_else(|| vec![own.clone(); across.len()], |c| c.looks(own.clone()))
         }));
     }
     if let Some(c) = &columns {
@@ -665,8 +681,15 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
         let own = f.name.split(' ').next().unwrap_or(&f.name);
         p.view_measures(&r.view.0).into_iter().filter(|m| m.name == own && !formulas.contains(&f.name)).find_map(|m| m.places)
     }).collect();
-    let rest = rest_of.and_then(|rest| lines.iter().rposition(|(k, _)| k.len() == rows && k[0] == rest));
+    let rest = rest_of.as_ref().and_then(|rest| lines.iter().rposition(|(k, _)| k.len() == rows && k[0] == *rest));
+    let lights = measures.iter().map(|f| r.lights.iter().find(|l| l.0 == f.name).map(|l| l.1.clone())).collect();
     Ok(Pivot {
+        lights,
+        usual_unit: r.convert.is_some() && !r.other_unit,
+        from: places.iter().map(|p| p.origin).collect(),
+        origins,
+        firsts,
+        rest_of,
         rest,
         exact: r.computed.iter().filter(|c| c.exact).map(|c| c.name.clone()).collect(),
         texts,
@@ -687,6 +710,35 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
             (of, all, ty.field("einheit", true))
         }).collect(),
     })
+}
+
+/// SQL, and the filters that are not in it with their `Merkmal`.
+type Filtered<'a> = (String, Vec<(&'a String, &'a Limit)>);
+
+/// Conditions for the filters of a report: SQL for those by nodes of a hierarchy, whose values become tables in `db`, and
+/// all others.
+pub fn filtered<'a>(p: &Project, filters: &'a [(String, usize, Limit)], day: i64, db: &mut Database) -> Result<Filtered<'a>, String> {
+    let mut lists = String::from("1 = 1");
+    let mut limits = Vec::new();
+    for (i, (t, _, limit)) in filters.iter().enumerate() {
+        if p.hierarchies.contains_key(t) {
+            let (Limit::Values(names) | Limit::Except(names)) = limit else { return Err(format!("nach '{t}' filtert man mit Knoten")) };
+            let names: Vec<_> = names.iter().map(|n| n.0.clone()).collect();
+            let values = Tree::read(p, t, day, db)?.values_of(&names);
+            let ty = p.traits.get(p.base(t)).map_or(Type::TEXT, |t| t.ty);
+            db.insert(format!("jssdb_filter_{i}"), list_table(&values, ty)?);
+            let column = ident(p.base(t));
+            lists.push_str(&if matches!(limit, Limit::Except(_)) {
+                // Also true without a value, unlike NOT IN.
+                format!(" AND NOT EXISTS (SELECT {LISTED} FROM jssdb_filter_{i} WHERE {LISTED} = {column})")
+            } else {
+                format!(" AND {column} IN (SELECT {LISTED} FROM jssdb_filter_{i})")
+            });
+            continue;
+        }
+        limits.push((t, limit));
+    }
+    Ok((lists, limits))
 }
 
 /// The rows of a query for each of the days, with the day behind the first `rows` columns.
@@ -812,6 +864,7 @@ struct Arranged<'a> {
     starts: Vec<usize>,
     /// How often the structure stands in the lines so far.
     blocks: usize,
+    origins: Vec<Origin>,
 }
 
 /// Where a line stands in a hierarchy or structure.
@@ -820,6 +873,8 @@ struct Place {
     level: usize,
     node: bool,
     spot: Option<Spot>,
+    /// Which of the `origins` it is.
+    origin: Option<usize>,
 }
 
 /// What stands in the rows in place of a `Merkmal`.
@@ -830,16 +885,17 @@ enum Shape<'a> {
 
 impl Shape<'_> {
     /// The lines for some values: what they are called, where they stand, the values that belong to
-    /// them, and whether a formula computes them.
-    fn steps(&self, present: &[Value], block: usize) -> Vec<(String, Place, Vec<Value>, bool)> {
+    /// them, and where they come from.
+    fn steps(&self, present: &[Value], block: usize) -> Vec<(String, Place, Vec<Value>, Origin)> {
         match self {
             Shape::Tree(tree, field, texts) => tree.steps(present).into_iter().map(|s| {
                 let node = s.node.is_some();
                 let name = s.node.map_or_else(|| show_with(field, &s.values[0], texts), |n| n.1);
-                (name, Place { level: s.level, node, spot: None }, s.values, false)
+                (name, Place { level: s.level, node, ..Place::default() }, s.values.clone(), Origin::Values(s.values))
             }).collect(),
             Shape::Structure(rows) => rows.steps(present, block).into_iter().map(|s| {
-                (s.label, Place { level: s.level, node: s.strong, spot: Some(s.spot) }, s.values, s.computed)
+                let origin = rows.origin(&s);
+                (s.label, Place { level: s.level, node: s.strong, spot: Some(s.spot), origin: None }, s.values, origin)
             }).collect(),
         }
     }
@@ -872,7 +928,9 @@ impl Arranged<'_> {
                 let present: Vec<Value> = groups.iter().map(|g| g[0].0[depth].clone()).collect();
                 let mut open = Vec::new();
                 self.blocks += 1;
-                for (name, place, values, computed) in shape.steps(&present, self.blocks) {
+                for (name, place, values, origin) in shape.steps(&present, self.blocks) {
+                    let (place, computed) = (Place { origin: Some(self.origins.len()), ..place }, origin == Origin::Formula);
+                    self.origins.push(origin);
                     // Lines that agree in everything else become one.
                     let mut below: BTreeMap<Key, Vec<&Vec<Value>>> = BTreeMap::new();
                     for v in &values {
@@ -990,7 +1048,8 @@ fn show_rounded(f: &Field, v: &Value, wanted: Option<u8>) -> String {
     german(if nothing { shown.trim_start_matches('-') } else { &shown })
 }
 
-fn german(number: &str) -> String {
+/// A number with a point as Germans write it.
+pub fn german(number: &str) -> String {
     let (sign, digits) = number.strip_prefix('-').map_or(("", number), |d| ("-", d));
     let (whole, part) = digits.split_once('.').map_or((digits, String::new()), |(w, p)| (w, format!(",{p}")));
     let mut out = String::new();
@@ -1004,6 +1063,31 @@ fn german(number: &str) -> String {
 }
 
 impl Pivot {
+    /// Rows as they are, without sums and columns.
+    pub fn of_rows(rows: Vec<Field>, measures: Vec<Field>, lines: Vec<Line>, texts: Vec<HashMap<String, String>>, units: Vec<(String, Vec<Vec<Unit>>, Field)>) -> Pivot {
+        let count = measures.len();
+        Pivot {
+            rows, column: None, across: vec![Value::Null], measures, lines, texts, hierarchy: None, places: Vec::new(), units, looks: Vec::new(), formulas: Vec::new(),
+            decimals: vec![None; count], exact: Vec::new(), rest: None, structure: false, lights: vec![None; count], usual_unit: false, origins: Vec::new(),
+            from: Vec::new(), firsts: Vec::new(), rest_of: None,
+        }
+    }
+
+    /// What stands behind a line of a hierarchy or structure.
+    pub fn origin(&self, line: usize) -> Option<&Origin> {
+        self.from.get(line).copied().flatten().map(|at| &self.origins[at])
+    }
+
+    /// The values that have a line of their own beside `rest`, each with what that line says.
+    pub fn firsts(&self) -> &[(Value, Value)] {
+        &self.firsts
+    }
+
+    /// The first key of the line with everything that has none of its own.
+    pub fn rest_key(&self) -> Option<&Value> {
+        self.rest_of.as_ref()
+    }
+
     /// The headings of all columns, with other names for the `Merkmale` of the rows and the `Kennzahlen`.
     pub fn headings(&self, name: impl Fn(&Field) -> String) -> Vec<String> {
         let mut head: Vec<String> = self.rows.iter().map(&name).collect();
@@ -1077,6 +1161,44 @@ impl Pivot {
         }
     }
 
+    /// The number of a cell as people see it, so that a light never contradicts what stands beside it.
+    fn seen(&self, line: usize, cell: usize) -> Option<f64> {
+        let (at, own) = (cell % self.measures.len(), self.field(line, cell));
+        let wanted = if own.is_some() { None } else { self.decimals[at] };
+        show_rounded(own.as_ref().unwrap_or(&self.measures[at]), &self.lines[line].1[cell], wanted).replace('.', "").replace(',', ".").parse().ok()
+    }
+
+    /// Whether a cell is good or bad, if the model names limits for it.
+    pub fn light(&self, line: usize, cell: usize) -> Option<Colour> {
+        let count = self.measures.len();
+        let f = &self.measures[cell % count];
+        let formula = self.formulas.contains(&f.name);
+        let look = self.looks.get(line).and_then(|l| l[cell / count].as_ref());
+        let light = match &self.lights[cell % count] {
+            // Amounts of different lines have no limits in common. Each can have its own.
+            _ if !formula && !self.looks.is_empty() => look?.light.as_deref().filter(|_| !f.name.contains(' '))?,
+            own => {
+                let light = own.as_ref()?;
+                // What is much for a shop is little for all of them together, but a ratio stays one.
+                let sum = self.lines[line].0.len() < self.rows.len() || self.places.get(line).is_some_and(|p| p.1) || self.rest == Some(line);
+                if sum && !light.sums.unwrap_or(formula) {
+                    return None;
+                }
+                light
+            }
+        };
+        if !self.usual_unit && self.units.iter().any(|u| u.0 == f.name) && look.is_none_or(|l| l.unit.is_none()) {
+            return None;
+        }
+        self.unit(line, cell).ok()?;
+        self.seen(line, cell).map(|v| light.of(v))
+    }
+
+    /// Whether any cell has a light.
+    pub fn has_lights(&self) -> bool {
+        self.lights.iter().any(Option::is_some) || self.looks.iter().flatten().flatten().any(|l| l.light.is_some())
+    }
+
     /// A cell as people read it: with its unit, or `*` instead of a sum of different units.
     pub fn cell(&self, line: usize, cell: usize) -> String {
         let at = cell % self.measures.len();
@@ -1099,7 +1221,10 @@ impl Pivot {
             if let (Some(at), Some((level, _))) = (self.hierarchy.filter(|at| *at < keys.len()), self.places.get(i)) {
                 head[at].insert_str(0, &"  ".repeat(*level));
             }
-            table.push(head.into_iter().chain((0..cells.len()).map(|c| self.cell(i, c))).collect());
+            table.push(head.into_iter().chain((0..cells.len()).map(|c| {
+                let light = self.light(i, c).map_or(String::new(), |l| format!(" ({})", l.label()));
+                self.cell(i, c) + &light
+            })).collect());
         }
         let width = |i: usize| table.iter().map(|l: &Vec<String>| l[i].chars().count()).max().unwrap_or(0);
         let widths: Vec<_> = (0..table[0].len()).map(width).collect();

@@ -156,6 +156,8 @@ fn use_it(addr: SocketAddr, cookie: &str) {
     post("/api/planung", "merkmal=4711&merkmal=1&gesehen=10&neu=15");
     post("/api/planung", "merkmal=4712&merkmal=1&gesehen=4.711&neu=4.800");
     post("/api/kommentar", "merkmal=4711&merkmal=1&text=Mehr");
+    let view = request(addr, "POST", "/api/ansicht", cookie, "art=bericht&seite=summe&ansicht=Erika Muster&filter=kunde&wert=4711");
+    assert_eq!(view.0, "200", "{}", view.1);
     post("/api/kommentar", "merkmal=4712&merkmal=1&text=Abgesprochen mit Erika Muster");
     let (status, answer) = request(addr, "GET", "/api/export?name=summe&format=csv&filter=kunde&wert=4711", cookie, "");
     assert_eq!(status, "200", "{answer}");

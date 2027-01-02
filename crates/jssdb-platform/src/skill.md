@@ -211,7 +211,7 @@ baum:
 Oder statt `baum` `tabelle: NAME`, ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`.
 Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten. Was fehlt, steht unter `(nicht zugeordnet)`.
 
-**Struktur** (freiwillig): eigene Zeilen oder Spalten mit Zwischensummen und Formeln, etwa eine Gewinn- und Verlustrechnung. Lies dann zuerst `strukturen.md`.
+**Struktur** (freiwillig): eigene Zeilen oder Spalten mit Formeln, etwa eine Gewinn- und Verlustrechnung. Dafür, für Ampeln und für `belege` lies `strukturen.md`.
 
 **Bericht:** Felder der Stammdaten gehen wie die der Sicht.
 

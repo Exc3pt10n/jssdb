@@ -36,7 +36,7 @@ async function attempt(work) {
   }
 }
 
-let app = { uebersichten: [], berichte: [], planungen: [] };
+let app = { uebersichten: [], ansichten: [], berichte: [], planungen: [] };
 /** Rows and columns that the user added and that have no value yet, by planning and version. */
 const added = new Map();
 /** Only the answer to the latest request is shown. */
@@ -90,7 +90,8 @@ function showLogin(again = false) {
   document.body.className = "anmeldung";
   // The next person must not find what this one saw or typed. Around the page it is only hidden.
   added.clear();
-  for (const id of ["uebersichten", "berichte", "planungen", "lauf", "nutzer"]) $(id).replaceChildren();
+  openedViews.clear();
+  for (const id of ["uebersichten", "ansichten", "berichte", "planungen", "lauf", "nutzer"]) $(id).replaceChildren();
   $("lauf").title = "";
   card("Anmelden", "Anmelden", [["Name", "name", "username"], ["Passwort", "passwort", "current-password"]], async (values) => {
     await ask("/api/anmelden", values, true);
@@ -170,8 +171,10 @@ function showApp() {
     const sorted = [...groups].sort(([a], [b]) => a.localeCompare(b, "de"));
     return sorted.flatMap(([area, items]) => (area ? [el("li", { className: "bereich", textContent: area }), ...items] : items));
   };
-  for (const kind of ["uebersichten", "berichte", "planungen"]) $(`kopf_${kind}`).hidden = !app[kind].length;
+  for (const kind of ["uebersichten", "ansichten", "berichte", "planungen"]) $(`kopf_${kind}`).hidden = !app[kind].length;
   $("uebersichten").replaceChildren(...links(app.uebersichten, "uebersicht"));
+  const titles = { bericht: app.berichte, uebersicht: app.uebersichten };
+  $("ansichten").replaceChildren(...app.ansichten.map((v) => el("li", {}, el("a", { href: viewAddress(v), textContent: v[2], title: titles[v[0]].find(([n]) => n === v[1])?.[1] ?? v[1] }))));
   $("berichte").replaceChildren(...links(app.berichte, "bericht"));
   $("planungen").replaceChildren(...links(app.planungen.map((p) => [p.name, p.titel]), "planung"));
   mark();
@@ -195,9 +198,11 @@ function place() {
 
 /** Mark the open page among the links. */
 function mark() {
-  const { kind, name } = place();
+  const { kind, name, more } = place();
+  const own = app.ansichten.find((v) => v[0] === kind && v[1] === name && new URLSearchParams(v[3]).toString() === new URLSearchParams(more[0]).toString());
+  const open = own ? viewAddress(own) : address(kind, kind === "verwaltung" ? "zustand" : name ?? "");
   for (const a of document.querySelectorAll("nav a")) {
-    if (a.getAttribute("href") === address(kind, kind === "verwaltung" ? "zustand" : name ?? "")) a.setAttribute("aria-current", "page");
+    if (a.getAttribute("href") === open) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
 }
@@ -220,6 +225,12 @@ $("zum_inhalt").addEventListener("click", () => document.querySelector("main").f
 /** What stands in place of a page that cannot be shown. */
 function instead(e) {
   if (e.status === 401 || document.body.className === "anmeldung") return;
+  const { kind, name, more: [chosen], entry } = place();
+  if (kind === "bericht" && entry && chosen) {
+    // The model has changed since somebody chose this, or a day is missing. The report itself is there.
+    $("aktionen").replaceChildren(keeper(kind, name, new URLSearchParams(chosen)));
+    return $("inhalt").replaceChildren(el("p", {}, el("a", { href: address(kind, name), textContent: "Zurück zum Bericht wie im Modell" })));
+  }
   const first = [...document.querySelectorAll("#ziele li a")].find((a) => !a.hasAttribute("aria-current"));
   $("inhalt").replaceChildren(...(first ? [el("p", {}, "Weiter zu ", el("a", { href: first.getAttribute("href"), textContent: first.textContent }), " oder einer anderen Seite im Menü.")] : []));
 }
@@ -411,11 +422,14 @@ function dayField(day, go) {
 }
 
 /** A button that saves an answer of the server as a file. */
-function saver(label, path, values, file) {
+function saver(label, path, values, file, failed = () => {}) {
   const button = el("button", { type: "button", textContent: label });
   button.addEventListener("click", () => attempt(async () => {
     const answer = await fetch(`${path}?${new URLSearchParams(values)}`);
-    if (!answer.ok) throw new Error((await answer.json()).fehler);
+    if (!answer.ok) {
+      failed();
+      throw new Error((await answer.json()).fehler);
+    }
     const link = el("a", { href: URL.createObjectURL(await answer.blob()), download: file });
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
@@ -547,7 +561,7 @@ function reportActions(name, chosen, r) {
     extra.push(el("label", {}, "Umrechnen in ", units));
   }
   const date = r.stichtag ? [dayField(r.stichtag, (on) => go(layout, kind, order, on))] : [];
-  return [...date, el("label", {}, "Diagramm ", select), ...extra, save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
+  return [...date, el("label", {}, "Diagramm ", select), ...extra, save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), ...(chosen.size ? [keeper("bericht", name, chosen)] : []), box];
 }
 
 /** Filters as they are sent. */
@@ -623,18 +637,29 @@ const kindOf = (chosen, r) => [chosen.get("diagramm"), r.diagramm].find((k) => k
 /** The browser takes seconds to lay out tens of thousands of lines, and nobody reads them all. */
 const LINES = 1000;
 
-/** The table of a report with at most `most` lines and the last one, which can be the sum. A hierarchy is always whole. */
-function tableOf(r, most = LINES) {
+/** The table of a report with at most `most` lines and the last one, which can be the sum. A hierarchy is always whole. `open` gets the
+ * line and the column of a cell that somebody wants to see the single rows of. */
+function tableOf(r, most = LINES, open = null) {
   const data = r.hierarchie !== null || r.daten.length <= most + 1 ? r.daten : [...r.daten.slice(0, most), r.daten.at(-1)];
   const single = r.kennzahlen.length === 1;
   const top = el("tr", {}, ...r.zeilen.map((z) => head(z, { className: "links" })));
   for (const shown of r.werte) {
     for (const k of r.kennzahlen) top.append(head(!r.spalte ? k : single ? shown : `${shown} ${k}`));
   }
-  const lines = data.map(([keys, cells, sum, , node]) =>
-    el("tr", { className: sum || node ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
+  const without = new Set(r.belege?.ohne);
+  const places = [];
+  const lines = data.map(([keys, cells, sum, , node], i) => {
+    const line = i === data.length - 1 ? r.daten.length - 1 : i;
+    const lit = r.lichter[line] ?? "";
+    return el("tr", { className: sum || node ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c, k) => {
+      const cell = el("td", {}, light(lit[k]), c);
+      if (open && c && r.belege?.zellen[k] && !without.has(line)) places.push([cell, [line, k]]);
+      return cell;
+    }));
+  });
   const table = el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines));
   foldable(data.map((d, i) => [lines[i], d]), r.hierarchie, r.struktur);
+  if (open) openable(table, places, open);
   return table;
 }
 
@@ -698,15 +723,15 @@ function arrange(group) {
 }
 
 /** Several reports on one page. Each tile is asked for by itself, so one that fails or takes long does not hold up the others. */
-function showOverview([page, , tiles, limits, today], chosen) {
+function showOverview([page, , tiles, choices, today], chosen) {
   const mine = turn;
   const { filters, day } = choiceOf(chosen);
   let on = today && day ? [["stichtag", day]] : [];
   const go = () => { location.hash = address("uebersicht", page, ...(on.length || filters.size ? [new URLSearchParams([...on, ...sent(filters)]).toString()] : [])); };
   const reports = [...new Set(tiles.map(([name]) => name))];
   const date = today ? [dayField(day ?? today, (value) => { on = value ? [["stichtag", value]] : []; go(); })] : [];
-  $("aktionen").replaceChildren(...date, ...limits.map(([of, label, kind, periods]) =>
-    el("div", { className: "merkmal schmal" }, el("strong", { textContent: label }), filterBox(reports, of, label, kind, periods, filters, day, go))));
+  $("aktionen").replaceChildren(...date, ...choices.map(([of, label, kind, periods]) =>
+    el("div", { className: "merkmal schmal" }, el("strong", { textContent: label }), filterBox(reports, of, label, kind, periods, filters, day, go))), ...(chosen.size ? [keeper("uebersicht", page, chosen)] : []));
   const all = tiles.map(([name, kind, wide, own, only], at) => {
     // The filters of this tile hold beside those of the page.
     const now = [...on, ...only, ...sent(filters)];
@@ -728,8 +753,8 @@ function showOverview([page, , tiles, limits, today], chosen) {
         redraw(tile, () => {
           Object.assign(about, { textContent: r.filter.join(" · "), title: r.filter_ganz ?? "" });
           if (!(total ? r.summen : r.daten).length) put(el("div", { className: "leise", textContent: now.length ? "Dazu gibt es keine Daten." : "Noch keine Daten." }));
-          else if (total) put(el("dl", {}, ...r.summen.map(([label, sum, exact]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: short(sum, exact) || "–", title: sum })))));
-          else put(kind === "tabelle" ? el("div", { className: "rahmen" }, tableOf(r)) : chart(kind, name, r, { open: drills(name, now, r), one: JSON.stringify([page, at]) }));
+          else if (total) put(el("div", {}, el("dl", {}, ...r.summen.map(([label, sum, exact, colour]) => el("div", {}, el("dt", { textContent: label }), el("dd", { title: sum }, light(colour), short(sum, exact) || "–")))), ...limits(r)));
+          else put(kind === "tabelle" ? el("div", {}, el("div", { className: "rahmen" }, tableOf(r)), ...limits(r)) : chart(kind, name, r, { open: drills(name, now, r), one: JSON.stringify([page, at]) }));
         });
       } catch (e) {
         // Without a connection, what is there stays.
@@ -835,7 +860,7 @@ function showReport(name, chosen, first) {
     const more = el("button", { type: "button", textContent: `Weitere ${count(LINES)} Zeilen zeigen` });
     const rest = el("p", { className: "leise" });
     const draw = () => {
-      table.replaceChildren(tableOf(r, most));
+      table.replaceChildren(tableOf(r, most, r.belege && ((line, cell) => attempt(() => showDocuments(name, chosen, r, line, cell)))));
       pin(table);
       const left = r.hierarchie !== null ? 0 : r.daten.length - most - 1;
       if (left <= 0) return rest.remove();
@@ -845,7 +870,7 @@ function showReport(name, chosen, first) {
       most += LINES;
       draw();
     });
-    $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r, { open: drills(name, chosen, r) })]), rest, table);
+    $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r, { open: drills(name, chosen, r) })]), rest, table, ...limits(r), ...(r.belege ? [el("p", { className: "leise grenzen", textContent: "Ein Klick auf eine Zahl zeigt ihre Belege." })] : []));
     draw();
   };
   part.refresh = async () => {

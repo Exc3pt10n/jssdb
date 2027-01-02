@@ -2389,11 +2389,11 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false,null,[]],["summe","linien",false,null,[]]],[["monat","monat","bereich",[]]],null],["chef","chef",[["geheim","tabelle",false,null,[]]],[],null]]"#));
     // The sum of everything has only the rows that somebody may see.
     let total = |cookie: &str| ask("GET", "/api/gesamt?name=summe", cookie, "").1;
-    assert!(total(&a).ends_with(r#""summen":[["menge","10.111",false]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111",false]]}"#), "{}", total(&a));
+    assert!(total(&a).ends_with(r#""summen":[["menge","10.111",false,null]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111",false,null]]}"#), "{}", total(&a));
     let filtered = ask("GET", "/api/gesamt?name=summe&filter=monat&von=2", &c, "").1;
-    assert!(filtered.ends_with(r#""filter":["monat: von 2"],"summen":[["menge","1.000",false]]}"#), "{filtered}");
+    assert!(filtered.ends_with(r#""filter":["monat: von 2"],"ampeln":[],"summen":[["menge","1.000",false,null]]}"#), "{filtered}");
     let but = |more: &str| ask("GET", &format!("/api/gesamt?name=summe&filter=monat&{more}"), &c, "");
-    assert!(but("ausser=2&ausser=3").1.ends_with(r#""filter_ganz":null,"filter":["monat: alle außer 2, 3"],"summen":[["menge","10.111",false]]}"#));
+    assert!(but("ausser=2&ausser=3").1.ends_with(r#""filter_ganz":null,"filter":["monat: alle außer 2, 3"],"ampeln":[],"summen":[["menge","10.111",false,null]]}"#));
     assert!(but("ausser=2&ausser=3&ausser=4&ausser=5&ausser=6&ausser=7").1.contains(r#""filter_ganz":"monat: alle außer 2, 3, 4, 5, 6, 7","filter":["monat: alle außer 2, 3, 4 und 3 weitere"]"#));
     assert_eq!((but("ausser=2&wert=1").0, but("wert=1&ausser=2").0, but("ausser=x").0), ("400".into(), "400".into(), "400".into()));
     assert_eq!(ask("GET", "/api/gesamt?name=summe&filter=produkt&wert=A", &c, "").0, "400");
@@ -2760,11 +2760,11 @@ fn answers_that_are_kept_show_nobody_the_rows_of_others() {
             });
         }
     });
-    sums([r#"[["menge","10.101",false]]"#, r#"[["menge","1.010",false]]"#, "[]", r#"[["menge","11.111",false]]"#]);
+    sums([r#"[["menge","10.101",false,null]]"#, r#"[["menge","1.010",false,null]]"#, "[]", r#"[["menge","11.111",false,null]]"#]);
     // New rows count at once.
     f.write("p/daten/a.csv", "produkt,region,monat,menge\nA,Nord,1,2\nA,West,1,10\nB,Nord,1,100\nB,West,2,1000\nC,Nord,1,10000\n");
     assert!(ask("POST", "/api/ausfuehren", &cookies[3], "").starts_with("HTTP/1.1 200"));
-    sums([r#"[["menge","10.102",false]]"#, r#"[["menge","1.010",false]]"#, "[]", r#"[["menge","11.112",false]]"#]);
+    sums([r#"[["menge","10.102",false,null]]"#, r#"[["menge","1.010",false,null]]"#, "[]", r#"[["menge","11.112",false,null]]"#]);
 }
 
 #[test]
@@ -5027,13 +5027,13 @@ fn filters_and_columns_follow_the_key_date() {
     let app = get("/api/app");
     assert!(app.contains(r#"["b","zahl",false,null,[["filter","monat"],["zeitraum","gj"],["bis","stichtag"],["vor","1"]]]"#), "{app}");
     let sums = get("/api/gesamt?name=v");
-    assert!(sums.contains(r#""summen":[["Monat","10",false],["Jahr","40",false],["Vorjahr","40",false],["Mehr","0",false]]"#), "{sums}");
+    assert!(sums.contains(r#""summen":[["Monat","10",false,null],["Jahr","40",false,null],["Vorjahr","40",false,null],["Mehr","0",false,null]]"#), "{sums}");
     // April and May of the year before, then with a second filter, as from the page.
     let sums = |more: &str| get(&format!("/api/gesamt?name=b&{more}"));
     let year = "filter=monat&zeitraum=gj&bis=stichtag&vor=1";
-    assert!(sums(year).contains(r#"[["tage","61",false]]"#), "{}", sums(year));
-    assert!(sums(&format!("{year}&filter=monat&wert=202604")).contains(r#"[["tage","30",false]]"#));
-    assert!(sums("filter=tag&zeitraum=monat&letzte=2").contains(r#"[["tage","61",false]]"#));
+    assert!(sums(year).contains(r#"[["tage","61",false,null]]"#), "{}", sums(year));
+    assert!(sums(&format!("{year}&filter=monat&wert=202604")).contains(r#"[["tage","30",false,null]]"#));
+    assert!(sums("filter=tag&zeitraum=monat&letzte=2").contains(r#"[["tage","61",false,null]]"#));
     for wrong in ["filter=tag&zeitraum=monat&letzte=0", "filter=tag&zeitraum=monat&bis=2027-01-01", "filter=tag&vor=1", "filter=gj&zeitraum=gj"] {
         assert!(sums(wrong).starts_with("HTTP/1.1 400"), "{wrong}");
     }

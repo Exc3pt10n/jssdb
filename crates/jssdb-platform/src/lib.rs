@@ -25,6 +25,7 @@ mod csv;
 mod database;
 mod directory;
 mod disk;
+mod documents;
 mod exact;
 mod export;
 mod extend;
@@ -41,6 +42,7 @@ mod kafka;
 mod mailbox;
 mod mqtt;
 mod odata;
+mod lights;
 mod locks;
 mod log;
 mod meaning;
@@ -69,6 +71,7 @@ mod setup;
 mod relations;
 mod replace;
 mod sap;
+mod saved;
 mod sealed;
 mod sheets;
 mod ship;
@@ -123,3 +126,4 @@ pub mod shipping {
 }
 pub use web::{Options, serve};
 pub use workbook::{Preview, load, preview as preview_file, save};
+pub use saved::{of as views_of, save as save_view};

@@ -41,3 +41,18 @@ nach: nach
 faktor: kurs
 ab: ab                       # freiwillig: gilt ab hier
 ```
+
+## Ampeln und Belege
+
+Beides steht im Bericht und ist freiwillig. Frag den Nutzer nach den Grenzen, erfinde keine.
+
+```yaml
+ampeln:
+  marge: {gruen_ab: 20, gelb_ab: 10}       # darunter rot
+  ausschuss: {gruen_bis: 2, gelb_bis: 5}   # darüber rot
+belege: [belegnr, kunde]                   # was ein Klick auf eine Zahl von den einzelnen Zeilen zeigt
+```
+
+- `ampeln` gilt für Kennzahlen des Berichts und solche in `berechnet`. Summen bekommen nur bei berechneten Kennzahlen eine Ampel, sonst mit `summen: ja`. Steht eine Struktur im Bericht, gehört die Ampel zur Zeile in `strukturen/`: `marge: {formel: ..., ampel: {gruen_ab: 20}}`.
+- `belege` nennt Merkmale der Sicht. Jeder, der den Bericht öffnen darf, sieht sie, im Rahmen der Zeilen seiner Rolle. Frag deshalb, bevor du Namen von Personen oder Kunden nennst.
+- Feiner als die Tabellen der Sicht geht es nicht. Fehlt dort die Belegnummer, muss sie erst in `merkmale` oder `schluessel` der Tabelle.

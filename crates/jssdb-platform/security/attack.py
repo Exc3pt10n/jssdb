@@ -160,9 +160,10 @@ def sign_in(p):
 
 
 READ = ["/api/app", "/api/zustand?bericht=regionen", "/api/bericht?name=regionen", "/api/gesamt?name=regionen", "/api/werte?name=regionen&merkmal=region", "/api/export?name=regionen&format=csv",
+        "/api/belege?name=produkte_bericht&beleg_zeile=0&beleg_spalte=0&beleg_stand=x", "/api/belege_datei?name=produkte_bericht&beleg_zeile=0&beleg_spalte=0&beleg_stand=x&format=csv",
         "/api/planung?name=umsatzplan&version=plan", "/api/vorlage?name=umsatzplan&version=plan", "/api/protokoll", "/api/laeufe", "/api/aussortiert.xlsx?tabelle=umsatz_roh", "/api/lieferungen", "/api/verwaltung/zustand", "/api/verwaltung/nutzer", "/api/verwaltung/sicherungen", "/api/verwaltung/staende", "/api/verwaltung/quellen", "/api/verwaltung/nachrichten", "/metrics", "/api/gibtesnicht"]
 CHANGE = ["/api/planung", "/api/rueckgaengig", "/api/sperren", "/api/kommentar", "/api/freigabe", "/api/uebernehmen", "/api/funktion", "/api/einlesen", "/api/veroeffentlichen", "/api/verwerfen",
-          "/api/ausfuehren", "/api/ausliefern", "/api/stand", "/api/hochladen", "/api/lieferung", "/api/testdaten", "/api/passwort", "/api/person", "/api/verwaltung/nutzer", "/api/verwaltung/quellen", "/api/verwaltung/nachrichten", "/api/verwaltung/update"]
+          "/api/ausfuehren", "/api/ausliefern", "/api/stand", "/api/hochladen", "/api/lieferung", "/api/testdaten", "/api/passwort", "/api/person", "/api/verwaltung/nutzer", "/api/verwaltung/quellen", "/api/verwaltung/nachrichten", "/api/verwaltung/update", "/api/ansicht", "/api/ansicht_loeschen"]
 
 
 def rights(p, s):
@@ -220,6 +221,20 @@ def rights(p, s):
     for path in ["/api/bericht?name=produkte_bericht&sortiert=marge", "/api/bericht?name=produkte_bericht&sortiert=quote", "/api/bericht?name=produkte_bericht"]:
         status, _, answer = p.ask("GET", path, s["nora"])
         check("8.2.3 15.3.1", f"a hidden figure stays hidden: {path[13:]}", status in (400, 403) or not re.search(r"(?i)marge|quote", answer.decode()), answer)
+    # The single rows behind her numbers keep to the same limits.
+    shown = json.loads(p.ask("GET", "/api/bericht?name=produkte_bericht", s["nora"])[2])
+    rows = [f"/api/{x}?name=produkte_bericht{more}&beleg_zeile={line}&beleg_spalte=0&beleg_stand={shown['zustand']}" for line in range(len(shown["daten"]))
+            for x, more in [("belege", ""), ("belege", "&filter=region&wert=S%C3%BCd"), ("belege", "&zeile=region"), ("belege_datei", "&format=csv")]]
+    answers = [p.ask("GET", x, s["nora"]) for x in rows]
+    seen = "".join(a[2].decode("utf-8", "replace") for a in answers)
+    check("8.2.2 8.2.3", "nor does she see others among the rows behind a number, or a hidden figure", answers[0][0] == 200 and "Nord" in seen and not re.search(r'"Süd"|;Süd|(?i:marge|quote)', seen), seen)
+    status, _, answer = p.ask("GET", rows[0].replace("produkte_bericht", "regionen"), s["bo"])
+    check("8.2.2", "and who may not open a report gets no rows of it", status == 403, (status, answer))
+    # Views belong to one person, too.
+    view = {"art": "bericht", "seite": "regionen", "ansicht": "Geheimvorhaben", "filter": "region", "wert": "Nord"}
+    status, _, answer = p.ask("POST", "/api/ansicht", s["anna"], view)
+    check("8.2.2", "nobody else sees or deletes a view", status == 200 and b"Geheimvorhaben" in p.ask("GET", "/api/app", s["anna"])[2] and b"Geheimvorhaben" not in p.ask("GET", "/api/app", s["adam"])[2]
+          and p.ask("POST", "/api/ansicht_loeschen", s["adam"], view)[0] == 400 and p.ask("POST", "/api/ansicht", s["bo"], view)[0] == 403, (status, answer))
     # Drafts belong to one person.
     draft = [(k, v) for k, v in full if k not in ("neu", "merkmal")] + [("merkmal", "Nord"), ("merkmal", "A"), ("merkmal", "202701"), ("neu", "424242"), ("entwurf", "ja")]
     status, _, answer = p.ask("POST", "/api/planung", s["anna"], draft)
@@ -263,13 +278,16 @@ def watched(p, s):
 def injection(p, s):
     nasty = ["' OR 1=1 --", "'; DROP TABLE umsatz; --", '" OR ""="', "\\", "%", "\0", "{{7*7}}", "${7*7}", "$(id)", "`id`", "../../etc/passwd", "<script>alert(1)</script>", "1e999", "-9223372036854775809", "ü" * 1000, "\u202e", "%s%n"]
     before = p.ask("GET", "/api/gesamt?name=regionen", s["adam"])[2]
+    stand = json.loads(p.ask("GET", "/api/bericht?name=produkte_bericht", s["adam"])[2])["zustand"]
     bad = []
     places = ["/api/bericht?name={}", "/api/bericht?name=regionen&zeile={}", "/api/bericht?name=regionen&filter=region&wert={}", "/api/bericht?name=produkte_bericht&filter=monat&von={}&bis={}", "/api/bericht?name=regionen&filter={}&wert=x",
               "/api/bericht?name=regionen&sortiert={}", "/api/bericht?name=regionen&sortiert=umsatz&hoechstens={}", "/api/bericht?name=regionen&stichtag={}", "/api/bericht?name=regionen&in={}", "/api/werte?name=regionen&merkmal={}",
-              "/api/planung?name={}&version=plan", "/api/planung?name=umsatzplan&version={}", "/api/laeufe?tabelle={}", "/api/laeufe?anzahl={}", "/api/aussortiert.xlsx?tabelle={}", "/api/protokoll?vor={}", "/api/protokoll?art={}", "/api/export?name=regionen&format={}"]
+              "/api/planung?name={}&version=plan", "/api/planung?name=umsatzplan&version={}", "/api/laeufe?tabelle={}", "/api/laeufe?anzahl={}", "/api/aussortiert.xlsx?tabelle={}", "/api/protokoll?vor={}", "/api/protokoll?art={}", "/api/export?name=regionen&format={}",
+              "/api/belege?name=produkte_bericht&beleg_zeile={}&beleg_spalte={}&beleg_stand=" + stand, "/api/belege?name=produkte_bericht&beleg_zeile=0&beleg_spalte=0&filter=region&wert={}&beleg_stand=" + stand]
     posts = [("/api/planung", [("name", "umsatzplan"), ("version", "plan"), ("merkmal", "{}"), ("merkmal", "{}"), ("merkmal", "{}"), ("gesehen", "{}"), ("neu", "{}")]),
              ("/api/funktion", [("name", "sortimentsplan"), ("version", "plan"), ("funktion", "ist_plus"), ("eingabe", "{}")]), ("/api/funktion", [("name", "sortimentsplan"), ("version", "plan"), ("funktion", "{}")]),
-             ("/api/freigabe", [("name", "umsatzplan"), ("version", "plan"), ("schritt", "{}"), ("bemerkung", "{}")]), ("/api/ausfuehren", [("tabelle", "{}")])]
+             ("/api/freigabe", [("name", "umsatzplan"), ("version", "plan"), ("schritt", "{}"), ("bemerkung", "{}")]), ("/api/ausfuehren", [("tabelle", "{}")]),
+             ("/api/ansicht", [("art", "bericht"), ("seite", "regionen"), ("ansicht", "{}"), ("filter", "region"), ("wert", "{}")]), ("/api/ansicht", [("art", "{}"), ("seite", "{}"), ("ansicht", "x"), ("filter", "{}")])]
     jobs = [("GET", x.replace("{}", quote(n, safe="")), "") for x in places for n in nasty] + [("POST", x, [(k, v.replace("{}", n)) for k, v in b]) for x, b in posts for n in nasty]
     with ThreadPoolExecutor(8) as pool:
         for (method, path, body), (status, headers, answer) in zip(jobs, pool.map(lambda j: p.ask(j[0], j[1], s["adam"], j[2]), jobs)):

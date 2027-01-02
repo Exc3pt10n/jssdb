@@ -8,6 +8,7 @@ use crate::check::{Attributes, limit_sql};
 use crate::database::ident;
 use crate::formula::{Expr, number};
 use crate::hierarchy::REST;
+use crate::lights::Light;
 use crate::model::{Limit, Line as Row, Planning, Project, Selected, Structure, Type};
 use crate::planning::{Cell, CellUnit, FormLine, Key, NodeLine, Place};
 use crate::report::{Line, compare, show_with, today};
@@ -210,6 +211,7 @@ pub fn with_columns(p: &Project, rows: String, needed: &[&str], day: i64) -> Str
 pub struct Look {
     pub places: Option<u8>,
     pub unit: Option<String>,
+    pub light: Option<Box<Light>>,
 }
 
 /// Where a line of a report belongs.
@@ -221,6 +223,17 @@ pub struct Spot {
     line: Option<usize>,
     /// Whether it is a single value within a line.
     detail: bool,
+}
+
+/// Which rows of the view stand behind a line of a hierarchy or structure.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Origin {
+    /// Those with these values of the `Merkmal`.
+    Values(Vec<Value>),
+    /// Those that a line of the structure selects, or none of them, perhaps only with one value of `einzeln`.
+    Line(Option<usize>, Option<Value>),
+    /// It is computed from other lines.
+    Formula,
 }
 
 /// A line of the structure with the numbers of what it selects.
@@ -255,6 +268,20 @@ impl<'a> Rows<'a> {
             }));
         }
         Rows { of, found, detail }
+    }
+
+    /// The single value that a key stands for, if single values are shown.
+    fn value(&self, key: &Value) -> Option<Value> {
+        let Value::Int64(at) = key else { return None };
+        self.detail.as_ref().map(|_| self.found[*at as usize].1.clone())
+    }
+
+    /// Which rows a step stands for.
+    pub fn origin(&self, s: &Step) -> Origin {
+        if s.computed {
+            return Origin::Formula;
+        }
+        Origin::Line(s.spot.line, s.values.first().filter(|_| s.spot.detail).and_then(|k| self.value(k)))
     }
 
     /// All lines in their order, whether or not anything is in them. Last what no line selects.
@@ -313,9 +340,10 @@ impl<'a> Filled<'a> {
         Filled { of, spots, places, keys: at + 1 }
     }
 
-    /// How the line `n` shows its numbers.
-    pub fn look(&self, n: usize) -> Option<&'a Look> {
-        self.line(n).map(|l| &l.look).filter(|l| l.places.is_some() || l.unit.is_some())
+    /// How the line `n` shows its numbers. The limits of a light are for the line, not for the single values in it.
+    pub fn look(&self, n: usize) -> Option<Look> {
+        let light = |l: &Look| l.light.clone().filter(|_| !self.spots[n].detail);
+        self.line(n).map(|l| Look { light: light(&l.look), ..l.look.clone() }).filter(|l| l.places.is_some() || l.unit.is_some() || l.light.is_some())
     }
 
     fn line(&self, n: usize) -> Option<&'a Row> {
@@ -444,11 +472,16 @@ impl<'a> Across<'a> {
     }
 
     /// How a cell shows its number: as its column says, or else its line.
-    pub fn looks(&self, row: Option<&Look>) -> Vec<Option<Look>> {
+    pub fn looks(&self, row: Option<Look>) -> Vec<Option<Look>> {
         self.of.lines.iter().map(|l| {
             let own = &l.look;
             // Whatever a column computes with a unit of its own, such as a change in percent, is no amount.
-            if own.unit.is_some() { Some(own.clone()) } else { row.cloned().or_else(|| own.places.map(|_| own.clone())) }
+            if own.unit.is_some() {
+                return Some(own.clone());
+            }
+            let mut look = row.clone().or_else(|| (own.places.is_some() || own.light.is_some()).then(|| own.clone()))?;
+            look.light = look.light.or_else(|| own.light.clone());
+            Some(look)
         }).collect()
     }
 
