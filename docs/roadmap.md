@@ -12,7 +12,7 @@
 | 7 Persistence | Done: create, append, delete, update, replace, drop, crash recovery, transactions over several tables, also creating and replacing them |
 | 8 SQL and server | Done for a [subset](sql.md) and a [local server](server.md) |
 | 9 System optimization | Partly: concurrency and memory limits, compressed files, tables larger than the memory. NUMA does not apply to the one-socket machine |
-| 10 Platform | A first version of everything planned: [models from text files](platform.md), from files, databases and [streams](streams.md) on a schedule to reports and planning, with users, encryption, backups, monitoring and shipping to a server. Not used in a company yet |
+| 10 Platform | A first version of everything planned: [models from text files](platform.md), from files, databases, [REST services](rest.md) and [streams](streams.md) on a schedule to reports and planning, with users, encryption, backups, monitoring and shipping to a server. Not used in a company yet |
 
 The [sprint of January 2027](sprints/2027-01.md) brought parallel joins and sorts, cancellation and opening
 databases with damaged tables. Since then the server limits how many queries run at once, and each query

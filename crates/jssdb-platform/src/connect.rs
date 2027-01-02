@@ -48,6 +48,18 @@ pub struct Access {
     pub address: String,
     pub password: Option<String>,
     pub trust: Trust,
+    /// How to show the secret, where there is more than one way; only for REST.
+    pub sign: Option<String>,
+    /// Whether the model may send something. A service might change something then; only for REST.
+    pub sends: bool,
+}
+
+impl Access {
+    /// What is there besides the secret, for people.
+    pub fn shown(&self) -> String {
+        let sign = self.sign.as_ref().map_or(String::new(), |s| format!(" (Anmeldung: {s})"));
+        format!("{}{}{sign}{}", self.address, self.trust.shown(), if self.sends { " (darf senden)" } else { "" })
+    }
 }
 
 pub struct Sources {
@@ -87,7 +99,7 @@ impl Sources {
                     Some(b) if b == a => continue,
                     Some(_) => "geändert",
                 };
-                note(&self.dir, who, "daten", &format!("Quelle '{name}' {what}: {}{}", a.address, a.trust.shown()))?;
+                note(&self.dir, who, "daten", &format!("Quelle '{name}' {what}: {}", a.shown()))?;
             }
             for name in before.keys().filter(|n| !all.contains_key(*n)) {
                 note(&self.dir, who, "daten", &format!("Quelle '{name}' gelöscht"))?;
@@ -103,6 +115,12 @@ impl Sources {
                     Trust::Authority(pem) => text.push_str(&format!(", zertifikat: {}", quote(pem))),
                     Trust::Unencrypted => text.push_str(", verschluesselt: nein"),
                 }
+                if let Some(s) = &a.sign {
+                    text.push_str(&format!(", anmeldung: {}", quote(s)));
+                }
+                if a.sends {
+                    text.push_str(", senden: ja");
+                }
                 text.push_str("},\n");
             }
             text.push_str("}\n");
@@ -114,18 +132,20 @@ impl Sources {
 
 fn access(v: yaml::Value) -> Option<Access> {
     let yaml::Value::Map(entries) = v else { return None };
-    let (mut address, mut password, mut trust) = (None, None, Trust::System);
+    let (mut address, mut password, mut trust, mut sign, mut sends) = (None, None, Trust::System, None, false);
     for (key, node) in entries {
         let yaml::Value::Text(text) = node.value else { return None };
         match key.as_str() {
             "adresse" => address = Some(text),
             "passwort" => password = Some(text),
             "zertifikat" => trust = Trust::Authority(text),
+            "anmeldung" => sign = Some(text),
+            "senden" if text == "ja" => sends = true,
             "verschluesselt" if text == "nein" => trust = Trust::Unencrypted,
             _ => return None,
         }
     }
-    Some(Access { address: address?, password, trust })
+    Some(Access { address: address?, password, trust, sign, sends })
 }
 
 /// A table of a source, as its catalog describes it.
@@ -176,7 +196,7 @@ pub fn check_address(address: &str) -> Result<(), String> {
 }
 
 const UNKNOWN: &str = "die Adresse muss so aussehen: postgresql://NUTZER@SERVER:5432/DATENBANK. \
-    Für andere Datenbanken, über deren ODBC-Treiber: \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\". Für Ströme: kafka://NUTZER@SERVER:9092 oder mqtt://NUTZER@SERVER:8883";
+    Für andere Datenbanken, über deren ODBC-Treiber: \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\". Für Ströme: kafka://NUTZER@SERVER:9092 oder mqtt://NUTZER@SERVER:8883. Für REST-Schnittstellen: rest:https://SERVER/PFAD";
 
 fn is_postgres(address: &str) -> bool {
     ["postgresql://", "postgres://"].iter().any(|p| address.starts_with(p))
@@ -208,7 +228,7 @@ impl Links {
         if !self.streams.contains_key(name) {
             let access = self.access(name)?;
             if !stream::is_stream(&access.address) {
-                return Err(format!("die Quelle '{name}' ist eine Datenbank. Die Tabelle braucht 'abfrage' statt 'thema'"));
+                return Err(format!("die Quelle '{name}' ist eine Datenbank. Die Tabelle braucht 'abfrage'"));
             }
             let new = stream::connect(&access, &self.project, name).map_err(|e| format!("Quelle '{name}': {e}"))?;
             self.streams.insert(name.into(), new);
@@ -220,7 +240,12 @@ impl Links {
         if !self.open.contains_key(name) {
             let access = self.access(name)?;
             if stream::is_stream(&access.address) {
-                return Err(format!("die Quelle '{name}' ist ein Strom von Nachrichten. Die Tabelle braucht 'thema' statt 'abfrage'"));
+                let (what, word) = match &access.address {
+                    a if a.starts_with(crate::rest::PREFIX) => ("eine REST-Schnittstelle", "abruf"),
+                    a if a.starts_with(crate::odata::PREFIX) => ("ein Dienst mit OData", "entitaet"),
+                    _ => ("ein Strom von Nachrichten", "thema"),
+                };
+                return Err(format!("die Quelle '{name}' ist {what}. Die Tabelle braucht '{word}' statt 'abfrage'"));
             }
             let new = connect(&access).map_err(|e| format!("Quelle '{name}': {e}"))?;
             self.open.insert(name.into(), new);

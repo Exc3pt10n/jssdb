@@ -57,6 +57,7 @@ mod post;
 mod postgres;
 mod protocol;
 mod report;
+mod rest;
 mod restoring;
 mod review;
 mod runs;

@@ -257,6 +257,9 @@ fn definition(t: &Table, schema: &[Field]) -> String {
     if let Some(o) = &t.origin {
         // How far to go back changes nothing in what is there.
         text += &format!(" {:?}", (&o.source, &o.sql.1, o.since.as_ref().map(|s| &s.field)));
+        if let Some(r) = &o.request {
+            text += &format!(" {r:?}");
+        }
         if let Some(topic) = &o.topic {
             text += &format!(" {:?} {:?}", topic, t.fields.iter().map(|f| &f.message).collect::<Vec<_>>());
         }

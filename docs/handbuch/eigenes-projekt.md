@@ -113,6 +113,21 @@ Der zweite Befehl zeigt die Tabellen, die dieser Nutzer lesen darf. Ab dem dritt
 
 Andere Datenbanken gehen über ODBC, siehe [Datenbanken als Quellen](../platform.md#databases-as-sources).
 
+## Eine Schnittstelle dazunehmen
+
+Viele Programme im Internet, etwa für Shops oder Kundenpflege, geben ihre Daten über eine REST-Schnittstelle heraus. Was es dort gibt, steht in ihrer Beschreibung. Den Zugang legst du im Programm an, am besten einen, der nur lesen darf, und richtest ihn hier selbst ein:
+
+```sh
+jssdb app quelle wohnen portal rest:https://portal.firma.de/api/v1
+jssdb app vorschlag wohnen "tickets?limit=100" --quelle portal --name ticket
+```
+
+- **Die Seiten** einer langen Liste findet `vorschlag` oft selbst. Sonst fragt es danach, und die Antwort steht in der Beschreibung der Schnittstelle.
+- **Jeder Lauf liest alles.** Kennt die Schnittstelle einen Parameter für „geändert seit“, liest JSSDB mit `neu_ab` nur das Neue.
+- **Welcher Art das Geheimnis ist,** sagt `--anmeldung`.
+
+Alles Weitere steht unter [REST services as sources](../rest.md).
+
 ## Einen Datenstrom dazunehmen
 
 Die Wärmezähler melden sich laufend über MQTT, zum Beispiel mit `{"wohnung": "W01", "zeit": "2026-12-31T10:00:00Z", "wh": 1200}`. Auch Kafka geht:

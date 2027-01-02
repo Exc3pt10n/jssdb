@@ -394,7 +394,7 @@ pub fn check(p: &Project, mut problems: Vec<Problem>) -> Vec<Problem> {
     if let Some((_, line)) = p.schedule.as_ref().and_then(|s| s.quick)
         && !p.tables.values().any(|t| t.origin.as_ref().is_some_and(|o| o.is_quick()))
     {
-        c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab' und aus Strömen mit 'thema', und davon gibt es keine. Nimm 'alle_minuten'");
+        c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab' und aus Strömen mit 'thema' (nicht aus REST-Schnittstellen), und davon gibt es keine. Nimm 'alle_minuten'");
     }
     problems.extend(crate::area::check(p));
     problems.extend(crate::testdata::check(p));

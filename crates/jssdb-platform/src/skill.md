@@ -128,7 +128,7 @@ felder:
 spalten_zu_zeilen: {feld: monat, wert: betrag, spalten: {Jan: 202701, Feb: 202702}}
 ```
 
-**Rohdaten aus einer Datenbank** (PostgreSQL, SAP, andere über ODBC) oder **einem Strom** (Kafka, MQTT): lies zuerst `quellen.md` in diesem Ordner. Adresse und Passwort gibt nur der Nutzer selbst ein, nie im Chat.
+**Rohdaten aus einer Datenbank** (PostgreSQL, SAP, ODBC), **REST** oder **einem Strom** (Kafka, MQTT): lies zuerst `quellen.md` in diesem Ordner. Adresse und Passwort gibt nur der Nutzer selbst ein, nie im Chat.
 
 Bei Excel (`.xlsx`, `.xls`, `.ods`) und `.parquet` entfallen `trennzeichen`, `dezimalzeichen`, `datumsformat` und `zeichensatz`. Excel kennt dafür `blatt: "Name"` und `kopfzeile: 3`. `blatt: ["2025", "2026"]` liest Blätter mit denselben Spalten in eine Tabelle, `blatt: {typ: text, aus_blatt: ja}` in `felder` sagt, woher eine Zeile ist.
 
