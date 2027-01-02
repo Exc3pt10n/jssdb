@@ -469,9 +469,19 @@ fn detect_csv(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Vec<
         let read = |d| plain_number(v.trim(), d);
         read(',').is_some() && read('.').is_some() && read(',') != read('.')
     };
-    if comma == point && let Some(v) = columns.iter().flatten().find(|v| unclear(v)) {
-        let sign = if format.decimal == ',' { "Komma" } else { "Punkt" };
-        questions.push(format!("Zahlen wie {v} sind mehrdeutig. Ich nehme ein {sign} als Dezimalzeichen an. Stimmt das?"));
+    let (sign, other, thousands) = if format.decimal == ',' { ("Komma", '.', "Punkt") } else { ("Punkt", ',', "Komma") };
+    let swapped = Format { decimal: other, ..format };
+    // Other columns say nothing about one that somebody has written in another way.
+    for i in 0..width {
+        let (heading, values) = (records[0].values[i].trim(), filled(&records, i));
+        let (ours, theirs) = (number_type(&values, &format).is_some(), values.iter().all(|v| plain_number(v.trim(), other).is_some()));
+        if ours && theirs && let Some(v) = values.iter().find(|v| unclear(v)) {
+            questions.push(format!("Zahlen wie {v} in der Spalte \"{heading}\" sind mehrdeutig. Ich nehme ein {sign} als Dezimalzeichen an, {v} ist also {}. Stimmt das?",
+                plain_number(v.trim(), format.decimal).unwrap_or_default().replace('.', ",")));
+        } else if !ours && !values.is_empty() && number_type(&values, &swapped).is_some() {
+            questions.push(format!("In der Spalte \"{heading}\" ist das Dezimalzeichen anscheinend ein {thousands}, in der übrigen Datei ein {sign}. Eine Tabelle kennt nur eines, \
+                                    deshalb nehme ich die Spalte als Text, und im Bericht fehlt sie als Kennzahl. Kann die Datei einheitlich geschrieben werden?"));
+        }
     }
 
     let dates = |date| columns.iter().filter(|c| date_type(c, &Format { date, ..format }).is_some()).count();

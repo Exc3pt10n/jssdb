@@ -5438,3 +5438,20 @@ fn a_model_that_is_newer_than_its_data_says_so() {
     f.ok(&["ausfuehren", "@p"]);
     report().unwrap();
 }
+
+#[test]
+fn a_number_with_the_other_decimal_sign_is_not_a_thousand_times_as_much() {
+    let f = Folder::new("sign");
+    f.write("g.csv", "Artikel;Preis;Gewicht kg;Umsatz\nA;12,50;0.750;1.234\nB;3,20;1.250;2.500\n");
+    let out = f.ok(&["vorschlag", "@p", "@g.csv"]);
+    assert!(out.contains("In der Spalte \"Gewicht kg\" ist das Dezimalzeichen anscheinend ein Punkt, in der übrigen Datei ein Komma"), "{out}");
+    assert!(out.contains("Zahlen wie 1.234 in der Spalte \"Umsatz\" sind mehrdeutig. Ich nehme ein Komma als Dezimalzeichen an, 1.234 ist also 1234."), "{out}");
+    // A table that expects numbers there sets the line aside instead of taking 750.
+    f.change("p/tabellen/g_roh.yaml", "gewicht_kg: {typ: \"text\"", "gewicht_kg: {typ: \"dezimal(15,3)\"");
+    f.write("p/daten/g.csv", "Artikel;Preis;Gewicht kg;Umsatz\nA;12,50;0.750;1.234\nB;3,20;1,250;2.500\n");
+    f.write("p/umrechnungen/g.sql", "SELECT \"artikel\", \"preis\", \"umsatz\" FROM \"g_roh\"\n");
+    let t = f.read("p/tabellen/g.yaml").lines().filter(|l| !l.contains("gewicht_kg")).collect::<Vec<_>>().join("\n");
+    f.write("p/tabellen/g.yaml", t);
+    let e = f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(e.contains("'0.750' ist kein Wert vom Typ dezimal(15,3)"), "{e}");
+}
