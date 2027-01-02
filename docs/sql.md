@@ -28,7 +28,8 @@ offset, and a line and column. `Unsupported` means the query may be valid SQL.
 SELECT [DISTINCT | DISTINCT ON (key, ...)] expr [[AS] name], *, table.*
 [FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
 , ... | CROSS JOIN ... | [INNER | LEFT | RIGHT | FULL [OUTER]] JOIN ... ON condition | USING (column, ...)]
-WHERE, GROUP BY, HAVING
+  a table or subquery can be followed by PIVOT (...) or UNPIVOT (...)
+WHERE, GROUP BY key | ROLLUP (key, ...) | CUBE (key, ...) | GROUPING SETS ((key, ...), ...), HAVING
 UNION | INTERSECT | EXCEPT [ALL] SELECT ...
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
 LIMIT n [OFFSET m]
@@ -42,6 +43,7 @@ LIMIT n [OFFSET m]
 - `STDDEV(x)` or `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE(x)` or `VAR_SAMP`, `VAR_POP`.
 - `STRING_AGG([DISTINCT] x, ', ' [ORDER BY y, ...])`, also `GROUP_CONCAT` and `LISTAGG`, and with `WITHIN GROUP (ORDER BY y)`: all values as one text.
 - `aggregate(...) FILTER (WHERE condition)` for all of them.
+- `GROUPING(key, ...)`, which tells [subtotals](#rules) from groups.
 - Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year', t)`,
   `DATE_DIFF('unit', a, b)`, also `DATEDIFF`, with the same units: how many of them begin after `a` and up to `b`, so it is 1 hour from 9:59 to 10:01, and only for `week` how often seven days have passed,
@@ -424,6 +426,26 @@ the right side, after a `FULL JOIN` the one that is there. `a.id` and `b.id` are
 
 **`DISTINCT ON (customer)`** keeps one row for each customer: the first in the order of `ORDER BY`, so `SELECT DISTINCT ON (customer) customer, day, amount FROM sales ORDER BY day DESC` gives
 the newest sale of each. Unlike in PostgreSQL, `ORDER BY` need not begin with the same keys. Of rows that the order leaves equal it takes the smallest.
+
+**Subtotals.** `GROUP BY ROLLUP (year, month)` gives the groups by year and month, those by year, and the total, all in one result. `CUBE (a, b)` groups by every choice of its keys, and
+`GROUPING SETS ((a, b), (a), ())` by those that are written there; `()` stands for all rows together. Several of them, or keys beside them, are combined: `a, ROLLUP (b)` is `(a, b)` and `(a)`.
+`GROUP BY a, b WITH ROLLUP` means the same as `ROLLUP (a, b)`.
+
+- A key that a row is not grouped by is NULL there. `GROUPING(a)` is 1 for it and 0 otherwise, so a NULL of the data can be told from a subtotal:
+  `CASE WHEN GROUPING(region) = 1 THEN 'Total' ELSE region END`. `GROUPING(a, b)` has a bit for each, 2 and 1.
+- A set that occurs twice gives its rows twice, as in PostgreSQL. There can be 256 sets at most.
+- `ROLLUP` with three keys over 4M rows took 0.09 s in the cloud, where the plain `GROUP BY` takes 0.07, and `CUBE` with its eight groupings and an average 0.27.
+
+**`PIVOT`** makes columns of values: `SELECT * FROM sales PIVOT (SUM(amount) FOR year IN (2026, 2027) GROUP BY region)` has the columns `region`, `2026` and `2027`.
+
+- Without `GROUP BY` the rows are grouped by **all** columns that are not named in `PIVOT`. So either write it or take a subquery with only the columns that matter.
+- The values must be written there, because the columns of a result are settled before any data is read. `2026 AS last_year` gives a column another name.
+- With several aggregates, `SUM(amount) AS s, COUNT(*) AS c`, the columns are `2026_s`, `2026_c` and so on, with several lists, `FOR year IN (2026, 2027) region IN ('North', 'South')`, `2026_North`.
+  They need double quotes in `SELECT`, as all names that begin with a digit.
+- Without a row for a value, `COUNT` is 0 and everything else NULL.
+
+**`UNPIVOT`** is the way back: `FROM plan UNPIVOT (amount FOR month IN (jan, feb AS 'February'))` makes of every row one for each of the columns, with its name in `month` and its value in
+`amount`. Values that are NULL are left out, unless it says `UNPIVOT INCLUDE NULLS (...)`. The columns must have types that fit together.
 
 **The current time** is the same everywhere in a statement, also in its views. `CURRENT_DATE` is the day in UTC, because the database knows no time zone of its own. In the first hours of a day in
 Germany that is still yesterday; `CAST(NOW() AT TIME ZONE 'Europe/Berlin' AS DATE)` is the day there.

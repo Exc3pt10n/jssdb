@@ -57,6 +57,9 @@ const UNSUPPORTED: [&str; 28] = [
     "GLOB", "EXISTS", "VALUES", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
 ];
 
+/// Sets of keys, by their places.
+pub type Sets = Vec<Vec<usize>>;
+
 #[derive(Clone, Debug, Default)]
 pub struct Select {
     pub distinct: bool,
@@ -67,7 +70,7 @@ pub struct Select {
     pub filter: Option<Ast>,
     pub group: Vec<Ast>,
     /// With ROLLUP, CUBE or GROUPING SETS: each time the rows are grouped by these keys, and the others are NULL.
-    pub sets: Option<Vec<Vec<usize>>>,
+    pub sets: Option<Sets>,
     pub having: Option<Ast>,
     /// What rows have to fulfil once the window functions are computed.
     pub qualify: Option<Box<Ast>>,
@@ -1799,7 +1802,7 @@ impl Parser<'_> {
     }
 
     /// What stands behind GROUP BY: all keys, and the sets of them to group by if there are several.
-    fn groups(&mut self) -> Res<(Vec<Ast>, Option<Vec<Vec<usize>>>)> {
+    fn groups(&mut self) -> Res<(Vec<Ast>, Option<Sets>)> {
         let pos = self.pos();
         let (mut keys, mut sets) = (Vec::new(), vec![vec![]]);
         let mut plain = true;
