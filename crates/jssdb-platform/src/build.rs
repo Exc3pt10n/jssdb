@@ -150,6 +150,8 @@ pub enum Load<'a> {
     Anew,
     /// All sources, and this table is computed as if it were empty. Others follow it.
     Table(&'a str),
+    /// The same, and rows that the source no longer has may go. Only for tables with `neu_ab` from a database.
+    Less(&'a str),
     /// Only sources that can be asked for new rows. The model must be the one of the last run;
     /// whatever does not fit to it is loaded as usual.
     Quick,
@@ -658,7 +660,7 @@ fn load_from_database(
             let reach = now.map_or("liefert keine Zeilen mehr".into(), |n| format!("reicht nur noch bis {} zurück", show(n.0)));
             return Err(wrong(format!(
                 "{name} müsste neu gelesen werden, aber die Quelle {reach}. In der Tabelle stehen Zeilen ab {}, die verloren gingen. \
-                 Lass die Tabelle und die Abfrage, wie sie waren, oder gib der Tabelle einen neuen Namen", show(oldest))));
+                 Lass die Tabelle und die Abfrage, wie sie waren, oder gib der Tabelle einen neuen Namen. Dürfen diese Zeilen weg, dann lade mit --tabelle {name} --verwerfen", show(oldest))));
         }
     }
     if new.rows() == 0 && before.is_some_and(|n| n > 0) {
@@ -1456,8 +1458,11 @@ fn compute_with(p: &Project, db: &Database, load: Load, progress: &Progress, mut
     let anew = |b: &mut Basis| *b = Basis { definition: String::new(), version: b.version + 1, ..b.clone() };
     match load {
         Load::Anew => bases.values_mut().for_each(anew),
-        Load::Table(name) if !p.tables.contains_key(name) => return Err(format!("die Tabelle '{name}' gibt es im Modell nicht")),
-        Load::Table(name) => bases.get_mut(name).into_iter().for_each(anew),
+        Load::Table(name) | Load::Less(name) if !p.tables.contains_key(name) => return Err(format!("die Tabelle '{name}' gibt es im Modell nicht")),
+        Load::Less(name) if p.tables[name].origin.as_ref().is_none_or(|o| o.since.is_none()) => {
+            return Err(format!("--verwerfen geht nur bei Tabellen mit 'neu_ab' aus einer Datenbank, und {name} ist keine. Lass es weg"));
+        }
+        Load::Table(name) | Load::Less(name) => bases.get_mut(name).into_iter().for_each(anew),
         Load::All | Load::Quick | Load::Area(_) | Load::Only(_) => {}
     }
     let mut changes: Vec<Change> = Vec::new();
@@ -1496,8 +1501,14 @@ fn compute_with(p: &Project, db: &Database, load: Load, progress: &Progress, mut
         }
         let room = budget.left(&db);
         // A table that is damaged or was dropped. Whoever asks for it anew knows that.
-        let lost = stored.get(name).filter(|b| db.table(name).is_none() && !b.definition.is_empty() && load != Load::Table(name)).map(|b| (b.rows, b.delivery));
-        let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions, &tests, room)?;
+        let lost = stored.get(name).filter(|b| db.table(name).is_none() && !b.definition.is_empty() && ![Load::Table(name), Load::Less(name)].contains(&load)).map(|b| (b.rows, b.delivery));
+        // What is not known cannot be missed.
+        let less = load == Load::Less(name);
+        let old = db.table(name).filter(|_| !less);
+        let mut c = load_raw(p, name, t, old, &mut bases, &mut errors, &mut links, &mut positions, &tests, room)?;
+        if less {
+            c.before = db.table(name).map(Stored::rows);
+        }
         if let Some(lost) = lost {
             check_whole(name, t, lost, &c)?;
         }

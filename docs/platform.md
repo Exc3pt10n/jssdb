@@ -817,7 +817,7 @@ felder:
 
 **With `neu_ab` each run adds what is new** by a column that only grows: a number, a date or a time. Use it for large tables, and know what it cannot see:
 
-- **Deleted rows stay,** and so do changes that leave the column as it was. `ausfuehren --neu` reads the source anew and puts both right. With PostgreSQL and SQL Server, [the log](database-log.md) tells both.
+- **Deleted rows stay,** and so do changes that leave the column as it was. `ausfuehren --neu` reads the source anew and puts both right. It is refused if the oldest rows are gone in the source, because they may exist only here by now. If they may go, `ausfuehren --tabelle NAME --verwerfen` reads the table without them. With PostgreSQL and SQL Server, [the log](database-log.md) tells both.
 - **Changed rows come again** if the column is the time of the change. A `bestand` with `ueberschreiben` then has the new value; with `addieren` both would count.
 - **Rows that were committed late** can have a smaller value than one that is loaded already. `ueberlappung` goes back a little in every run: minutes for a `zeitpunkt`, days for a `datum`, otherwise numbers. Choose it longer than transactions in the source take. Rows that are here already are not added twice.
 - **A new column or another query** reads the source anew. This is refused if the source does not go back as far as the table, because the older rows would be lost.

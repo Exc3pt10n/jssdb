@@ -158,6 +158,11 @@ impl Service {
                 }
             }
             "all" => ok(Json::from(all.clone())),
+            "nothing" => (s.orders.len() as u16 * 100, none(), none()),
+            "null" if s.orders.is_empty() => ok(Json::Null),
+            "null" => ok(Json::from(all.clone())),
+            // It knows in which hour something was, but writes only what the clocks show.
+            "clocks" => ok(json!(all.iter().map(|o| json!({"id": o["id"], "stand": o["updated_at"].as_str().unwrap().trim_end_matches('Z')})).collect::<Vec<_>>())),
             "graphql" if method == "POST" => {
                 let from = sent["variables"]["after"].as_str().map_or(0, |a| a.parse().unwrap());
                 if !sent["query"].as_str().unwrap().contains("orders") {
@@ -265,6 +270,36 @@ fn every_way_to_the_next_page_brings_all() {
         f.loads("vollständig gelesen, 4 Zeilen");
         g.state().orders.push(gone);
     }
+}
+
+#[test]
+fn an_empty_answer_is_no_empty_table() {
+    let g = Service::start();
+    let f = Folder::new("nothing", &g);
+    f.table(&format!("abruf: \"null\"\n{FIELDS}"));
+    f.loads("vollständig gelesen, 5 Zeilen");
+    g.state().orders.truncate(2);
+    f.table(&format!("abruf: nothing\n{FIELDS}"));
+    f.fails("die Antwort ist leer (Status 200)");
+    f.holds("SELECT COUNT(*) AS n FROM bestellung_roh", &["5"]);
+    // Some write an empty list so.
+    g.state().orders.clear();
+    f.table(&format!("abruf: \"null\"\n{FIELDS}"));
+    f.loads("liefert keine Zeilen mehr, deshalb ist bestellung_roh jetzt leer");
+}
+
+#[test]
+fn the_hour_that_comes_twice_is_read_twice() {
+    let g = Service::start();
+    let f = Folder::new("clocks", &g);
+    let at = |n: i64, time: &str| (n, String::new(), 1.0, format!("2026-10-25T{time}:00Z"));
+    g.state().orders = vec![at(1, "01:50"), at(2, "02:55")];
+    f.table("abruf: clocks\nneu_ab: {feld: stand, parameter: since}\nfelder:\n  id: ganzzahl\n  stand: zeitpunkt\n");
+    f.loads("2 Zeilen");
+    g.state().orders.extend([at(3, "02:05"), at(4, "02:40"), at(5, "03:10")]);
+    f.loads("3 Änderungen");
+    f.loads("keine neuen Änderungen");
+    f.holds("SELECT COUNT(*) AS n FROM bestellung_roh", &["5"]);
 }
 
 #[test]

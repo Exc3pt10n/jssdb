@@ -222,14 +222,21 @@ fn moment(s: &str) -> Option<Value> {
     if let Ok(t) = s.parse::<jiff::Timestamp>() {
         return Some(Value::Int64(t.as_microsecond()));
     }
+    // A calendar and a clock without anything between: 20260102103000, also with milliseconds.
+    if let 14 | 17 = s.len() && s.bytes().all(|b| b.is_ascii_digit()) {
+        let part = if s.len() > 14 { format!(".{}", &s[14..]) } else { String::new() };
+        let text = format!("{}-{}-{} {}:{}:{}{part}", &s[..4], &s[4..6], &s[6..8], &s[8..10], &s[10..12], &s[12..14]);
+        return value(&text, Type { ty: jssdb_types::DataType::Int64, meaning: Meaning::Timestamp }, &Format::default());
+    }
+    // Seconds, milliseconds and microseconds up to the year 2286. Smaller ones are days or something else.
     let n: f64 = s.parse().ok()?;
     let factor = match n.abs() {
-        ..1e11 => 1e6,
-        1e11..1e14 => 1e3,
-        _ => 1.0,
+        1e8..1e10 => 1e6,
+        1e10..1e13 => 1e3,
+        1e14..1e16 => 1.0,
+        _ => return None,
     };
-    // Numbers below are days or something else.
-    (n.abs() >= 1e8 && n.abs() < 1e17).then_some(Value::Int64((n * factor).round() as i64))
+    Some(Value::Int64((n * factor).round() as i64))
 }
 
 /// The value of a field, or why there is none.
@@ -478,6 +485,12 @@ mod tests {
         }
         assert_eq!(typed("20261231", time), None);
         assert_eq!(typed("12", time), None);
+        assert_eq!(typed("20261231120000", time), noon);
+        assert_eq!(typed("20261231120000000", time), noon);
+        assert_eq!(typed("20261231120000", Type::DATE), typed("2026-12-31", Type::DATE));
+        // Milliseconds of 1970, and what is neither.
+        assert_eq!(typed("15552000000", time), typed("1970-06-30T00:00:00Z", time));
+        assert_eq!(["20261331120000", "99999999999999", "99999999999999999", "1e13"].map(|s| typed(s, time)), [None, None, None, None]);
         assert_eq!(typed("1798718400000", Type::DATE), typed("2026-12-31", Type::DATE));
         assert_eq!(typed("5.0", Type::INTEGER), Some(Value::Int64(5)));
         assert_eq!(typed("5.5", Type::INTEGER), None);

@@ -85,6 +85,8 @@ pub enum Form {
     Seconds,
     Millis,
     Micros,
+    /// Such as 20261231120000.
+    Digits,
     /// No time at all.
     Number,
 }
@@ -100,9 +102,10 @@ impl Form {
         match time {
             // Such as 20261231.
             None if digits == 8 => Form::Day,
+            None if raw.len() == digits && matches!(digits, 14 | 17) => Form::Digits,
             _ if raw.split('.').next().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) => match raw.split('.').next().map_or(0, str::len) {
-                ..=11 => Form::Seconds,
-                12..=14 => Form::Millis,
+                ..=10 => Form::Seconds,
+                11..=13 => Form::Millis,
                 _ => Form::Micros,
             },
             None => Form::Day,
@@ -116,7 +119,7 @@ impl Form {
     fn before(self, at: i64) -> i64 {
         let step = match self {
             Form::Day => DAY,
-            Form::Time | Form::Naive | Form::Seconds => 1_000_000,
+            Form::Time | Form::Naive | Form::Digits | Form::Seconds => 1_000_000,
             Form::Millis => 1000,
             Form::Micros | Form::Number => 1,
         };
@@ -129,6 +132,7 @@ impl Form {
             Form::Day => time("%Y-%m-%d"),
             Form::Time => time("%Y-%m-%dT%H:%M:%SZ"),
             Form::Naive => time("%Y-%m-%dT%H:%M:%S"),
+            Form::Digits => time("%Y%m%d%H%M%S"),
             Form::Seconds => Some((at / 1_000_000).into()),
             Form::Millis => Some((at / 1000).into()),
             Form::Micros | Form::Number => Some(at.into()),
@@ -138,13 +142,14 @@ impl Form {
     fn name(self) -> &'static str {
         match self {
             Form::Micros => "mikrosekunden",
+            Form::Digits => "ziffern",
             Form::Number => "nummer",
             f => Form::NAMES.iter().find(|n| n.1 == f).map_or("", |n| n.0),
         }
     }
 
     fn named(name: &str) -> Option<Form> {
-        [Form::Micros, Form::Number].into_iter().chain(Form::NAMES.map(|n| n.1)).find(|f| f.name() == name)
+        [Form::Micros, Form::Digits, Form::Number].into_iter().chain(Form::NAMES.map(|n| n.1)).find(|f| f.name() == name)
     }
 }
 
@@ -386,7 +391,9 @@ impl Rest {
             let place = target.split('?').next().unwrap_or("");
             let why = |body: &str| self.complaint(body);
             let told = match status {
-                200..=299 if body.trim().is_empty() => return Ok(Answer { head, body: Json::Null }),
+                // To a question for news that says there are none. But it is no list of everything there is.
+                200..=299 if body.trim().is_empty() && (status == 204 || r.since.is_some()) => return Ok(Answer { head, body: Json::Null }),
+                200..=299 if body.trim().is_empty() => format!("{place}: die Antwort ist leer (Status {status}), ohne eine Liste"),
                 200..=299 => {
                     let v = exact::json(body.trim_start_matches('\u{feff}')).map_err(|e| format!("{place}: die Antwort ist kein JSON: {e}"))?;
                     if r.graphql && v.get("errors").is_some_and(|e| !e.is_null() && e.as_array().is_none_or(|a| !a.is_empty())) {
@@ -1090,7 +1097,12 @@ fn next_known(ask: &Ask, overlap: u32, g: Going) -> Option<Known> {
             let top = top.saturating_sub(i64::try_from(g.start.elapsed().as_micros()).unwrap_or(0));
             let back = back.saturating_mul(if ask.ty == Type::DATE { DAY } else { 60_000_000 });
             // The service may begin its days elsewhere.
-            let zone = if form == Form::Day && ask.ty != Type::DATE { DAY } else { 0 };
+            let zone = match form {
+                Form::Day if ask.ty != Type::DATE => DAY,
+                // When summer ends, its clocks show one hour twice.
+                Form::Naive | Form::Digits => 3_600_000_000,
+                _ => 0,
+            };
             (form.before(top.saturating_sub(back).saturating_sub(zone)), form)
         }
     };
