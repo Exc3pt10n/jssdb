@@ -260,6 +260,8 @@ struct Going {
     pages: usize,
     entries: usize,
     last: String,
+    /// How many pages in a row looked like the one before, although the service did not say that it was over.
+    alike: usize,
     marks: HashSet<String>,
     /// The checksum of everything, without `neu_ab`.
     sum: String,
@@ -278,6 +280,11 @@ struct Going {
     short: Option<String>,
     start: Instant,
 }
+
+/// So many pages behind the last one there is nothing any more.
+const FAR: usize = 100_000;
+/// So many equal pages are enough if a service does not say what is behind its end.
+const ALIKE: usize = 100;
 
 /// Since when a table has asked and what came then.
 #[derive(Clone)]
@@ -498,13 +505,14 @@ impl Rest {
         g.pages += 1;
         let entries = entries(&request, &a.body)?;
         let (count, before) = (entries.len(), out.messages.len());
-        let (mut page, mut last) = (String::new(), None);
+        let (mut page, mut last, mut nameless) = (String::new(), None, false);
         for (key, entry) in entries {
             last = Some(entry);
             let print = print(key, entry, fields);
             let name = key.map(str::to_string).or_else(|| name_of(entry));
+            nameless |= name.is_none();
             if request.pages.is_some() {
-                page = crate::build::checksum(format!("{page}{entry}").as_bytes());
+                page = looks(&page, entry);
             }
             g.entries += 1;
             if request.pages.is_some() && let Some(name) = name.clone() {
@@ -559,7 +567,22 @@ impl Rest {
             }
             return Ok((a, count, false));
         };
-        let same = count > 0 && page == g.last;
+        let mut same = count > 0 && page == g.last;
+        if !same {
+            g.alike = 0;
+        } else if nameless && matches!(pages, Pages::Number { .. } | Pages::Offset(_)) {
+            // Measurements without a name can look the same for pages. Far behind the end, only a service that always
+            // answers with its last page, or that does not know the parameter, says the same once more.
+            let far = self.far(g, pages, count);
+            g.alike += 1;
+            same = match &far {
+                Ok(far) => *far == page,
+                Err(_) => g.pages == 2,
+            };
+            if !same && g.alike >= ALIKE && !far.is_ok_and(|f| f.is_empty()) {
+                return Err(format!("'{}' liefert immer wieder dieselbe Seite. Stimmt 'seiten'?", request.path));
+            }
+        }
         let at = |path: &str| find(&a.body, path).filter(|v| truthy(v));
         let ended = |more: &Option<String>| more.as_ref().is_some_and(|m| at(m).is_none());
         let stuck = || format!("'{}' liefert immer wieder dieselbe Seite. Stimmt 'seiten'?", request.path);
@@ -601,6 +624,19 @@ impl Rest {
         g.last = page;
         put(&mut g.request, &mut g.target, parameter, value)?;
         Ok((a, count, true))
+    }
+
+    /// What a page looks like that is far behind all others. It is empty if nothing is there.
+    fn far(&mut self, g: &Going, pages: &Pages, count: usize) -> Result<String, String> {
+        let (parameter, value) = match pages {
+            Pages::Number { parameter, first } => (parameter, *first as usize + g.pages + FAR),
+            Pages::Offset(parameter) => (parameter, g.entries + count * FAR),
+            _ => return Ok(String::new()),
+        };
+        let (mut request, mut target) = (g.request.clone(), g.target.clone());
+        put(&mut request, &mut target, parameter, Json::from(value))?;
+        let a = self.ask(&request, &target)?;
+        Ok(entries(&request, &a.body)?.iter().fold(String::new(), |page, (_, entry)| looks(&page, entry)))
     }
 }
 
@@ -730,6 +766,11 @@ fn entries<'a>(r: &Request, body: &'a Json) -> Result<Vec<(Option<&'a str>, &'a 
 fn name_of(entry: &Json) -> Option<String> {
     let o = entry.as_object()?;
     ["id", "_id", "Id", "ID", "uuid", "guid"].iter().find_map(|n| o.get(*n)).filter(|v| v.is_string() || v.is_number()).map(Json::to_string)
+}
+
+/// Go on with the checksum of a page.
+fn looks(page: &str, entry: &Json) -> String {
+    crate::build::checksum(format!("{page}{entry}").as_bytes())
 }
 
 fn print_all(entry: &Json) -> String {
@@ -982,7 +1023,7 @@ impl Rest {
                     }
                 }
                 Going {
-                    request, target, pages: 0, entries: 0, last: String::new(), marks: HashSet::new(), sum: String::new(), from: known,
+                    request, target, pages: 0, entries: 0, last: String::new(), alike: 0, marks: HashSet::new(), sum: String::new(), from: known,
                     began: crate::runs::now(), seen: Vec::new(), top: None, older: (0, i64::MAX),
                     named: HashMap::new(), twice: 0, short: None, start: Instant::now(),
                 }

@@ -146,6 +146,17 @@ impl Service {
                 ok(json!(part(at)))
             }
             "same" => ok(json!(part(0))),
+            // Measurements without a name: 1, 2, then twelve times 0, then 3. Behind the end is nothing, an error, or
+            // the last page again.
+            "still" | "strict" | "stuck" => {
+                let all: Vec<Json> = [1, 2].into_iter().chain([0; 12]).chain([3]).map(|v| json!({"sensor": "a", "wert": v})).collect();
+                let from = number("offset").unwrap_or_else(|| (number("page").unwrap_or(1) - 1) * PAGE);
+                match path {
+                    "strict" if from >= all.len() => (404, none(), none()),
+                    "stuck" => ok(Json::from(all[from.min(all.len() - 1)..].iter().take(PAGE).cloned().collect::<Vec<_>>())),
+                    _ => ok(Json::from(all.into_iter().skip(from).take(PAGE).collect::<Vec<_>>())),
+                }
+            }
             "all" => ok(Json::from(all.clone())),
             "graphql" if method == "POST" => {
                 let from = sent["variables"]["after"].as_str().map_or(0, |a| a.parse().unwrap());
@@ -254,6 +265,20 @@ fn every_way_to_the_next_page_brings_all() {
         f.loads("vollständig gelesen, 4 Zeilen");
         g.state().orders.push(gone);
     }
+}
+
+#[test]
+fn pages_that_look_the_same_do_not_end_the_reading() {
+    let g = Service::start();
+    let f = Folder::new("alike", &g);
+    for (path, pages) in [("still", "nummer: page"), ("still", "versatz: offset"), ("stuck", "nummer: page")] {
+        f.table(&format!("abruf: {path}\nseiten: {{{pages}}}\nfelder:\n  sensor: text\n  wert: ganzzahl\n"));
+        f.app(&["ausfuehren"]).unwrap();
+        f.holds("SELECT COUNT(*) AS n, SUM(wert) AS s FROM bestellung_roh", &["15|6"]);
+    }
+    // An error behind the end stays one, and nothing is stored that is not complete.
+    f.table("abruf: strict\nseiten: {nummer: page}\nfelder:\n  sensor: text\n  wert: ganzzahl\n");
+    f.fails("das gibt es dort nicht");
 }
 
 #[test]
