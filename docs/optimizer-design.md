@@ -38,6 +38,8 @@ turns into a new table. Tell the advisor with `applied`, and collect statistics 
 - Sorts whose order nothing can see are dropped.
 - A left join becomes an inner one if a filter above it, or the key of another join, is never true for a row without a
   partner (`strict.rs`), and nothing in between can fail. Its columns stay nullable in the output: `if(true, x, null)`.
+- A sum of integers that are first turned into floats, as in AVG, adds up the integers and turns the result into a float (`sums.rs`), if all rows of
+  the table together stay below 2^53, up to where a float holds every integer. `COUNT(x)` without NULLs counts rows, and equal aggregates are computed once.
 - Trees of 3 to 12 inner joins on equal keys are put into the order with the least estimated work (`reorder.rs`), if that
   saves 10%. Projections that only pick columns and filters that cannot fail may lie in between. Keys that are equal
   through a third table count as equal. All connected sets of tables are tried, unless there are more than 300.

@@ -11,6 +11,7 @@ use crate::reduce::{Reducer, has_join};
 use crate::reorder::{build_work, is_table};
 use crate::stats::Statistics;
 use crate::strict::Strict;
+use crate::sums::simplify;
 use jssdb_jqir::{
     Catalog, CmpOp, Expr, JoinKind, Node, Plan, ValidatedPlan, expr_field, node_schema, node_width, validate,
 };
@@ -57,6 +58,7 @@ fn run(plan: &ValidatedPlan, catalog: &dyn Catalog, stats: &Statistics, eager: O
             } else {
                 root
             };
+            let root = simplify(root, &reducer)?;
             if !swap {
                 return Ok(root);
             }

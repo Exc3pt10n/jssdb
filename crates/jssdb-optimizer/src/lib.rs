@@ -18,6 +18,7 @@ mod rewrite;
 mod shared;
 mod stats;
 mod strict;
+mod sums;
 mod telemetry;
 
 pub use advisor::{Action, Advisor, AdvisorConfig, Recommendation, apply, cluster_table};

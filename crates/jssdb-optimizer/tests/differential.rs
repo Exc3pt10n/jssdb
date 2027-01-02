@@ -253,6 +253,9 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
                     };
                     let star = func == AggFunc::Count && r.chance(50);
                     let arg = (!star).then(|| expr(r, &s, t, 2));
+                    // What AVG asks for.
+                    let whole: Vec<usize> = (0..s.fields.len()).filter(|c| s.fields[*c].ty == DataType::Int64).collect();
+                    let arg = if func == AggFunc::Sum && !whole.is_empty() && r.chance(40) { Some(to_f64(col(r.pick(&whole)))) } else { arg };
                     let arg = if func == AggFunc::LongSum { arg.map(|e| long_of(r, e)) } else { arg };
                     let by = matches!(func, AggFunc::ArgMin | AggFunc::ArgMax).then(|| {
                         let t = r.pick(&TYPES);
