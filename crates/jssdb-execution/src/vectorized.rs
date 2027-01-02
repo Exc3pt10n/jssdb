@@ -779,6 +779,12 @@ impl<'a> Eval<'_, 'a> {
             return Ok(Vector { data: Data::F64(out.into()), valid });
         }
         let live = active(self.sel, &valid);
+        // If a number overflows, perhaps in a row that does not count, the loops below find out.
+        if let (Data::I64(x), Data::I64(y), ArithOp::Add | ArithOp::Sub) = (&a.data, &b.data, op)
+            && let Some(out) = k::add_or_sub(x, y, op == ArithOp::Sub, self.simd)
+        {
+            return Ok(Vector { data: Data::I64(out.into()), valid });
+        }
         let mut out = vec![0i64; n];
         operands!(a.data, b.data, I64, ConstI64, |x, y| {
             // Compute every row and note whether any overflowed. Only if one did,
@@ -2008,6 +2014,21 @@ impl<'a> Partial<'a> for Totals<'a> {
                 s.rows += k::count(&b.sel);
                 continue;
             };
+            if let Expr::Column(c) = e
+                && let v = &b.cols[*c]
+                && v.is_narrow()
+                && matches!((a.func, &v.data), (AggFunc::Count | AggFunc::Min | AggFunc::Max, _) | (AggFunc::Sum, Data::NarrowI64(..)))
+            {
+                let live = active(&b.sel, &v.valid);
+                let n = k::count(&live) as usize;
+                s.rows += n as u64;
+                match (a.func, &v.data) {
+                    (AggFunc::Count, _) => {}
+                    (AggFunc::Sum, Data::NarrowI64(d, start)) => s.int += narrow::sum(d, *start, &live, n, b.len, simd),
+                    (f, _) => narrow::extreme(v, &live, n, b.len, f, simd).into_iter().for_each(|x| merge_best(&mut s.best, f, x)),
+                }
+                continue;
+            }
             let v = Eval { batch: b, sel: &b.sel, simd }.eval(e)?;
             let live = active(&b.sel, &v.valid);
             let n = k::count(&live);
