@@ -24,11 +24,12 @@ fn sql_server_tells_its_changes() {
     };
     drop_all();
     sql("CREATE DATABASE jssdb_test");
+    sql("ALTER DATABASE jssdb_test SET ALLOW_SNAPSHOT_ISOLATION ON");
     sql("CREATE LOGIN jssdb_test WITH PASSWORD = 'Lesen-2027x', DEFAULT_DATABASE = jssdb_test");
     sql("USE jssdb_test");
     sql("CREATE USER jssdb_test");
     sql("CREATE TABLE dbo.auftrag (id int PRIMARY KEY, kunde nvarchar(50) NOT NULL, betrag decimal(12,2), vermerk nvarchar(max), tag date, zeit datetimeoffset, offen bit, doppelt AS (betrag * 2))");
-    sql("INSERT INTO dbo.auftrag VALUES (1, N'ä', 10.5, REPLICATE(N'lang ', 800), '2027-01-05', '2027-01-05 12:00 +01:00', 1), (2, 'b', 20, '', NULL, NULL, 0), (3, 'a', 5, NULL, '2027-01-07', NULL, NULL)");
+    sql("INSERT INTO dbo.auftrag VALUES (1, N'ä', 10.5, REPLICATE(CONVERT(nvarchar(max), N'lang '), 4000), '2027-01-05', '2027-01-05 12:00 +01:00', 1), (2, 'b', 20, '', NULL, NULL, 0), (3, 'a', 5, NULL, '2027-01-07', NULL, NULL)");
 
     let p = Project::new("sql-server");
     let app = |args: &[&str]| p.run("Lesen-2027x", &[&["app"], args].concat());
@@ -56,9 +57,8 @@ fn sql_server_tells_its_changes() {
     assert!(raw.contains("aenderungen_von: \"dbo.auftrag\"\n") && !raw.contains("doppelt") && raw.contains("zeit: {typ: \"zeitpunkt\""), "{raw}");
     assert!(p.read("tabellen/auftrag.yaml").contains("schluessel: [id]"));
     assert!(load().contains("vollständig gelesen, 3 Zeilen"));
-    let first = ["1|ä|10.50|3999|true", "2|b|20.00|0|false", "3|a|5.00|NULL|NULL"];
-    let now = p.query(ALL);
-    assert!(now[0].starts_with("1|ä|10.50|") && now[1..] == first[1..], "{now:?}");
+    let first = ["1|ä|10.50|20000|true", "2|b|20.00|0|false", "3|a|5.00|NULL|NULL"];
+    assert_eq!(p.query(ALL), first);
 
     // From here on the test itself reads the log of the server, not its agent.
     let patiently = |text: &str| {
@@ -81,8 +81,8 @@ fn sql_server_tells_its_changes() {
         assert!(out.contains("Lieferung 2: 5 Änderungen"), "{out}");
     }
     assert!(load().contains("Lieferung 2: 5 Änderungen"));
-    let now = p.query(ALL);
-    assert!(now[0].starts_with("1|ä|11.00|") && !now[0].contains("NULL") && now[1..] == ["4|b|20.00|NULL|false", "5|c|1.00|1|NULL"], "{now:?}");
+    // Also the long value that did not change and that does not fit beside the others.
+    assert_eq!(p.query(ALL), ["1|ä|11.00|20000|true", "4|b|20.00|NULL|false", "5|c|1.00|1|NULL"]);
     assert!(load().contains("keine neuen Änderungen"));
 
     // Keys that move to where others were, in one command.

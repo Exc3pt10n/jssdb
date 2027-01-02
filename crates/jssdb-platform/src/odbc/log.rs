@@ -69,14 +69,23 @@ struct Known {
     recordings: Vec<Recording>,
 }
 
+/// For reading whole tables, all as of one moment if the database allows it.
+struct Still {
+    connection: Odbc,
+    /// A place from before it was opened.
+    place: Place,
+    /// The beginning of each recording that had begun before it was opened. What changes in any other table in between
+    /// would be neither seen nor recorded.
+    begun: Vec<Option<Place>>,
+}
+
 pub struct SqlServerLog {
     access: Access,
     now: Odbc,
     readers: Vec<(Reader, Result<Known, String>)>,
     /// The server has read its log up to here.
     end: Place,
-    /// For reading whole tables, and a place from before it was opened.
-    still: Option<(Odbc, Place)>,
+    still: Option<Still>,
     /// What to add to a time of the server, in microseconds.
     to_utc: i64,
     warnings: Vec<String>,
@@ -318,20 +327,36 @@ impl SqlServerLog {
         Ok(())
     }
 
-    /// Where the changes begin that count after a whole table was read from now on.
-    fn begin(&self, at: usize) -> Result<Place, String> {
-        let (reader, Ok(known)) = &self.readers[at] else { return Err(ODD.into()) };
-        for second in 0..=BEGIN_SECONDS {
-            // Another connection's view may be older, this one sees what is there now.
-            let all = self.now.known(&reader.relation, &reader.columns)?;
-            if let Some(begin) = all.with(&reader.columns)?.into_iter().filter_map(|r| r.begin.clone()).min() {
-                return Ok(begin);
-            }
-            if second < BEGIN_SECONDS {
+    /// Where the recording of a table begins, if it has begun.
+    fn begun(&self, at: usize) -> Result<Option<Place>, String> {
+        let reader = &self.readers[at].0;
+        let all = self.now.known(&reader.relation, &reader.columns)?;
+        Ok(all.with(&reader.columns)?.into_iter().filter_map(|r| r.begin.clone()).min())
+    }
+
+    /// A connection for reading a whole table whose recording had begun before, and where the changes begin that count
+    /// afterwards.
+    fn stand_still(&mut self, at: usize) -> Result<(&mut Odbc, Place), String> {
+        if !self.still.as_ref().is_some_and(|s| s.begun[at].is_some()) {
+            for second in 0.. {
+                if self.begun(at)?.is_some() {
+                    break;
+                }
+                if second == BEGIN_SECONDS {
+                    return Err(format!("die Datenbank hat noch nicht angefangen, Änderungen von {} aufzuzeichnen. Wahrscheinlich läuft dort der Dienst 'SQL Server Agent' nicht. \
+                        Ein Verwalter der Datenbank startet ihn", self.readers[at].0.relation));
+                }
                 std::thread::sleep(Duration::from_secs(1));
             }
+            // What is wrong with another table is told when its turn comes.
+            let begun = (0..self.readers.len()).map(|i| self.begun(i).ok().flatten()).collect();
+            // A change is in the log a little before everybody sees it.
+            let place = self.now.one("CONVERT(varchar(20), MAX(start_lsn), 2) FROM cdc.lsn_time_mapping WHERE tran_end_time < DATEADD(second, -10, GETDATE())")?;
+            self.still = Some(Still { connection: Odbc::connect(&self.access)?, place: place.unwrap_or_default(), begun });
         }
-        Err(format!("die Datenbank hat noch nicht angefangen, Änderungen von {} aufzuzeichnen. Wahrscheinlich läuft dort der Dienst 'SQL Server Agent' nicht. Ein Verwalter der Datenbank startet ihn", known.name))
+        let still = self.still.as_mut().ok_or(ODD)?;
+        let begin = still.begun[at].clone().ok_or(ODD)?;
+        Ok((&mut still.connection, begin.max(still.place.clone())))
     }
 }
 
@@ -361,13 +386,7 @@ impl Log for SqlServerLog {
         }
 
         let (name, stamp, columns) = (known.name.clone(), known.stamp.clone(), reader.columns.clone());
-        let begin = self.begin(at)?;
-        if self.still.is_none() {
-            // A change is in the log a little before everybody sees it.
-            let place = self.now.one("CONVERT(varchar(20), MAX(start_lsn), 2) FROM cdc.lsn_time_mapping WHERE tran_end_time < DATEADD(second, -10, GETDATE())")?;
-            self.still = Some((Odbc::connect(&self.access)?, place.unwrap_or_default()));
-        }
-        let (still, place) = self.still.as_mut().ok_or(ODD)?;
+        let (still, from) = self.stand_still(at)?;
         let time = crate::runs::now();
         let mut failed = None;
         still.read(&format!("SELECT * FROM {name}"), &columns.iter().map(String::as_str).collect::<Vec<_>>(), None, None, &mut |values| {
@@ -380,7 +399,7 @@ impl Log for SqlServerLog {
         }
         heard.whole = true;
         let until = self.now.one("CONVERT(varchar(23), GETDATE(), 126)")?;
-        heard.positions = Position { at: begin.max(place.clone()), stamp, until }.write();
+        heard.positions = Position { at: from, stamp, until }.write();
         Ok(heard)
     }
 }
