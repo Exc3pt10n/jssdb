@@ -33,6 +33,14 @@ pub mod kind {
     pub const DOUBLE: i16 = 8;
     pub const DATE: i16 = 91;
     pub const TIMESTAMP: i16 = 93;
+    pub const BINARY: i16 = -2;
+    pub const VARBINARY: i16 = -3;
+    pub const LONGVARBINARY: i16 = -4;
+    /// Db2 has numbers of its own.
+    pub const GRAPHIC: i16 = -95;
+    pub const BLOB: i16 = -98;
+    /// As many digits as each value needs.
+    pub const DECFLOAT: i16 = -360;
     /// `datetimeoffset` of SQL Server, which arrives as text with the distance to UTC.
     pub const WITH_OFFSET: i16 = -155;
 }
@@ -49,6 +57,7 @@ pub struct Column {
 }
 
 /// A row. Numbers have a point, dates look like `2027-01-31` and times like `2027-01-31 12:00:00.5`.
+/// Bytes are written as `00FF`.
 pub type Row = Vec<Option<String>>;
 
 fn wide(text: &str) -> Vec<u16> {
@@ -285,6 +294,8 @@ pub struct Statement<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum Form {
     Text,
+    /// Made into text here, because the driver of MariaDB hands over the bytes as if they were one.
+    Bytes,
     Bit,
     /// Of four bytes, but fetched as eight: the driver of MariaDB 3.1 loses some of them otherwise.
     Real,
@@ -301,6 +312,7 @@ impl Form {
             kind::FLOAT | kind::DOUBLE => Form::Double,
             kind::DATE => Form::Date,
             kind::TIMESTAMP => Form::Timestamp,
+            kind::BINARY | kind::VARBINARY | kind::LONGVARBINARY | kind::BLOB => Form::Bytes,
             _ => Form::Text,
         }
     }
@@ -308,6 +320,7 @@ impl Form {
     fn number(self) -> i16 {
         match self {
             Form::Text => -8,
+            Form::Bytes => -2,
             Form::Bit => -7,
             Form::Real | Form::Double => 8,
             Form::Date => 91,
@@ -315,10 +328,20 @@ impl Form {
         }
     }
 
-    /// Bytes for a value, which are 0 for texts because those differ.
+    /// Whether values differ in length.
+    fn varies(self) -> bool {
+        matches!(self, Form::Text | Form::Bytes)
+    }
+
+    /// Bytes of the 0 that a driver puts behind a value.
+    fn end(self) -> usize {
+        if self == Form::Text { 2 } else { 0 }
+    }
+
+    /// Bytes for a value, which are 0 if values differ in length.
     fn bytes(self) -> usize {
         match self {
-            Form::Text => 0,
+            Form::Text | Form::Bytes => 0,
             Form::Bit => 1,
             Form::Real | Form::Double => 8,
             Form::Date => 6,
@@ -337,6 +360,7 @@ impl Form {
                 let units: Vec<u16> = b.as_chunks().0.iter().map(|c| u16::from_ne_bytes(*c)).collect();
                 narrow(&units)
             }
+            Form::Bytes => b.iter().map(|b| format!("{b:02X}")).collect(),
             Form::Bit => if b[0] == 1 { "true" } else { "false" }.into(),
             Form::Real => (double() as f32).to_string(),
             Form::Double => double().to_string(),
@@ -401,13 +425,17 @@ impl Statement<'_> {
     pub fn read(self, most: usize, row: &mut dyn FnMut(Row)) -> Done<()> {
         let columns = self.describe()?;
         let forms: Vec<Form> = columns.iter().map(Form::of).collect();
-        let long = |(c, f): (&Column, &Form)| *f == Form::Text && (c.size == 0 || c.size > LONG);
+        let long = |(c, f): (&Column, &Form)| f.varies() && (c.size == 0 || c.size > LONG);
         if columns.iter().zip(&forms).any(long) { self.one_by_one(&forms, most, row) } else { self.in_blocks(&columns, &forms, most, row) }
     }
 
     fn in_blocks(&self, columns: &[Column], forms: &[Form], most: usize, row: &mut dyn FnMut(Row)) -> Done<()> {
         // A character can take two units. Signs, points and zones need some more than the digits.
-        let widths: Vec<usize> = columns.iter().zip(forms).map(|(c, f)| if *f == Form::Text { 2 * (2 * c.size + 1).max(80) } else { f.bytes() }).collect();
+        let widths: Vec<usize> = columns.iter().zip(forms).map(|(c, f)| match f {
+            Form::Text => 2 * (2 * c.size + 1).max(80),
+            Form::Bytes => c.size.max(80),
+            _ => f.bytes(),
+        }).collect();
         let count = (BLOCK / widths.iter().sum::<usize>().max(1)).clamp(1, 1000);
         let mut fetched = Box::new(0usize);
         let mut status = vec![0u16; count];
@@ -432,6 +460,9 @@ impl Statement<'_> {
             }
             let mut left = most;
             while left > 0 {
+                // Not every driver writes the length of a value that always has the same. What was NULL before must not stay so.
+                // SAFETY: each has room for `count` lengths.
+                length_starts.iter().for_each(|l| unsafe { l.write_bytes(0, count) });
                 // SAFETY: the box is alive. A driver that does not count fetches a single row.
                 unsafe { (&raw mut *fetched).write_volatile(usize::MAX) };
                 // SAFETY: everything bound is alive.
@@ -460,9 +491,9 @@ impl Statement<'_> {
                         };
                         out.push(match len {
                             NULL_DATA => None,
-                            _ if *f != Form::Text => Some(f.show(bytes)),
+                            _ if !f.varies() => Some(f.show(bytes)),
                             // The last unit is the 0 at the end.
-                            0.. if len as usize + 2 <= widths[i] => Some(f.show(&bytes[..len as usize])),
+                            0.. if len as usize + f.end() <= widths[i] => Some(f.show(&bytes[..len as usize])),
                             _ => return Err(Error {
                                 state: "01004".into(),
                                 text: format!("a value of the column \"{}\" is longer than the driver said ({})", columns[i].name, columns[i].size),
@@ -505,7 +536,7 @@ impl Statement<'_> {
 
     fn value(&self, column: u16, form: Form, buffer: &mut [u64]) -> Done<Option<String>> {
         let size = buffer.len() * 8;
-        let mut text: Vec<u8> = Vec::new();
+        let mut all: Vec<u8> = Vec::new();
         loop {
             let mut len = 0;
             // SAFETY: the buffer is as long as is said.
@@ -518,16 +549,16 @@ impl Statement<'_> {
             let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size) };
             match len {
                 NULL_DATA => return Ok(None),
-                _ if form != Form::Text => return Ok(Some(form.show(bytes))),
-                0.. if len as usize + 2 <= size => {
-                    text.extend(&bytes[..len as usize]);
+                _ if !form.varies() => return Ok(Some(form.show(bytes))),
+                0.. if len as usize + form.end() <= size => {
+                    all.extend(&bytes[..len as usize]);
                     break;
                 }
                 // Full up to the 0 at the end, and there is more.
-                _ => text.extend(&bytes[..size - 2]),
+                _ => all.extend(&bytes[..size - form.end()]),
             }
         }
-        Ok(Some(Form::Text.show(&text)))
+        Ok(Some(form.show(&all)))
     }
 }
 
@@ -554,5 +585,6 @@ mod tests {
         assert_eq!(Form::Double.show(&1e21f64.to_ne_bytes()), "1000000000000000000000");
         assert_eq!(Form::Real.show(&f64::from(0.1f32).to_ne_bytes()), "0.1");
         assert_eq!(Form::Bit.show(&[1]), "true");
+        assert_eq!(Form::Bytes.show(&[0, 255, 16]), "00FF10");
     }
 }

@@ -82,13 +82,17 @@ jobs:
           "$bin/postgres" --version
           echo "JSSDB_POSTGRES=$bin" >> "$GITHUB_ENV"
 
-      # Its ODBC driver stands for all other databases.
-      - name: Install an ODBC driver
+      # The ODBC driver of PostgreSQL stands for all databases without a server here.
+      - name: Install ODBC drivers
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q unixodbc odbc-postgresql
+          sudo apt-get install -y -q unixodbc odbc-postgresql odbc-mariadb
           echo "JSSDB_ODBC_POSTGRES=PostgreSQL Unicode" >> "$GITHUB_ENV"
+          docker run -d --name mysql -e MYSQL_ROOT_PASSWORD=root -p 127.0.0.1:3384:3306 mysql:8.4
+          # While it sets itself up, it only answers on its socket.
+          timeout 120 sh -c "until docker exec mysql mysql -h127.0.0.1 -uroot -proot -e 'SELECT VERSION()'; do sleep 1; done"
+          echo "JSSDB_ODBC_MYSQL=Driver={MariaDB Unicode};Server=127.0.0.1;Port=3384;UID=root;PWD=root" >> "$GITHUB_ENV"
 
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast -- $(printf -- '--skip %s ' $TIMING_TESTS)

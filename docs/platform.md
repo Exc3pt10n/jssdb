@@ -832,14 +832,15 @@ felder:
 
 **Time.** 1 million rows with four columns take about 5 seconds until all tables are stored, 2 seconds if nothing has changed, and 0.4 seconds with `neu_ab` and 1,000 new rows (one run each, PostgreSQL 16 on the same 4-core cloud machine, 2026-12-31). The first run needed 0.6 GB of memory.
 
-Times with a time zone arrive in UTC. Types that do not exist here, such as `uuid` or `json`, arrive as `text`.
+Times with a time zone arrive in UTC (other than from [MySQL](#other-databases-through-odbc)). Types that do not exist here, such as `uuid` or `json`, arrive as `text`.
 
 ### Other databases through ODBC
 
 ```
 jssdb app quelle verkauf erp "odbc:Driver={HDBODBC};ServerNode=hana.firma.de:30015;UID=LESER;encrypt=TRUE;sslValidateCertificate=TRUE"
 jssdb app quelle verkauf erp "odbc:Driver={ODBC Driver 18 for SQL Server};Server=sql.firma.de;Database=erp;UID=leser;Encrypt=yes"
-jssdb app quelle verkauf erp "odbc:Driver={MariaDB Unicode};Server=db.firma.de;Port=3306;Database=erp;UID=leser"
+jssdb app quelle verkauf erp "odbc:Driver={MariaDB Unicode};Server=db.firma.de;Port=3306;Database=erp;UID=leser;FORCETLS=1;SSLVERIFY=1"
+jssdb app quelle verkauf erp "odbc:Driver={MySQL ODBC 9.7 Unicode Driver};Server=db.firma.de;Database=erp;UID=leser;SSLMODE=VERIFY_IDENTITY;SSLCA=ca.pem"
 ```
 
 After `odbc:` stands what the driver expects; its documentation lists the keywords. `DSN=NAME` uses a data source that is set up on the computer. The password is asked for and must not be in the address. If the driver is not found, the message lists those that are installed.
@@ -848,13 +849,15 @@ After `odbc:` stands what the driver expects; its documentation lists the keywor
 
 | Database | Tried | All tables of a run as of one moment |
 |---|---|---|
-| MariaDB 10.11 | by hand | yes |
+| MariaDB 10.11 and 12.3 | by hand | yes |
 | PostgreSQL 16, through ODBC | in the automatic tests on Linux | no, use the direct way |
 | SQL Server 2022, driver 18 | by hand | only if the database allows `SNAPSHOT` isolation |
 | SQLite | by hand, two rows | no |
 | SAP HANA | **no**, prepared from public sources | meant to be |
-| Oracle | **no** | meant to be |
-| MySQL, Db2 and others | **no** | MySQL meant to be, others not |
+| MySQL 8.0, 8.4 and 9.7, with the driver of MySQL (9.7) and that of MariaDB (3.1) | by hand, and 8.4 with the driver of MariaDB in the automatic tests on Linux | yes |
+| Oracle | **no**, prepared from public sources | meant to be |
+| Db2 | **no**, prepared from public sources | no |
+| others | **no** | no |
 
 Everything said above about copies, `neu_ab`, passwords and backups holds here too, with these differences:
 
@@ -866,6 +869,31 @@ Everything said above about copies, `neu_ab`, passwords and backups holds here t
 - SQLite does not tell the types of some columns. Check the proposed ones.
 
 1 million rows with four columns take about 6 seconds from MariaDB until all tables are stored, and 5 if nothing has changed. From SQL Server it is 4 and 2 seconds (one run each, same 4-core cloud machine, 2026-12-31).
+
+**MySQL and MariaDB.**
+
+- **Encryption:** the driver of MariaDB (3.1) did not encrypt by itself, so add `FORCETLS=1;SSLVERIFY=1`, as above. The driver of MySQL encrypts if the server can, but checks the server only with `SSLMODE=VERIFY_IDENTITY` and the file of the authority in `SSLCA`.
+- **Choice of the driver:** both read MySQL. For a MariaDB take its own: that of MySQL 9.7 knows the sign-in `mysql_native_password`, usual there, no longer.
+- **Memory:** the driver of MySQL keeps the whole result in memory. For large tables add `NO_CACHE=1`: a run over 1 million unchanged rows then needed 100 MB instead of 190, and was no slower.
+- **`TIMESTAMP` columns** arrive in the time zone of the server, not in UTC, as every other program sees them too. When the clocks go back in autumn an hour comes twice, so use `ueberlappung: 60` if such a column is in `neu_ab`.
+- **Dates such as `0000-00-00`** arrive empty. `2027-00-00` arrives empty with the driver of MySQL and stops the run with that of MariaDB.
+- **`BIGINT UNSIGNED`** beyond 9,223,372,036,854,775,807 stops the run. `CAST(nr AS CHAR) AS nr` makes it a text.
+- **Binary columns** arrive as text such as `00FF10`.
+
+1 million rows with four columns take 4 seconds with the driver of MySQL until all tables are stored and 2.5 if nothing has changed, with that of MariaDB 6 and 5 (MySQL 8.4, one run each, 4-core cloud machine, 2027-01-02).
+
+**Oracle.** None of this has been tried with a real Oracle; it follows its documentation.
+
+- On Linux the driver is a file of the Instant Client, for example `Driver=/opt/oracle/instantclient_23_9/libsqora.so.23.1;DBQ=db.firma.de:1521/ERP;UID=LESER`.
+- `DATE` columns have a time of day there and arrive as `zeitpunkt`. `CAST(x AS DATE)` changes nothing; write `TO_CHAR(x, 'YYYY-MM-DD') AS x` and choose the type `datum`.
+- An empty text is the same as no value there.
+- If umlauts arrive wrong on Linux, set `NLS_LANG=.AL32UTF8` for the process.
+
+**Db2.** None of this has been tried with a real Db2 either.
+
+- On Linux IBM names `libdb2o.so` as the driver for unixODBC: `Driver=/opt/ibm/clidriver/lib/libdb2o.so;Hostname=db.firma.de;Port=50000;Protocol=TCPIP;Database=ERP;UID=leser`.
+- Reading from Db2 for z/OS or for i needs a license of its own from IBM, for the client or the server.
+- The tables of a run are not read as of one moment.
 
 **SAP HANA.** None of this has been tried with a real system.
 

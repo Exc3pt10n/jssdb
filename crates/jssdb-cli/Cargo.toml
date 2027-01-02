@@ -33,6 +33,7 @@ name = "jssdb"
 path = "src/main.rs"
 
 [dev-dependencies]
+jssdb-odbc.workspace = true
 postgres = { version = "0.19", default-features = false }
 rust_xlsxwriter = "0.107"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
