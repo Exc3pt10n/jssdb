@@ -6,8 +6,8 @@
 //! slices it is given through `chunks_exact`.
 
 use crate::SimdLevel;
-use jssdb_jqir::CmpOp;
-use jssdb_storage::{Decimals, Narrow, each_width};
+use jssdb_jqir::{CmpOp, DatePart};
+use jssdb_storage::{Codes, Decimals, Narrow, each_width};
 use jssdb_types::{BinnedSum, ExactSum, cmp_f64};
 use std::ops::Range;
 
@@ -62,6 +62,67 @@ pub fn cmp_f64_const(op: CmpOp, a: &[f64], c: f64, simd: SimdLevel) -> Vec<u64> 
     }
     let _ = simd;
     pack(a.len(), |i| op.matches(cmp_f64(a[i], c)))
+}
+
+pub fn cmp_u32_const(op: CmpOp, a: &[u32], c: u32, simd: SimdLevel) -> Vec<u64> {
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::cmp_small(op, a, c) };
+    }
+    let _ = simd;
+    cmp_small_portable(op, a, c)
+}
+
+/// Compare the codes of some rows with one that is not larger than `Codes::max`.
+pub fn cmp_codes(op: CmpOp, codes: &Codes, rows: Range<usize>, c: u32, simd: SimdLevel) -> Vec<u64> {
+    debug_assert!(c <= codes.max());
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe {
+            match codes {
+                Codes::U8(d) => avx2::cmp_small(op, &d[rows], c as u8),
+                Codes::U16(d) => avx2::cmp_small(op, &d[rows], c as u16),
+                Codes::U32(d) => avx2::cmp_small(op, &d[rows], c),
+            }
+        };
+    }
+    let _ = simd;
+    match codes {
+        Codes::U8(d) => cmp_small_portable(op, &d[rows], c as u8),
+        Codes::U16(d) => cmp_small_portable(op, &d[rows], c as u16),
+        Codes::U32(d) => cmp_small_portable(op, &d[rows], c),
+    }
+}
+
+/// Run `$go` with the comparison as a function.
+macro_rules! each_op {
+    ($op:expr, $t:ident => $go:expr) => {
+        match $op {
+            CmpOp::Eq => { let $t = |a, b| a == b; $go }
+            CmpOp::Ne => { let $t = |a, b| a != b; $go }
+            CmpOp::Lt => { let $t = |a, b| a < b; $go }
+            CmpOp::Le => { let $t = |a, b| a <= b; $go }
+            CmpOp::Gt => { let $t = |a, b| a > b; $go }
+            CmpOp::Ge => { let $t = |a, b| a >= b; $go }
+        }
+    };
+}
+
+fn cmp_small_portable<T: Copy + Ord>(op: CmpOp, a: &[T], c: T) -> Vec<u64> {
+    each_op!(op, test => pack(a.len(), |i| test(a[i], c)))
+}
+
+/// The same as `DatePart::of_all`.
+pub fn date_parts(part: DatePart, days: &[i64], simd: SimdLevel) -> Vec<i64> {
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::date_parts(part, days) };
+    }
+    let _ = simd;
+    part.of_all(days)
 }
 
 /// The values of some rows of a narrow column.
@@ -417,6 +478,34 @@ mod avx2 {
     unsafe fn load_i64(p: *const i64) -> __m256i {
         // SAFETY: the caller passes a pointer to four readable i64.
         unsafe { _mm256_loadu_si256(p.cast()) }
+    }
+
+    /// The compiler makes good code for 64 comparisons with a byte for each, and there is an instruction that
+    /// takes a bit from each byte.
+    #[target_feature(enable = "avx2")]
+    pub fn cmp_small<T: Copy + Ord>(op: CmpOp, a: &[T], c: T) -> Vec<u64> {
+        let (words, rest) = a.as_chunks::<64>();
+        each_op!(op, test => {
+            let mut out = Vec::with_capacity(a.len().div_ceil(64));
+            for w in words {
+                let mut bytes = [0u8; 64];
+                bytes.iter_mut().zip(w).for_each(|(b, x)| *b = if test(*x, c) { 0xff } else { 0 });
+                let (halves, _) = bytes.as_chunks::<32>();
+                // SAFETY: each half has 32 bytes.
+                let [a, b] = [&halves[0], &halves[1]].map(|h| unsafe { _mm256_loadu_si256(h.as_ptr().cast()) });
+                let [a, b] = [a, b].map(|h| u64::from(_mm256_movemask_epi8(h) as u32));
+                out.push(a | b << 32);
+            }
+            if !rest.is_empty() {
+                out.extend(pack(rest.len(), |i| test(rest[i], c)));
+            }
+            out
+        })
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn date_parts(part: DatePart, days: &[i64]) -> Vec<i64> {
+        part.of_all(days)
     }
 
     #[target_feature(enable = "avx2")]

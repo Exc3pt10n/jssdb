@@ -154,22 +154,26 @@ pub fn execute_with(
     Ok(QueryResult { schema: plan.output_schema().clone(), rows, ordered })
 }
 
+/// The order of two values by a key.
+fn compare_by(k: &jssdb_jqir::SortKey, x: &Value, y: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (x.is_null(), y.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) if k.nulls_first => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        (false, true) if k.nulls_first => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        _ if k.descending => y.semantic_cmp(x),
+        _ => x.semantic_cmp(y),
+    }
+}
+
 /// Sort rows by the plan's keys, then by all columns ascending. The tie-break
 /// makes ORDER BY + LIMIT independent of physical input order.
 fn sort_rows(rows: &mut [Vec<Value>], keys: &[jssdb_jqir::SortKey]) {
-    use std::cmp::Ordering;
     rows.sort_by(|a, b| {
         for k in keys {
-            let (x, y) = (&a[k.column], &b[k.column]);
-            let o = match (x.is_null(), y.is_null()) {
-                (true, true) => Ordering::Equal,
-                (true, false) if k.nulls_first => Ordering::Less,
-                (true, false) => Ordering::Greater,
-                (false, true) if k.nulls_first => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                _ if k.descending => y.semantic_cmp(x),
-                _ => x.semantic_cmp(y),
-            };
+            let o = compare_by(k, &a[k.column], &b[k.column]);
             if o.is_ne() {
                 return o;
             }
