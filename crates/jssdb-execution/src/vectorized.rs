@@ -7,6 +7,7 @@
 
 mod group;
 mod join;
+mod keyset;
 mod pack;
 mod sort;
 mod spill;
@@ -27,6 +28,7 @@ use jssdb_types::{
     BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Reading, Result, Rounding, Schema, Value, canonical_f64, cmp_f64, to_text,
 };
 use join::JoinTable;
+use keyset::KeySet;
 use sort::Top;
 use stream::{Input, Window};
 use std::borrow::Cow;
@@ -1116,6 +1118,8 @@ enum Op<'a> {
     Project(Vec<Option<&'a Expr>>),
     /// Shared, since several inputs of a union may probe the same table.
     Probe(Arc<JoinTable<'a>>),
+    /// Keep the rows whose key in a column is in the set (`true`) or not in it: a semi or anti join.
+    Among(Arc<KeySet<'a>>, usize, bool),
 }
 
 /// Might any value within `[lo, hi]` satisfy `value op c`?
@@ -1350,7 +1354,11 @@ impl<'a> Pipeline<'a> {
                 self.apply(at + 1, b, o, cancel, sink)
             }
             // One batch can match any number of rows, so check per batch of output.
+            Op::Among(set, column, found) => if set.keep(&mut b, *column, *found) { self.apply(at + 1, b, o, cancel, sink) } else { Ok(()) },
             Op::Probe(t) => {
+                if !t.thin(&mut b) {
+                    return Ok(());
+                }
                 t.settle_keys(&mut b, o.simd);
                 t.probe(&b, o, &mut |b| {
                     cancel.check()?;
@@ -1642,6 +1650,13 @@ impl<'a> Exec<'a> {
                 on.iter().for_each(|(a, b)| (l[*a], r[*b]) = (true, true));
                 let mut all = self.pipelines(left, &l)?;
                 let build = self.pipelines(right, &r)?;
+                if let (JoinKind::Semi | JoinKind::Anti, None, [(a, b)]) = (kind, condition, &on[..])
+                    && let Some(set) = self.keys_of(right, *b, &build, self.input_rows(&all))?
+                {
+                    let set = Arc::new(set);
+                    all.iter_mut().for_each(|p| p.ops.push(Op::Among(set.clone(), *a, *kind == JoinKind::Semi)));
+                    return Ok(all);
+                }
                 if self.spill && !on.is_empty() {
                     let sides = (keep(&lt, &l), keep(&rt, &r));
                     return self.rejoin((*kind, condition.as_ref()), on, (all, build), sides, (probe_types, build_types));
