@@ -548,12 +548,15 @@ fn change_runner(o: &Options) -> AnyResult<impl Fn(&ValidatedPlan, &Database) ->
             }
             return Ok(r.rows.into());
         }
-        Ok(planner.run(plan, db, backend, o.limits(), &cancel, |p, db, limits| match execute_with(p, db, backend, limits, &cancel) {
-            // Too many rows to have them all at once.
-            Err(jssdb_types::Error::ResourceLimit(_)) => {
-                jssdb_execution::collect(p, db, v, limits, db.loading_room(), &cancel).map(Content::Columns)
+        Ok(planner.run(plan, db, backend, o.limits(), &cancel, |p, db, limits| {
+            if !jssdb_execution::reads_many(p, db) {
+                match execute_with(p, db, backend, limits, &cancel) {
+                    // Too many rows to have them all at once.
+                    Err(jssdb_types::Error::ResourceLimit(_)) => {}
+                    r => return r.map(|r| r.rows.into()),
+                }
             }
-            r => r.map(|r| r.rows.into()),
+            jssdb_execution::collect(p, db, v, limits, db.loading_room(), &cancel).map(Content::Columns)
         })?)
     })
 }
@@ -715,6 +718,7 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
     let mut saver = None;
     let mut changed: jssdb_server::Listener = Box::new(|_, _, _| {});
     let v = o.threads.map_or(VectorOptions::default(), |t| VectorOptions::default().with_threads(t));
+    options.backend = Backend::Vectorized(v);
     let limits = o.limits();
     let vectorized: fn(VectorOptions, Limits) -> jssdb_server::Runner = |v, limits| {
         let planner = Planner::new();
