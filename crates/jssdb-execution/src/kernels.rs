@@ -114,6 +114,74 @@ fn cmp_small_portable<T: Copy + Ord>(op: CmpOp, a: &[T], c: T) -> Vec<u64> {
     each_op!(op, test => pack(a.len(), |i| test(a[i], c)))
 }
 
+/// The smallest or largest of some codes.
+pub fn extreme_code(codes: &Codes, rows: Range<usize>, largest: bool, simd: SimdLevel) -> Option<u32> {
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::extreme_code(codes, rows, largest) };
+    }
+    let _ = simd;
+    extreme_code_body(codes, rows, largest)
+}
+
+#[inline(always)]
+fn extreme_code_body(codes: &Codes, rows: Range<usize>, largest: bool) -> Option<u32> {
+    each_width!(codes, d => {
+        let d = &d[rows];
+        let first = *d.first()?;
+        let code = if largest { d.iter().fold(first, |a, b| a.max(*b)) } else { d.iter().fold(first, |a, b| a.min(*b)) };
+        Some(u64::from(code) as u32)
+    })
+}
+
+pub fn sum_codes(codes: &Codes, rows: Range<usize>, simd: SimdLevel) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::sum_codes(codes, rows) };
+    }
+    let _ = simd;
+    sum_codes_body(codes, rows)
+}
+
+#[inline(always)]
+fn sum_codes_body(codes: &Codes, rows: Range<usize>) -> u64 {
+    each_width!(codes, d => d[rows].iter().map(|c| u64::from(*c)).sum())
+}
+
+/// Sums or differences of integers. `None` if one of them leaves the range.
+pub fn add_or_sub(a: &[i64], b: &[i64], sub: bool, simd: SimdLevel) -> Option<Vec<i64>> {
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::add_or_sub(a, b, sub) };
+    }
+    let _ = simd;
+    add_or_sub_body(a, b, sub)
+}
+
+#[inline(always)]
+fn add_or_sub_body(a: &[i64], b: &[i64], sub: bool) -> Option<Vec<i64>> {
+    // Negative as soon as a result has a sign that it cannot have.
+    let mut wrong = 0;
+    let pairs = a.iter().zip(b);
+    let out = if sub {
+        pairs.map(|(x, y)| {
+            let r = x.wrapping_sub(*y);
+            wrong |= (x ^ y) & (x ^ r);
+            r
+        }).collect()
+    } else {
+        pairs.map(|(x, y)| {
+            let r = x.wrapping_add(*y);
+            wrong |= (x ^ r) & (y ^ r);
+            r
+        }).collect()
+    };
+    (wrong >= 0).then_some(out)
+}
+
 /// The same as `DatePart::of_all`.
 pub fn date_parts(part: DatePart, days: &[i64], simd: SimdLevel) -> Vec<i64> {
     #[cfg(target_arch = "x86_64")]
@@ -504,6 +572,21 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
+    pub fn extreme_code(codes: &Codes, rows: Range<usize>, largest: bool) -> Option<u32> {
+        extreme_code_body(codes, rows, largest)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn sum_codes(codes: &Codes, rows: Range<usize>) -> u64 {
+        sum_codes_body(codes, rows)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn add_or_sub(a: &[i64], b: &[i64], sub: bool) -> Option<Vec<i64>> {
+        add_or_sub_body(a, b, sub)
+    }
+
+    #[target_feature(enable = "avx2")]
     pub fn date_parts(part: DatePart, days: &[i64]) -> Vec<i64> {
         part.of_all(days)
     }
@@ -593,6 +676,23 @@ mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sums_and_differences_notice_what_does_not_fit() {
+        let some = [i64::MIN, i64::MIN + 1, -7, -1, 0, 1, 9, i64::MAX - 1, i64::MAX];
+        for simd in [SimdLevel::detect(), SimdLevel::Portable] {
+            for (x, y) in some.iter().flat_map(|x| some.iter().map(move |y| (*x, *y))) {
+                // At each place of a vector, and behind it.
+                for at in 0..7 {
+                    let (mut a, mut b) = (vec![3; 7], vec![4; 7]);
+                    (a[at], b[at]) = (x, y);
+                    let all = |f: fn(i64, i64) -> Option<i64>| a.iter().zip(&b).map(|(x, y)| f(*x, *y)).collect::<Option<Vec<_>>>();
+                    assert_eq!(add_or_sub(&a, &b, false, simd), all(i64::checked_add));
+                    assert_eq!(add_or_sub(&a, &b, true, simd), all(i64::checked_sub));
+                }
+            }
+        }
+    }
 
     /// Sums of parts give the exact sum whenever all is split, and ordinary data are.
     #[test]
