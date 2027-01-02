@@ -502,7 +502,14 @@ impl Gen<'_> {
                 items.push(format!("{call} OVER ({by}ORDER BY {} DESC)", self.aggregate_number()));
             }
             if !keys.is_empty() {
-                tail += &format!(" GROUP BY {}", keys.join(", "));
+                let by = keys.join(", ");
+                let by = if self.r.below(3) == 0 {
+                    items.push(format!("grouping({by})"));
+                    self.r.pick(&["ROLLUP (#)", "CUBE (#)", "GROUPING SETS ((#), ())", "GROUPING SETS (#, (#))"]).replace('#', &by)
+                } else {
+                    by
+                };
+                tail += &format!(" GROUP BY {by}");
             }
             match self.r.below(6) {
                 0 | 1 => tail += &format!(" HAVING {} > {}", self.aggregate_number(), self.r.below(4)),
@@ -856,6 +863,28 @@ fn fixed_queries() {
         "SELECT id, id, n AS id_1 FROM t",
         "SELECT * FROM t JOIN u ON t.id = u.id",
         "SELECT * FROM t JOIN u USING (id)",
+        "SELECT g, k, count(*) AS c, sum(n), avg(n), min(x), grouping(g), grouping(g, k) FROM t GROUP BY ROLLUP (g, k)",
+        "SELECT g, k, sum(p), count(DISTINCT n), median(n), grouping(k) AS a FROM t WHERE id > 3 GROUP BY CUBE (g, k) ORDER BY a, sum(p), 1, 2",
+        "SELECT g, k, b, count(*) FROM t GROUP BY GROUPING SETS ((g, k), (b), (), ())",
+        "SELECT g, k, count(*) FROM t GROUP BY g, ROLLUP (k)",
+        "SELECT g, k, b, count(*) FROM t GROUP BY ROLLUP ((g, k), b), CUBE (b)",
+        "SELECT g, k FROM t GROUP BY ROLLUP (g, k)",
+        "SELECT g FROM t GROUP BY ROLLUP (g, g)",
+        "SELECT DISTINCT g, k FROM t GROUP BY GROUPING SETS (ROLLUP (g, k), g, CUBE (k))",
+        "SELECT g, count(*), sum(n) FROM t WHERE id < 0 GROUP BY ROLLUP (g)",
+        "SELECT count(*), sum(n) FROM t WHERE id < 0 GROUP BY ()",
+        "SELECT 1 FROM t GROUP BY ()",
+        "SELECT g, k, sum(n) FROM t GROUP BY ROLLUP (g, k) HAVING grouping(k) = 1 AND count(*) > 1",
+        "SELECT k % 3 AS j, count(*) * 1.0 / max(count(*)) OVER () FROM t GROUP BY ROLLUP (k % 3)",
+        "SELECT id, count(*) FROM t FULL JOIN u USING (id) GROUP BY CUBE (id)",
+        "SELECT g, string_agg(CAST(id AS VARCHAR), ',' ORDER BY id), stddev(n) FILTER (WHERE id > 2) FROM t GROUP BY ROLLUP (g)",
+        "SELECT * FROM (SELECT g, k, n FROM t) s PIVOT (sum(n) FOR k IN (1, 2, NULL, 4))",
+        "SELECT * FROM (SELECT g, k, n, b FROM t) s PIVOT (sum(n) AS s, count(*) AS c FOR k IN (1 AS one, 2) b IN (true AS t, false AS f)) AS p WHERE g > 'a'",
+        "SELECT * FROM t PIVOT (count(*) FOR g IN ('a' AS a, 'b' AS b) GROUP BY k)",
+        "SELECT * FROM (SELECT d, n FROM t) s PIVOT (max(n) FOR d IN (DATE '1970-01-01' AS x, DATE '2013-07-01' AS y))",
+        "SELECT * FROM (SELECT k, n FROM t) s PIVOT (count(DISTINCT n) FILTER (WHERE n > 0) AS c, max(n) AS r FOR k IN (1, 2, 3))",
+        "SELECT * FROM (SELECT id, k, n FROM t) s UNPIVOT (v FOR what IN (k AS 'key', n))",
+        "SELECT * FROM (SELECT id, k, n FROM t) s UNPIVOT INCLUDE NULLS (v FOR what IN (k, n)) AS q WHERE id > 2",
         "SELECT DISTINCT ON (k) k, id, g FROM t ORDER BY id DESC",
         "SELECT DISTINCT ON (k, g) id FROM t ORDER BY k, g DESC, n, id LIMIT 7",
         "SELECT DISTINCT ON (1) k % 3 AS j, count(*) AS c, sum(n) FROM t GROUP BY k ORDER BY count(*), k",

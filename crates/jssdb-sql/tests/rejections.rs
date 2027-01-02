@@ -375,6 +375,8 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT DISTINCT g, n + 1 AS m, b FROM t WHERE id IN (SELECT DISTINCT id FROM u) ORDER BY m DESC, 1 LIMIT 2",
         "SELECT id, g, a.g AS h, count(w) FROM t a FULL JOIN u b USING (id, g) JOIN m USING (id) WHERE id > 1 AND a.n < 50 GROUP BY id, g, a.g ORDER BY g, id",
         "SELECT DISTINCT ON (g, 2) id, n + 1 AS k, rank() OVER (ORDER BY id) FROM t WHERE id > 1 ORDER BY x DESC, k LIMIT 3",
+        "SELECT g, b AS c, count(*), grouping(g, c) FROM t GROUP BY id, ROLLUP (g, c), GROUPING SETS ((), (n, x), CUBE (b)) HAVING sum(n) > 1 ORDER BY 1",
+        "SELECT * FROM t AS a PIVOT (sum(n) AS s, count(*) FILTER (WHERE x > 1) FOR g IN ('a', 'b' AS z) b IN (true) GROUP BY id) AS p UNPIVOT (v FOR k IN (a_true_s, id AS 'i')) q",
         "SELECT p * (1 - r), sum(CASE WHEN p > 0.05 THEN p ELSE 0 END) / sum(p), CAST(id AS DECIMAL(9,2)) FROM m WHERE r BETWEEN 0.06 - 0.01 AND 1 GROUP BY p, r, id HAVING avg(r) < 2e0",
     ];
     let changes = [
@@ -396,7 +398,7 @@ fn mutate(seed: u64, cases: usize) {
     ];
     let words = [
         "DELETE FROM", "UPDATE", "SET", "INSERT INTO", "VALUES", "CREATE TABLE", "DROP TABLE", "IF NOT EXISTS", "OR REPLACE", "NOT NULL", "BIGINT", "TEXT", "(1, 2)", "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
-        "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
+        "HAVING", "ROLLUP (", "CUBE (g, n)", "GROUPING SETS (", "grouping(g)", "PIVOT (", "UNPIVOT (", "FOR g IN (", "DISTINCT ON (g)", "USING (id)", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
         "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", "LEFT JOIN", "USING", "WHEN MATCHED THEN", "WHEN NOT MATCHED", "BY SOURCE", "DO NOTHING", "rank() OVER w", "WINDOW w AS (", "QUALIFY", "ROWS 1 PRECEDING", "EXISTS (SELECT 1 FROM u WHERE u.id = t.id)", "(SELECT max(id) FROM u)", "IN (SELECT id FROM u)", "mode(g)", "arg_max(g, n)", "median(n)", "FILTER (WHERE b)", "UNION", "UNION ALL", "UNION SELECT id FROM u", "INTERSECT", "EXCEPT ALL SELECT id FROM u", "WITH q AS (", "substring(g, 1, 2)", "t.id", "u.id", "WHERE NOT", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
     ];

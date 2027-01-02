@@ -1,4 +1,4 @@
-use crate::parser::{Ast, BEFORE, Calendar, Directions, Distance, Edge, Func, Function, HERE, Input, Item, Join, Kind, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
+use crate::parser::{Ast, BEFORE, Calendar, Directions, Distance, Edge, Func, Function, HERE, Input, Item, Join, Kind, Pivot, Recursive, Select, Source, Unpivot, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CallFn, Catalog, CmpOp, DatePart, Expr, Frame, FrameFunc, FrameUnit, JoinKind, LongFn, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, Share, SortKey, TextFn, WindowFunc, Windowed, ZoneFn, build};
 use crate::lexer::lex;
@@ -226,6 +226,8 @@ struct Compiler<'a> {
     values: HashMap<usize, Bound>,
     /// What SELECT has named, while QUALIFY is bound.
     aliases: Vec<(String, Bound)>,
+    /// The keys of GROUP BY that are names, and which of the different keys they are.
+    key_names: Vec<(String, usize)>,
     recursions: Vec<Recursion>,
     /// Table and columns of recursive definitions, by number.
     computed: HashMap<usize, (String, Vec<(String, Type)>)>,
@@ -327,17 +329,23 @@ fn windows<'a>(a: &'a Ast, out: &mut Vec<(usize, &'a Window)>) {
     a.kind.children().into_iter().for_each(|c| windows(c, out));
 }
 
+/// A column as an item of SELECT.
+fn selected(a: &Ast) -> Item {
+    let Kind::Column { name, .. } = &a.kind else { unreachable!("only columns") };
+    Item::Expr { ast: a.clone(), alias: None, name: name.clone() }
+}
+
 fn is_grouped(s: &Select) -> bool {
     let in_items = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_aggregate);
     let filter = s.qualify.as_ref().is_some_and(|a| a.has_aggregate);
-    !s.group.is_empty() || s.having.is_some() || filter || s.items.iter().any(in_items) || s.last().any(|a| a.has_aggregate)
+    !s.group.is_empty() || s.sets.is_some() || s.having.is_some() || filter || s.items.iter().any(in_items) || s.last().any(|a| a.has_aggregate)
 }
 
 /// Whether all but SELECT, FROM and WHERE is missing, apart from grouping. DISTINCT does not
 /// count, since it changes neither what EXISTS and IN find nor a single row.
 fn is_plain(s: &Select) -> bool {
     let window = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_window);
-    !s.items.iter().any(window) && s.on.is_empty() && s.group.is_empty() && s.having.is_none() && s.qualify.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
+    !s.items.iter().any(window) && s.on.is_empty() && s.group.is_empty() && s.sets.is_none() && s.having.is_none() && s.qualify.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
 }
 
 fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
@@ -731,7 +739,7 @@ impl Scope<'_> {
 impl<'a> Compiler<'a> {
     fn new(catalog: &'a dyn Catalog) -> Compiler<'a> {
         Compiler {
-            catalog, work: 0, values: HashMap::new(), aliases: vec![], recursions: vec![], computed: HashMap::new(),
+            catalog, work: 0, values: HashMap::new(), aliases: vec![], key_names: vec![], recursions: vec![], computed: HashMap::new(),
             views: HashMap::new(), open_views: vec![],
         }
     }
@@ -928,14 +936,17 @@ impl Compiler<'_> {
         let all = s.from.len();
 
         let grouped = is_grouped(s);
-        let mut keys = Vec::new();
+        let (mut keys, mut places) = (Vec::new(), Vec::new());
         for g in &s.group {
             let k = self.group_key(g, s, scope)?;
             self.spend(g.pos, k.size + keys.len() / 8)?;
-            if !keys.iter().any(|x: &Bound| same(&x.expr, &k.expr)) {
+            places.push(keys.iter().position(|x: &Bound| same(&x.expr, &k.expr)).unwrap_or(keys.len()));
+            if places.last() == Some(&keys.len()) {
                 keys.push(k);
             }
         }
+        // The same expression can stand in the text several times.
+        let sets: Option<Vec<BTreeSet<usize>>> = s.sets.as_ref().map(|all| all.iter().map(|set| set.iter().map(|i| places[*i]).collect()).collect());
         // Subqueries used as values are joined to the rows, or to the groups if there are any.
         let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
         let mut found = Vec::new();
@@ -952,6 +963,8 @@ impl Compiler<'_> {
             }
         }
         let mut aggs = Vec::new();
+        let named = s.group.iter().zip(&places).filter_map(|(g, i)| if let Kind::Column { table: None, name } = &g.kind { Some((name.clone(), *i)) } else { None });
+        self.key_names = named.collect();
         let mut ctx = if grouped {
             Context::Groups { scope, keys: &keys, aggs: &mut aggs }
         } else {
@@ -998,13 +1011,14 @@ impl Compiler<'_> {
         });
 
         // Groups differ in their keys, so rows that contain all of them are distinct already.
-        let repeats = !grouped || (0..keys.len()).any(|i| !outputs.iter().any(|o| o.bound.expr == build::col(i)));
+        let repeats = !grouped || sets.is_some() || (0..keys.len()).any(|i| !outputs.iter().any(|o| o.bound.expr == build::col(i)));
         if grouped {
             if keys.is_empty() && aggs.is_empty() {
                 aggs.push((Func::Plain(AggFunc::Count), vec![], Type::Int64));
             }
+            let sets = sets.unwrap_or_else(|| vec![(0..keys.len()).collect()]);
             let names = (0..keys.len()).map(|i| format!("k{i}")).chain((0..aggs.len()).map(|i| format!("a{i}"))).collect();
-            rows = Rows { node: self.grouping(s, keys, aggs, scope, rows.node)?, names };
+            rows = Rows { node: self.sets(s, sets, keys, aggs, scope, rows.node)?, names };
             let width = rows.names.len();
             for l in late {
                 rows = rows.with(l).0;
@@ -1149,6 +1163,43 @@ impl Compiler<'_> {
         }
     }
 
+    /// Group `input` by each set of keys and put the results one below the other. Keys that are not in the set are NULL.
+    fn sets(&mut self, s: &Select, sets: Vec<BTreeSet<usize>>, keys: Vec<Bound>, aggs: Vec<Agg>, scope: &Scope, input: Node) -> Res<Node> {
+        let grouping = |a: &Agg| a.0 == Func::Grouping;
+        if let [only] = &sets[..] && only.len() == keys.len() && !aggs.iter().any(grouping) {
+            return self.grouping(s, keys, aggs, scope, input);
+        }
+        let pos = s.group.first().map_or(0, |g| g.pos);
+        self.spend(pos, (node_weight(&input) + keys.len() + aggs.len()).saturating_mul(sets.len()))?;
+        let mut parts = Vec::new();
+        for set in sets {
+            let own: Vec<Bound> = set.iter().map(|i| keys[*i].clone()).collect();
+            let mut computed: Vec<Agg> = aggs.iter().filter(|a| !grouping(a)).cloned().collect();
+            if own.is_empty() && computed.is_empty() {
+                computed.push((Func::Plain(AggFunc::Count), vec![], Type::Int64));
+            }
+            let node = self.grouping(s, own, computed, scope, input.clone())?;
+            let key = |(i, k): (usize, &Bound)| match set.iter().position(|x| *x == i) {
+                Some(at) => build::col(at),
+                None => null(k.ty.expect("keys are typed")),
+            };
+            let mut exprs: Vec<_> = keys.iter().enumerate().map(key).collect();
+            let mut next = set.len();
+            for a in &aggs {
+                exprs.push(if grouping(a) {
+                    let missing = |e: &Expr| matches!(e, Expr::Column(i) if !set.contains(i));
+                    build::int(a.1.iter().fold(0, |bits, e| bits * 2 + i64::from(missing(e))))
+                } else {
+                    next += 1;
+                    build::col(next - 1)
+                });
+            }
+            let names = (0..keys.len()).map(|i| format!("k{i}")).chain((0..aggs.len()).map(|i| format!("a{i}")));
+            parts.push(Node::Project { exprs: names.zip(exprs).collect(), input: node.into() });
+        }
+        Ok(together(parts))
+    }
+
     /// Group `input`. The output has the columns `k0`, `k1`, ... and then `a0`, `a1`, ...
     ///
     /// JQIR cannot count distinct values. Each such count is a grouping of its own, first
@@ -1258,6 +1309,38 @@ impl Compiler<'_> {
         Ok(Node::Project { exprs: names.zip(from).collect(), input: joined.expect("two or more parts").into() })
     }
 
+    /// The columns of a source, apart from those that are used otherwise.
+    fn others(&mut self, pos: usize, source: &Source, used: &dyn Fn(&str) -> bool) -> Res<Vec<Ast>> {
+        let mut scope = Scope { tables: vec![], columns: vec![], merged: vec![], parent: None };
+        self.open(source, &mut scope)?;
+        let names = scope.columns.into_iter().map(|c| c.name).filter(|n| !used(n));
+        Ok(names.map(|name| Ast::leaf(pos, Kind::Column { table: None, name })).collect())
+    }
+
+    fn pivot(&mut self, pos: usize, p: &Pivot, parent: Option<&Scope>) -> Res<Relation> {
+        let group = match &p.group {
+            Some(g) => g.clone(),
+            None => self.others(pos, &p.source, &|n| p.used.iter().any(|u| u == n))?,
+        };
+        let items = group.iter().map(selected).chain(p.items.iter().cloned()).collect();
+        self.select(&Select { items, from: vec![p.source.clone()], group, ..Select::default() }, parent)
+    }
+
+    fn unpivot(&mut self, pos: usize, u: &Unpivot, parent: Option<&Scope>) -> Res<Relation> {
+        let others = self.others(pos, &u.source, &|n| u.columns.iter().any(|c| c.1 == n))?;
+        let mut parts = Vec::new();
+        for (at, column, label) in &u.columns {
+            self.spend(*at, others.len())?;
+            let value = Ast::leaf(*at, Kind::Column { table: None, name: column.clone() });
+            let filter = (!u.nulls).then(|| Ast::of(*at, Kind::Not(Ast::of(*at, Kind::IsNull(value.clone().into())).into())));
+            let named = |ast, name: &String| Item::Expr { ast, alias: Some(name.clone()), name: name.clone() };
+            let own = [named(Ast::leaf(*at, Kind::Literal(Value::Utf8(label.clone()))), &u.name), named(value, &u.value)];
+            let items = others.iter().map(selected).chain(own).collect();
+            parts.push(Select { items, from: vec![u.source.clone()], filter, ..Select::default() });
+        }
+        self.union(pos, &parts, 0, parent)
+    }
+
     /// The rows of a view. What is wrong with it is reported where it is used.
     fn view(&mut self, pos: usize, name: &str, view: &View) -> Res<Relation> {
         if self.open_views.iter().any(|v| v == name) {
@@ -1299,6 +1382,8 @@ impl Compiler<'_> {
             Input::Subquery(s) => self.select(s, scope.parent)?,
             Input::Union { parts, distinct } => self.union(src.pos, parts, *distinct, scope.parent)?,
             Input::Compared { parts, except, all } => self.compared(src.pos, parts, *except, *all, scope.parent)?,
+            Input::Pivot(p) => self.pivot(src.pos, p, scope.parent)?,
+            Input::Unpivot(u) => self.unpivot(src.pos, u, scope.parent)?,
             Input::Recursive(r) => self.recursion(src.pos, r)?,
             Input::Working(number) => self.computed(*number),
             Input::Table(t) => {
@@ -1693,7 +1778,7 @@ impl Compiler<'_> {
     /// computed once for each value it compares them with, not once for each row.
     fn scalar(&mut self, pos: usize, s: &Select, outer: &Scope) -> Res<Scalar> {
         self.spend(pos, 1)?;
-        let one_row = is_grouped(s) && s.group.is_empty();
+        let one_row = is_grouped(s) && s.group.is_empty() && s.sets.is_none();
         if !(one_row && is_plain(s)) {
             let without_from = matches!(&s.from[..], [one] if !one.input.is_named());
             if !one_row && !without_from && s.limit.is_none_or(|n| n > 1) {
@@ -2738,6 +2823,26 @@ impl Compiler<'_> {
 
     fn aggregate(&mut self, pos: usize, func: Func, args: &[Ast], ctx: &mut Context) -> Res<Bound> {
         let (scope, keys, aggs) = match ctx {
+            Context::Groups { scope, keys, aggs } if func == Func::Grouping => {
+                let mut found = Vec::new();
+                for a in args {
+                    let name = if let Kind::Column { table: None, name } = &a.kind { self.key_names.iter().find(|k| k.0 == *name) } else { None };
+                    let at = match name {
+                        Some(k) => Some(k.1),
+                        None => {
+                            let b = self.bind(a, &mut Context::Rows { scope, tables: scope.tables.len(), clause: "GROUPING" })?;
+                            keys.iter().position(|k| same(&k.expr, &b.expr))
+                        }
+                    };
+                    let Some(at) = at else { return semantic(a.pos, "GROUPING needs what stands in GROUP BY") };
+                    found.push(build::col(at));
+                }
+                let i = aggs.iter().position(|a| a.0 == func && same(&a.1, &found)).unwrap_or(aggs.len());
+                if i == aggs.len() {
+                    aggs.push((func, found, Type::Int64));
+                }
+                return Ok(Bound { expr: build::col(keys.len() + i), ty: Some(Type::Int64), fallible: false, size: 1, param: None });
+            }
             Context::Groups { scope, keys, aggs } => (*scope, keys.len(), aggs),
             Context::Both { .. } => return semantic(pos, "aggregates are not allowed in WHERE"),
             Context::Rows { clause, .. } => {

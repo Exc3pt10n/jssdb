@@ -138,3 +138,56 @@ fn the_first_row_of_each() {
     assert!(error("SELECT DISTINCT ON (3) id FROM t").message.contains("DISTINCT ON position 3 is out of range"));
     assert!(error("SELECT DISTINCT ON (x) g FROM t GROUP BY g").message.contains("must appear in GROUP BY"));
 }
+
+#[test]
+fn subtotals() {
+    assert_eq!(rows("SELECT g, b, count(*), sum(n), grouping(g, b) FROM t GROUP BY ROLLUP (g, b) ORDER BY grouping(g, b), g, b"), [
+        "a true 1 10 0", "a NULL 1 30 0", "b false 2 50 0", "NULL true 1 40 0", "a NULL 2 40 1", "b NULL 2 50 1", "NULL NULL 1 40 1", "NULL NULL 5 130 3",
+    ]);
+    let same = rows("SELECT g, b, sum(x) FROM t GROUP BY ROLLUP (g, b) ORDER BY 1, 2, 3");
+    for by in ["g, b WITH ROLLUP", "GROUPING SETS ((g, b), g, ())", "GROUPING SETS ((g, b), ROLLUP (g))", "ROLLUP (1, 2)"] {
+        assert_eq!(rows(&format!("SELECT g, b, sum(x) FROM t GROUP BY {by} ORDER BY 1, 2, 3")), same, "{by}");
+    }
+    // The names of outputs are keys, too, and parentheses can still be an expression.
+    assert_eq!(rows("SELECT CASE WHEN grouping(j) = 1 THEN 'all' ELSE CAST(id % 2 AS VARCHAR) END AS what, id % 2 AS j, count(*) FROM t GROUP BY ROLLUP (j) ORDER BY what"), ["0 0 2", "1 1 3", "all NULL 5"]);
+    assert_eq!(rows("SELECT (id + 1) * 0 AS z, count(*) FROM t GROUP BY (id + 1) * 0, (g, b), () ORDER BY 2 DESC LIMIT 1"), ["0 2"]);
+    assert_eq!(rows("SELECT count(*) FROM t WHERE id IN (SELECT max(id) FROM u GROUP BY ROLLUP (g))"), ["2"]);
+    for (sql, says) in [
+        ("SELECT grouping(n) FROM t GROUP BY ROLLUP (g)", "GROUPING needs what stands in GROUP BY"),
+        ("SELECT n FROM t GROUP BY ROLLUP (g)", "must appear in GROUP BY"),
+        ("SELECT 1 FROM t GROUP BY CUBE (id, id, id, id, id, id, id, id, id)", "more than 256 sets"),
+        ("SELECT 1 FROM t GROUP BY ROLLUP (g) WITH CUBE", "WITH ROLLUP and WITH CUBE need plain keys"),
+        ("SELECT id FROM t WHERE n = (SELECT max(id) FROM u GROUP BY ROLLUP (g))", "several rows"),
+    ] {
+        let m = error(sql).message;
+        assert!(m.contains(says), "{sql}: {m}");
+    }
+}
+
+#[test]
+fn values_become_columns() {
+    let q = "SELECT * FROM (SELECT g, b, n FROM t) s PIVOT (sum(n) FOR b IN (true AS yes, false)) ORDER BY g";
+    assert_eq!(names(q), ["g", "yes", "false"]);
+    assert_eq!(rows(q), ["a 10 NULL", "b NULL 50", "NULL 40 NULL"]);
+    assert_eq!(names("SELECT * FROM t PIVOT (sum(n) AS s, count(*) FOR g IN ('a', 'b' AS x) GROUP BY b) p"), ["b", "a_s", "a_count(*)", "x_s", "x_count(*)"]);
+    // Expressions over aggregates, each of which sees only the rows of its value.
+    assert_eq!(rows("SELECT * FROM (SELECT g, n FROM t) PIVOT (max(n) - min(n) + count(*) FILTER (WHERE n > 10) FOR g IN ('a', 'b'))"), ["21 1"]);
+    assert_eq!(rows("SELECT p.g, two, w FROM t AS z PIVOT (min(z.x) FOR id IN (1 AS one, 2 AS two) GROUP BY g) AS p JOIN u ON u.g = p.g"), ["a NULL 1.0"]);
+    assert_eq!(names("SELECT * FROM e PIVOT (count(*) FOR d IN (DATE '2013-07-01', '2013-07-02') GROUP BY ts)"), ["ts", "2013-07-01", "2013-07-02"]);
+    assert_eq!(rows("SELECT * FROM (SELECT id, n, x FROM t WHERE id < 4) UNPIVOT (v FOR k IN (n, x AS 'the x')) ORDER BY id, k"), ["1 n 10.0", "1 the x 0.5", "2 the x 1.5", "3 n 30.0"]);
+    assert_eq!(rows("SELECT * FROM (SELECT g, b, n FROM t) PIVOT (sum(n) FOR b IN (true AS yes, false AS no)) UNPIVOT (n FOR b IN (yes, no)) AS q ORDER BY n"), ["a yes 10", "NULL yes 40", "b no 50"]);
+    // Neither word is reserved.
+    assert_eq!(rows("SELECT pivot.id FROM t pivot WHERE id = 1"), ["1"]);
+    for (sql, says) in [
+        ("SELECT * FROM t PIVOT (sum(n) FOR g IN (SELECT g FROM u))", "PIVOT without the values in the text"),
+        ("SELECT * FROM t PIVOT (sum(n) FOR g)", "PIVOT without the values in the text"),
+        ("SELECT * FROM t PIVOT (n FOR g IN ('a'))", "PIVOT needs aggregates"),
+        ("SELECT * FROM t PIVOT (sum(n) FOR g IN (id))", "no constant"),
+        ("SELECT * FROM t PIVOT (sum(nope) FOR g IN ('a'))", "unknown column 'nope'"),
+        ("SELECT * FROM t UNPIVOT (v FOR k IN (n, nope))", "unknown column 'nope'"),
+        ("PIVOT t ON g USING sum(n)", ""),
+    ] {
+        let m = error(sql).message;
+        assert!(m.contains(says), "{sql}: {m}");
+    }
+}

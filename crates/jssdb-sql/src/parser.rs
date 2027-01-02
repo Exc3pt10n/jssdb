@@ -66,6 +66,8 @@ pub struct Select {
     pub from: Vec<Source>,
     pub filter: Option<Ast>,
     pub group: Vec<Ast>,
+    /// With ROLLUP, CUBE or GROUPING SETS: each time the rows are grouped by these keys, and the others are NULL.
+    pub sets: Option<Vec<Vec<usize>>>,
     pub having: Option<Ast>,
     /// What rows have to fulfil once the window functions are computed.
     pub qualify: Option<Box<Ast>>,
@@ -134,10 +136,35 @@ pub enum Input {
     /// The rows of the first part that are in every other one, or in none if `except`. Each once, or
     /// with `all` as often as in the part that has it least, or as it is left over.
     Compared { parts: Vec<Select>, except: bool, all: bool },
+    Pivot(Rc<Pivot>),
+    Unpivot(Rc<Unpivot>),
     /// Defined by WITH RECURSIVE.
     Recursive(Rc<Recursive>),
     /// In the second part of such a definition, with its number: the rows that the last round added.
     Working(usize),
+}
+
+/// `source PIVOT (aggregates FOR column IN (values))`.
+#[derive(Clone, Debug)]
+pub struct Pivot {
+    pub source: Source,
+    /// The rows are grouped by these, or else by all columns but `used`.
+    pub group: Option<Vec<Ast>>,
+    pub used: Vec<String>,
+    /// Each aggregate for each value.
+    pub items: Vec<Item>,
+}
+
+/// `source UNPIVOT (value FOR name IN (columns))`: for each of the columns a row with its name and its value.
+#[derive(Clone, Debug)]
+pub struct Unpivot {
+    pub source: Source,
+    /// Each with the text that stands for it.
+    pub columns: Vec<(usize, String, String)>,
+    pub name: String,
+    pub value: String,
+    /// Also rows where the value is NULL.
+    pub nulls: bool,
 }
 
 /// `first UNION [ALL] step`, where `step` reads what is being defined.
@@ -187,6 +214,8 @@ pub enum Func {
     Spread { sample: bool, root: bool },
     /// The texts of the first argument, one after the other, sorted by the others if there are some.
     Collect { distinct: bool, order: Directions },
+    /// GROUPING: for each argument, the first being the highest bit, whether the row is not grouped by it.
+    Grouping,
 }
 
 /// A function that is no aggregate, apart from those with a kind of their own.
@@ -670,8 +699,29 @@ struct Parser<'a> {
     first_recursion: usize,
     /// The names that the WINDOW of the current SELECT defines, and where the parentheses begin.
     windows: Vec<(String, usize)>,
-    /// How many tokens were read again because of such names.
+    /// How many tokens were read again because of such names, or for each value of a PIVOT.
     reread: usize,
+    /// In PIVOT: the rows that the aggregates are to see.
+    only: Option<Ast>,
+}
+
+const MAX_SETS: usize = 256;
+const MAX_PIVOTED: usize = 1_000;
+
+fn few_sets(pos: usize, n: usize) -> Res<()> {
+    if n > MAX_SETS { too_large(pos, format!("more than {MAX_SETS} sets to group by")) } else { Ok(()) }
+}
+
+/// All of the parts, then all but the last one, and so on down to none.
+fn rollup(parts: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    (0..=parts.len()).rev().map(|n| parts[..n].concat()).collect()
+}
+
+/// Every choice of the parts.
+fn cube(pos: usize, parts: &[Vec<usize>]) -> Res<Vec<Vec<usize>>> {
+    few_sets(pos, 1usize.checked_shl(parts.len() as u32).unwrap_or(usize::MAX))?;
+    let chosen = |bits: usize| parts.iter().enumerate().filter(|(i, _)| bits >> (parts.len() - 1 - i) & 1 == 1).flat_map(|(_, p)| p).copied().collect();
+    Ok((0..1usize << parts.len()).rev().map(chosen).collect())
 }
 
 /// A SELECT that stands alone, such as that of a view, and how deeply it nests. Its recursive definitions get
@@ -744,7 +794,7 @@ pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str, tokens: Vec<Token>, env: &'a Environment<'a>, params: Params<'a>) -> Parser<'a> {
-        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0, windows: vec![], reread: 0 }
+        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0, windows: vec![], reread: 0, only: None }
     }
 }
 
@@ -1565,7 +1615,7 @@ impl Parser<'_> {
         }
         let grouped = |a: &Ast| a.has_aggregate || a.has_window;
         let items = |i: &Item| matches!(i, Item::Expr { ast, .. } if grouped(ast));
-        if !step.on.is_empty() || !step.group.is_empty() || step.having.is_some() || step.qualify.is_some() || step.items.iter().any(items) || !step.order.is_empty() || step.limit.is_some() || step.offset > 0 {
+        if !step.on.is_empty() || !step.group.is_empty() || step.sets.is_some() || step.having.is_some() || step.qualify.is_some() || step.items.iter().any(items) || !step.order.is_empty() || step.limit.is_some() || step.offset > 0 {
             return unsupported(pos, "grouping, window functions, DISTINCT ON, ORDER BY or LIMIT in the recursive part of a definition");
         }
         let (all, before) = (parts.len() + 1, distinct.min(parts.len()));
@@ -1689,6 +1739,17 @@ impl Parser<'_> {
     }
 
     fn body(&mut self) -> Res<Select> {
+        // What PIVOT restricts does not include subqueries.
+        let only = self.only.take();
+        let s = self.plain_body();
+        self.only = only;
+        s
+    }
+
+    fn plain_body(&mut self) -> Res<Select> {
+        if self.is_word("PIVOT") || self.is_word("UNPIVOT") {
+            return unsupported(self.pos(), "PIVOT and UNPIVOT as statements of their own; write SELECT * FROM t PIVOT (SUM(x) FOR y IN ('a', 'b'))");
+        }
         self.need_word("SELECT")?;
         self.windows = self.named_windows();
         let mut distinct = self.word("DISTINCT");
@@ -1724,20 +1785,114 @@ impl Parser<'_> {
             self.more_sources(&mut from, false)?;
         }
         let filter = if self.word("WHERE") { Some(self.expr()?) } else { None };
-        let mut group = Vec::new();
+        let (mut group, mut sets) = (Vec::new(), None);
         if self.word("GROUP") {
             self.need_word("BY")?;
-            group.push(self.expr()?);
-            while self.sym(",") {
-                group.push(self.expr()?);
-            }
+            (group, sets) = self.groups()?;
         }
         let having = if self.word("HAVING") { Some(self.expr()?) } else { None };
         if self.word("WINDOW") {
             self.define_windows()?;
         }
         let qualify = if self.word("QUALIFY") { Some(self.expr()?.into()) } else { None };
-        Ok(Select { distinct, on, items, from, filter, group, having, qualify, ..Select::default() })
+        Ok(Select { distinct, on, items, from, filter, group, sets, having, qualify, ..Select::default() })
+    }
+
+    /// What stands behind GROUP BY: all keys, and the sets of them to group by if there are several.
+    fn groups(&mut self) -> Res<(Vec<Ast>, Option<Vec<Vec<usize>>>)> {
+        let pos = self.pos();
+        let (mut keys, mut sets) = (Vec::new(), vec![vec![]]);
+        let mut plain = true;
+        loop {
+            let (each, simple) = self.group_element(&mut keys)?;
+            plain &= simple;
+            // Every set of one element together with every one of the others.
+            let pairs = || sets.iter().flat_map(|a: &Vec<usize>| each.iter().map(move |b| [&a[..], b].concat()));
+            few_sets(pos, sets.len() * each.len())?;
+            sets = pairs().collect();
+            if !self.sym(",") {
+                break;
+            }
+        }
+        if self.is_word("WITH") && (self.next_is_word("ROLLUP") || self.next_is_word("CUBE")) {
+            if !plain {
+                return syntax(self.pos(), "WITH ROLLUP and WITH CUBE need plain keys before them");
+            }
+            self.advance();
+            let parts: Vec<_> = (0..keys.len()).map(|i| vec![i]).collect();
+            sets = if self.word("ROLLUP") { rollup(&parts) } else { cube(self.pos(), &parts)? };
+            self.word("CUBE");
+            plain = false;
+        }
+        Ok(if plain && !keys.is_empty() { (keys, None) } else { (keys, Some(sets)) })
+    }
+
+    /// One element of GROUP BY as sets of keys, and whether it is only keys.
+    fn group_element(&mut self, keys: &mut Vec<Ast>) -> Res<(Vec<Vec<usize>>, bool)> {
+        let pos = self.pos();
+        let named = |p: &Self, w: &str| p.is_word(w) && p.next_is(&Tok::Sym("("));
+        for all in [false, true] {
+            if named(self, if all { "CUBE" } else { "ROLLUP" }) {
+                self.at += 2;
+                let mut parts = vec![self.key_list(keys)?];
+                while self.sym(",") {
+                    parts.push(self.key_list(keys)?);
+                }
+                self.need_sym(")")?;
+                return Ok((if all { cube(pos, &parts)? } else { rollup(&parts) }, false));
+            }
+        }
+        if self.is_word("GROUPING") && self.next_is_word("SETS") {
+            self.at += 2;
+            self.need_sym("(")?;
+            let mut sets = self.nested(|p| p.group_element(keys))?.0;
+            while self.sym(",") {
+                sets.extend(self.nested(|p| p.group_element(keys))?.0);
+                few_sets(pos, sets.len())?;
+            }
+            self.need_sym(")")?;
+            return Ok((sets, false));
+        }
+        Ok((vec![self.key_list(keys)?], true))
+    }
+
+    /// A key, or several or none in parentheses.
+    fn key_list(&mut self, keys: &mut Vec<Ast>) -> Res<Vec<usize>> {
+        let first = keys.len();
+        if self.lists() {
+            self.advance();
+            if !self.is_sym(")") {
+                keys.push(self.expr()?);
+                while self.sym(",") {
+                    keys.push(self.expr()?);
+                }
+            }
+            self.need_sym(")")?;
+        } else {
+            keys.push(self.expr()?);
+        }
+        Ok((first..keys.len()).collect())
+    }
+
+    /// Whether parentheses begin here that have nothing or a comma in them, and no expression.
+    fn lists(&self) -> bool {
+        if !self.is_sym("(") {
+            return false;
+        }
+        if self.next_is(&Tok::Sym(")")) {
+            return true;
+        }
+        let mut depth = 0;
+        for t in &self.tokens[self.at..] {
+            match t.tok {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") if depth == 1 => return false,
+                Tok::Sym(")") => depth -= 1,
+                Tok::Sym(",") if depth == 1 => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Joins behind the first source. `comma`: whether there is one before.
@@ -1841,6 +1996,186 @@ impl Parser<'_> {
     }
 
     fn source(&mut self) -> Res<Source> {
+        let mut s = self.plain_source()?;
+        while self.pivots() {
+            let pos = self.pos();
+            let input = if self.word("UNPIVOT") { Input::Unpivot(self.unpivot(s)?.into()) } else { Input::Pivot(self.pivot(s)?.into()) };
+            self.deeper()?;
+            let name = if self.pivots() { None } else { self.alias()? };
+            let columns = if name.is_some() { self.column_names()? } else { vec![] };
+            s = Source { input, name, columns, pos, on: None, join: Join::Inner, using: vec![], apart: true };
+        }
+        Ok(s)
+    }
+
+    /// Neither word is reserved.
+    fn pivots(&self) -> bool {
+        (self.is_word("PIVOT") || self.is_word("UNPIVOT")) && (self.next_is(&Tok::Sym("(")) || self.next_is_word("INCLUDE") || self.next_is_word("EXCLUDE"))
+    }
+
+    fn pivot(&mut self, source: Source) -> Res<Pivot> {
+        self.need_word("PIVOT")?;
+        self.need_sym("(")?;
+        let first = self.at;
+        let (mut used, mut aggregates) = (Vec::new(), 0);
+        loop {
+            let at = self.pos();
+            let (ast, ..) = self.pivot_item()?;
+            if !ast.has_aggregate || ast.has_window {
+                return semantic(at, "PIVOT needs aggregates such as SUM(x) before FOR");
+            }
+            for_each_column(&ast, &mut |_, n| used.push(n.to_string()));
+            aggregates += 1;
+            if !self.sym(",") {
+                break;
+            }
+        }
+        let end = self.at;
+        self.need_word("FOR")?;
+        // The conditions and names of all combinations.
+        let mut all: Vec<(Vec<Ast>, String)> = vec![(vec![], String::new())];
+        loop {
+            let pos = self.pos();
+            let column = self.pivot_column()?;
+            if let Kind::Column { name, .. } = &column.kind {
+                used.push(name.clone());
+            }
+            if !self.is_word("IN") || !self.next_is(&Tok::Sym("(")) || matches!(self.tokens.get(self.at + 2).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("SELECT")) {
+                return unsupported(self.pos(), "PIVOT without the values in the text, because the columns of a result are settled before data is read; write FOR y IN ('a', 'b')");
+            }
+            self.at += 2;
+            let mut values = Vec::new();
+            loop {
+                values.push(self.pivot_value(pos, &column)?);
+                if !self.sym(",") {
+                    break;
+                }
+            }
+            self.need_sym(")")?;
+            if all.len() * values.len() * aggregates > MAX_PIVOTED {
+                return too_large(pos, format!("PIVOT with more than {MAX_PIVOTED} columns"));
+            }
+            let join = |(c, n): &(Vec<Ast>, String), (ast, name): &(Ast, String)| {
+                ([&c[..], std::slice::from_ref(ast)].concat(), if c.is_empty() { name.clone() } else { format!("{n}_{name}") })
+            };
+            all = all.iter().flat_map(|a| values.iter().map(move |v| join(a, v))).collect();
+            if !self.word("FOR") && (self.is_sym(")") || self.is_word("GROUP")) {
+                break;
+            }
+        }
+        let mut group = None;
+        if self.word("GROUP") {
+            self.need_word("BY")?;
+            let mut by = vec![self.pivot_column()?];
+            while self.sym(",") {
+                by.push(self.pivot_column()?);
+            }
+            group = Some(by);
+        }
+        let behind = self.at;
+        self.reread += (end - first) * all.len();
+        if self.reread > MAX_REREAD {
+            return too_large(source.pos, "PIVOT with too many values for such long aggregates");
+        }
+        let mut items = Vec::new();
+        for (mut conditions, value) in all {
+            let pos = conditions[0].pos;
+            self.only = Some(if conditions.len() == 1 { conditions.remove(0) } else { self.node(pos, Kind::And(conditions))? });
+            self.at = first;
+            for i in 0..aggregates {
+                if i > 0 {
+                    self.need_sym(",")?;
+                }
+                let (ast, alias, text) = self.pivot_item()?;
+                let name = match alias.or((aggregates > 1).then_some(text)) {
+                    Some(name) => format!("{value}_{name}"),
+                    None => value.clone(),
+                };
+                items.push(Item::Expr { ast, alias: Some(name.clone()), name });
+            }
+        }
+        self.only = None;
+        self.at = behind;
+        self.need_sym(")")?;
+        Ok(Pivot { source, group, used, items })
+    }
+
+    /// An expression over aggregates, its alias and how it is written.
+    fn pivot_item(&mut self) -> Res<(Ast, Option<String>, String)> {
+        let pos = self.pos();
+        let ast = self.expr()?;
+        let text = self.sql[pos..self.tokens[self.at - 1].end].to_string();
+        let alias = if self.is_word("FOR") { None } else { self.alias()? };
+        Ok((ast, alias, text))
+    }
+
+    fn pivot_column(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        let mut name = self.ident("a column name")?;
+        let mut table = None;
+        if self.sym(".") {
+            table = Some(std::mem::replace(&mut name, self.ident("a column name")?));
+        }
+        self.node(pos, Kind::Column { table, name })
+    }
+
+    /// The condition for one of the values, and what its column is called.
+    fn pivot_value(&mut self, pos: usize, column: &Ast) -> Res<(Ast, String)> {
+        let at = self.pos();
+        let value = self.expr()?;
+        let mut constant = !value.has_aggregate && !value.has_subquery && !value.has_window;
+        for_each_column(&value, &mut |_, _| constant = false);
+        if !constant {
+            return unsupported(at, "a value in PIVOT that is no constant");
+        }
+        let last = &self.tokens[self.at - 1];
+        let written = match &last.tok {
+            // Also of DATE '2027-01-31'.
+            Tok::Str(s) => s.clone(),
+            _ => self.sql[at..last.end].to_string(),
+        };
+        let name = self.alias()?.unwrap_or(written);
+        let same = if let Kind::Literal(Value::Null) = value.kind { Kind::IsNull(column.clone().into()) } else { Kind::Compare(CmpOp::Eq, column.clone().into(), value.into()) };
+        Ok((self.node(pos, same)?, name))
+    }
+
+    fn unpivot(&mut self, source: Source) -> Res<Unpivot> {
+        let nulls = self.word("INCLUDE");
+        if nulls || self.word("EXCLUDE") {
+            self.need_word("NULLS")?;
+        }
+        self.need_sym("(")?;
+        let value = self.ident("a name for the values")?;
+        self.need_word("FOR")?;
+        let name = self.ident("a name for the column of names")?;
+        self.need_word("IN")?;
+        self.need_sym("(")?;
+        let mut columns: Vec<(usize, String, String)> = Vec::new();
+        loop {
+            let at = self.pos();
+            let column = self.ident("a column name")?;
+            self.word("AS");
+            let label = match self.tok().clone() {
+                Tok::Str(s) => {
+                    self.advance();
+                    Some(s)
+                }
+                _ => self.try_ident(),
+            };
+            if columns.iter().any(|c| c.1 == column) {
+                return semantic(at, format!("column '{}' is named twice", clip(&column)));
+            }
+            columns.push((at, column.clone(), label.unwrap_or(column)));
+            if !self.sym(",") {
+                break;
+            }
+        }
+        self.need_sym(")")?;
+        self.need_sym(")")?;
+        Ok(Unpivot { source, columns, name, value, nulls })
+    }
+
+    fn plain_source(&mut self) -> Res<Source> {
         let pos = self.pos();
         let mut columns = Vec::new();
         let (input, default) = if self.sym("(") {
@@ -1873,8 +2208,8 @@ impl Parser<'_> {
                 None => (Input::Table(t.clone()), Some(t)),
             }
         };
-        let name = self.alias()?.or(default);
-        if name.is_some() {
+        let name = if self.pivots() { default } else { self.alias()?.or(default) };
+        if name.is_some() && !self.pivots() {
             // New names for the first columns, the others keep theirs.
             for (i, c) in self.column_names()?.into_iter().enumerate() {
                 if i < columns.len() { columns[i] = c } else { columns.push(c) }
@@ -2945,6 +3280,10 @@ impl Parser<'_> {
             "stddev_pop" => Func::Spread { sample: false, root: true },
             "variance" | "var_samp" => Func::Spread { sample: true, root: false },
             "var_pop" => Func::Spread { sample: false, root: false },
+            "grouping" | "grouping_id" => {
+                let args = self.operands(name, pos, 1..=62)?;
+                return self.node(pos, Kind::Aggregate(Func::Grouping, args));
+            }
             "string_agg" | "group_concat" | "listagg" => Func::Collect { distinct: false, order: Directions::default() },
             "median" => Func::Quantile(Share { part: 1, whole: 2, between: true }),
             "quantile_cont" | "percentile_cont" => Func::Quantile(Share { part: 0, whole: 1, between: true }),
@@ -3052,11 +3391,15 @@ impl Parser<'_> {
             let one = self.node(pos, Kind::Literal(Value::Int64(1)))?;
             args = vec![self.node(pos, Kind::Case(None, vec![(args.remove(0), one)], None))?];
         }
+        let mut when = self.only.clone();
         if self.word("FILTER") {
             self.need_sym("(")?;
             self.need_word("WHERE")?;
-            let when = self.expr()?;
+            let own = self.expr()?;
             self.need_sym(")")?;
+            when = Some(if let Some(w) = when { self.node(pos, Kind::And(vec![w, own]))? } else { own });
+        }
+        if let Some(when) = when {
             // Aggregates pass over NULL.
             let then = if args.is_empty() { self.node(pos, Kind::Literal(Value::Int64(1)))? } else { args.remove(0) };
             args.insert(0, self.node(pos, Kind::Case(None, vec![(when, then)], None))?);
