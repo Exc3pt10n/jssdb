@@ -41,6 +41,7 @@ Noch in Arbeit.
 
 - Abfragen, die mehrere Tabellen verbinden, sind schneller, im Test mit TPC-H meist anderthalb- bis dreimal so schnell. Auch Durchschnitte und Filter mit mehreren Bedingungen brauchen weniger Zeit.
 - `vorschlag` legt Planungen nur noch mit `--mit-planung` an, rechnet Menge mal Preis aus und gibt Berichten lesbare Titel.
+- `CREATE TABLE ... AS SELECT` und `INSERT ... SELECT` mit vielen Zeilen sind in SQL fünf- bis zehnmal so schnell und brauchen viel weniger Speicher.
 - Übersichten nutzen die ganze Breite des Bildschirms, ohne Lücken neben langen Kacheln. Sehr lange Balkendiagramme lassen sich in ihrer Kachel rollen.
 - Wochentage und Kalendermonate stehen mit Namen in Berichten, etwa „1 Montag“ statt „1“.
 - Lange Filterlisten stehen gekürzt über Berichten und Kacheln, ganz im Hinweis darüber.

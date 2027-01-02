@@ -4,8 +4,10 @@ mod disk;
 
 use common::Client;
 use disk::{SOON, assert_error, disk, start, start_with, vectorized};
+use jssdb_execution::{Backend, VectorOptions};
 use jssdb_persist::{Dir, Store};
 use jssdb_server::{Options, Runner, ServerHandle, Writes, serve_writes};
+use jssdb_types::Value;
 use std::io;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,6 +48,63 @@ fn tables_are_created_replaced_and_dropped() {
     check(&s);
     s.shutdown();
     check(&start(&disk, Options::default()));
+}
+
+/// Results of many rows are gathered in another way than those of few.
+#[test]
+fn many_rows_are_stored_like_few() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let mut c = Client::new(&s);
+    let values = "i, CASE WHEN k BETWEEN 20 AND 40 THEN NULL ELSE k END AS k, CASE WHEN k > 5 THEN 'text ' || CAST(k AS VARCHAR) END AS s, \
+                  k > 50 AS b, CAST(i AS DOUBLE) / 3 AS f, CAST(k AS DECIMAL(9,2)) AS d, 'ü' || CAST(i AS VARCHAR) AS u";
+    let few = (0..3).map(|n| format!("i BETWEEN {} AND {}", n * 60_000, n * 60_000 + 59_999));
+    let few: Vec<_> = few.chain(["i >= 180000".into()]).collect();
+    assert_eq!(c.sql(&format!("CREATE TABLE whole AS SELECT {values} FROM big")), ["DONE 200000 created"]);
+    assert_eq!(c.sql(&format!("CREATE TABLE added AS SELECT {values} FROM big WHERE i < 0")), ["DONE 0 created"]);
+    assert_eq!(c.sql(&format!("INSERT INTO added SELECT {values} FROM big")), ["DONE 200000 inserted"]);
+    // Single rows by way of small tables.
+    assert_eq!(c.sql(&format!("CREATE TABLE parts AS SELECT {values} FROM big WHERE i < 0")), ["DONE 0 created"]);
+    for (n, w) in few.iter().enumerate() {
+        assert!(c.sql(&format!("CREATE TABLE p{n} AS SELECT * FROM big WHERE {w}"))[0].ends_with("created"));
+        assert!(c.sql(&format!("INSERT INTO parts SELECT {values} FROM p{n}"))[0].ends_with("inserted"));
+    }
+    for (a, b) in [("whole", "parts"), ("added", "parts"), ("parts", "whole")] {
+        assert_eq!(c.sql(&format!("SELECT count(*) AS n FROM (SELECT * FROM {a} EXCEPT ALL SELECT * FROM {b}) x"))[1], "ROW 0");
+    }
+    assert_error(&c.sql("CREATE TABLE bad AS SELECT 1 / (i - 150000) AS a FROM big"), "execution integer division by zero");
+    assert_error(&c.sql("SELECT * FROM bad"), "sql");
+}
+
+/// Also with several threads, and if the rows do not fit into memory.
+#[test]
+fn many_rows_keep_the_order_of_their_query() {
+    let mut want: Vec<(i64, i64)> = (0..200_000).map(|i| (i, i % 97)).collect();
+    want.sort_by_key(|(i, k)| (-k, *i));
+    for room in [usize::MAX, 0] {
+        for threads in [1, 4] {
+            let disk = disk();
+            let mut w = disk::writes(&disk, vectorized());
+            w.store.set_room(room);
+            let options = Options { backend: Backend::Vectorized(VectorOptions::default().with_threads(threads)), ..Options::default() };
+            let s = serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), w, options, vectorized()).unwrap();
+            let mut c = Client::new(&s);
+            let sorted = "SELECT i, k, 'text ' || CAST(i AS VARCHAR) AS s FROM big ORDER BY k DESC, i";
+            assert_eq!(c.sql(&format!("CREATE TABLE made AS {sorted}")), ["DONE 200000 created"]);
+            assert_eq!(c.sql("CREATE TABLE added (i BIGINT, k BIGINT, s TEXT)"), ["DONE 0 created"]);
+            assert_eq!(c.sql(&format!("INSERT INTO added {sorted}")), ["DONE 200000 inserted"]);
+            drop(c);
+            s.shutdown();
+            let store = disk.store();
+            for name in ["made", "added"] {
+                let t = store.database().table(name).unwrap();
+                t.load().unwrap();
+                let row = |r| [0, 1, 2].map(|c: usize| t.columns()[c].get(r));
+                let is = |r, (i, k): (i64, i64)| row(r) == [Value::Int64(i), Value::Int64(k), Value::Utf8(format!("text {i}"))];
+                assert!(t.rows() == want.len() && want.iter().enumerate().all(|(r, w)| is(r, *w)), "{name}, {threads} threads, room {room}");
+            }
+        }
+    }
 }
 
 #[test]
