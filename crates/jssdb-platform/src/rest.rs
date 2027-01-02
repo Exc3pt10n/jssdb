@@ -267,6 +267,11 @@ struct Going {
     last: String,
     /// How many pages in a row looked like the one before, although the service did not say that it was over.
     alike: usize,
+    /// How many entries the first page had, and a page that is known to have something else than the last ones.
+    full: usize,
+    /// Whether the page before had fewer.
+    part: bool,
+    other: usize,
     marks: HashSet<String>,
     /// The checksum of everything, without `neu_ab`.
     sum: String,
@@ -290,6 +295,8 @@ struct Going {
 const FAR: usize = 100_000;
 /// So many equal pages are enough if a service does not say what is behind its end.
 const ALIKE: usize = 100;
+/// So many pages behind what may be the last one are all looked at, and then ever fewer.
+const NEAR: usize = 32;
 
 /// Since when a table has asked and what came then.
 #[derive(Clone)]
@@ -380,7 +387,8 @@ impl Rest {
         complaint(body).map_or(String::new(), |t| format!(": {}", self.hidden(t).chars().take(300).collect::<String>()))
     }
 
-    fn ask(&mut self, r: &Request, target: &str) -> Result<Answer, String> {
+    /// `later` says that this is not the first page.
+    fn ask(&mut self, r: &Request, target: &str, later: bool) -> Result<Answer, String> {
         if r.body.is_some() && !self.sends {
             return Err("die Tabelle will etwas senden ('sende' oder 'graphql'), und ein Dienst könnte darauf auch etwas ändern. Erlaubt ist das erst, wenn die Quelle \
                         mit --darf-senden eingerichtet ist, am besten mit einem Zugang, der nur lesen darf".into());
@@ -392,7 +400,7 @@ impl Rest {
             let why = |body: &str| self.complaint(body);
             let told = match status {
                 // To a question for news that says there are none. But it is no list of everything there is.
-                200..=299 if body.trim().is_empty() && (status == 204 || r.since.is_some()) => return Ok(Answer { head, body: Json::Null }),
+                200..=299 if body.trim().is_empty() && (status == 204 || r.since.is_some() || later) => return Ok(Answer { head, body: Json::Null }),
                 200..=299 if body.trim().is_empty() => format!("{place}: die Antwort ist leer (Status {status}), ohne eine Liste"),
                 200..=299 => {
                     exact::fits(&body).map_err(|e| format!("{place}: {e}. Hol mit 'seiten' und einem Parameter für die Größe kleinere Teile"))?;
@@ -509,7 +517,7 @@ impl Rest {
     /// The answer, how many entries it has, and whether there is a next page.
     fn one_page(&mut self, g: &mut Going, fields: Option<&[String]>, out: &mut Read) -> Result<(Answer, usize, bool), String> {
         let request = g.request.clone();
-        let a = self.ask(&request, &g.target)?;
+        let a = self.ask(&request, &g.target, g.pages > 0)?;
         g.pages += 1;
         let entries = entries(&request, &a.body)?;
         let (count, before) = (entries.len(), out.messages.len());
@@ -575,20 +583,44 @@ impl Rest {
             }
             return Ok((a, count, false));
         };
+        if g.pages == 1 {
+            g.full = count;
+        }
         let mut same = count > 0 && page == g.last;
         if !same {
             g.alike = 0;
-        } else if nameless && matches!(pages, Pages::Number { .. } | Pages::Offset(_)) {
+        }
+        // Behind a page that was not full should be nothing. Some services go back then to fill their last page.
+        let beyond = std::mem::replace(&mut g.part, count < g.full) && count > 0;
+        if (same || beyond) && nameless && matches!(pages, Pages::Number { .. } | Pages::Offset(_)) {
             // Measurements without a name can look the same for pages. Far behind the end, only a service that always
             // answers with its last page, or that does not know the parameter, says the same once more.
-            let far = self.far(g, pages, count);
-            g.alike += 1;
-            same = match &far {
-                Ok(far) => *far == page,
-                Err(_) => g.pages == 2,
-            };
-            if !same && g.alike >= ALIKE && !far.is_ok_and(|f| f.is_empty()) {
-                return Err(format!("'{}' liefert immer wieder dieselbe Seite. Stimmt 'seiten'?", request.path));
+            if g.pages < g.other {
+                same = false;
+            } else {
+                let far = self.far(g, pages, count, FAR);
+                g.alike += 1;
+                same = match &far {
+                    Ok(far) => *far == page,
+                    Err(_) => g.pages == 2,
+                };
+                if same && count == g.full && far.is_ok() {
+                    // The last page may look like these two by chance, and others between them not.
+                    let steps = (1..=NEAR).chain(std::iter::successors(Some(2 * NEAR), |n| Some(n * 2)).take_while(|n| *n < FAR));
+                    for step in steps {
+                        if self.far(g, pages, count, step)? != page {
+                            (same, g.other) = (false, g.pages + step);
+                            break;
+                        }
+                    }
+                    if same && g.pages > 2 {
+                        out.warnings.push(format!("'{}': Seite {} sieht aus wie eine davor und wie alle dahinter, die ich angesehen habe. Ich nehme das als Ende. Es können trotzdem Einträge fehlen. \
+                            Sicher ist es, wenn der Dienst ihnen eine 'id' gibt oder hinter dem Ende nichts mehr liefert", request.path, g.pages));
+                    }
+                }
+                if !same && g.other <= g.pages && g.alike >= ALIKE && !far.is_ok_and(|f| f.is_empty()) {
+                    return Err(format!("'{}' liefert immer wieder dieselbe Seite. Stimmt 'seiten'?", request.path));
+                }
             }
         }
         let at = |path: &str| find(&a.body, path).filter(|v| truthy(v));
@@ -634,16 +666,16 @@ impl Rest {
         Ok((a, count, true))
     }
 
-    /// What a page looks like that is far behind all others. It is empty if nothing is there.
-    fn far(&mut self, g: &Going, pages: &Pages, count: usize) -> Result<String, String> {
+    /// What a page looks like that is so many pages behind this one. It is empty if nothing is there.
+    fn far(&mut self, g: &Going, pages: &Pages, count: usize, step: usize) -> Result<String, String> {
         let (parameter, value) = match pages {
-            Pages::Number { parameter, first } => (parameter, *first as usize + g.pages + FAR),
-            Pages::Offset(parameter) => (parameter, g.entries + count * FAR),
+            Pages::Number { parameter, first } => (parameter, *first as usize + g.pages - 1 + step),
+            Pages::Offset(parameter) => (parameter, g.entries + count * (step - 1)),
             _ => return Ok(String::new()),
         };
         let (mut request, mut target) = (g.request.clone(), g.target.clone());
         put(&mut request, &mut target, parameter, Json::from(value))?;
-        let a = self.ask(&request, &target)?;
+        let a = self.ask(&request, &target, true)?;
         Ok(entries(&request, &a.body)?.iter().fold(String::new(), |page, (_, entry)| looks(&page, entry)))
     }
 }
@@ -979,7 +1011,7 @@ impl Stream for Rest {
         }
         let mut request = plain(path);
         let target = self.target(path);
-        let a = self.ask(&request, &target)?;
+        let a = self.ask(&request, &target, false)?;
         request.entries = find_list(&a.body);
         let all = entries(&request, &a.body)?;
         let messages: Vec<_> = all.into_iter().take(most).enumerate().map(|(i, (_, e))| Message {
@@ -1031,7 +1063,7 @@ impl Rest {
                     }
                 }
                 Going {
-                    request, target, pages: 0, entries: 0, last: String::new(), alike: 0, marks: HashSet::new(), sum: String::new(), from: known,
+                    request, target, pages: 0, entries: 0, last: String::new(), alike: 0, full: 0, part: false, other: 0, marks: HashSet::new(), sum: String::new(), from: known,
                     began: crate::runs::now(), seen: Vec::new(), top: None, older: (0, i64::MAX),
                     named: HashMap::new(), twice: 0, short: None, start: Instant::now(),
                 }

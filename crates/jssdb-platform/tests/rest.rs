@@ -157,6 +157,21 @@ impl Service {
                     _ => ok(Json::from(all.into_iter().skip(from).take(PAGE).collect::<Vec<_>>())),
                 }
             }
+            // The last page looks like some before it. With an offset the service goes back to fill it.
+            "full" => {
+                let all: Vec<Json> = [1, 2, 0, 0, 0, 0, 3, 0, 0, 0].into_iter().map(|v| json!({"sensor": "a", "wert": v})).collect();
+                let from = number("offset").unwrap_or_else(|| (number("page").unwrap_or(1) - 1) * PAGE);
+                ok(Json::from(all.into_iter().skip(from.min(8)).take(PAGE).collect::<Vec<_>>()))
+            }
+            "refilled" => {
+                let all: Vec<Json> = [1, 2, 0, 0, 3].into_iter().map(|v| json!({"sensor": "a", "wert": v})).collect();
+                let from = number("offset").unwrap_or(0);
+                ok(Json::from(all.into_iter().skip(if from < 5 { from } else { 3 }).take(PAGE).collect::<Vec<_>>()))
+            }
+            "blank" => {
+                let from = (number("page").unwrap_or(1) - 1) * PAGE;
+                if from < all.len() { ok(json!(part(from))) } else { (200, none(), none()) }
+            }
             "all" => ok(Json::from(all.clone())),
             "nothing" => (s.orders.len() as u16 * 100, none(), none()),
             "null" if s.orders.is_empty() => ok(Json::Null),
@@ -253,7 +268,7 @@ fn every_way_to_the_next_page_brings_all() {
         ("last", "eintraege: data\nseiten: {letzte: id, parameter: starting_after}"),
         ("numbers", "eintraege: items\nseiten: {nummer: \"page[number]\"}"),
         ("offset", "seiten: {versatz: offset}"),
-        ("clamped", "seiten: {nummer: page}"),
+        ("clamped", "seiten: {nummer: page}"), ("blank", "seiten: {nummer: page}"),
         ("all", ""),
     ] {
         // Those that count begin with the first page by themselves.
@@ -310,6 +325,11 @@ fn pages_that_look_the_same_do_not_end_the_reading() {
         f.table(&format!("abruf: {path}\nseiten: {{{pages}}}\nfelder:\n  sensor: text\n  wert: ganzzahl\n"));
         f.app(&["ausfuehren"]).unwrap();
         f.holds("SELECT COUNT(*) AS n, SUM(wert) AS s FROM bestellung_roh", &["15|6"]);
+    }
+    for (path, pages, rows) in [("full", "nummer: page", "10|6"), ("full", "versatz: offset", "10|6"), ("refilled", "versatz: offset", "5|6")] {
+        f.table(&format!("abruf: {path}\nseiten: {{{pages}}}\nfelder:\n  sensor: text\n  wert: ganzzahl\n"));
+        f.loads("wie alle dahinter, die ich angesehen habe. Ich nehme das als Ende");
+        f.holds("SELECT COUNT(*) AS n, SUM(wert) AS s FROM bestellung_roh", &[rows]);
     }
     // An error behind the end stays one, and nothing is stored that is not complete.
     f.table("abruf: strict\nseiten: {nummer: page}\nfelder:\n  sensor: text\n  wert: ganzzahl\n");
