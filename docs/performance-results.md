@@ -511,6 +511,21 @@ What is left of the three sums: about 22 % unpacking, 11 % copying and reading, 
 the narrow ones of loaded columns. Writing the sums more tightly was tried and changed nothing. To catch up, batches would have to refer to pieces with narrow numbers
 instead of copies with 8 bytes each. That touches how batches are built and every operator that reads them.
 
+### Pieces as narrow numbers
+
+2 January 2027, same data and limits, another machine of the same kind. Warm, best of three, in seconds. Numbers of up to 32 bits are unpacked eight at a time
+(0.13 instead of 1.5 ns each), stay narrow, and batches share the memory of the piece. Decimals become floats without a division.
+
+| | Before | Now | DuckDB |
+|---|--:|--:|--:|
+| Three sums by region | 0.25 | 0.20 | 0.10 |
+| The same for two regions and large quantities | 0.19 | 0.15 | 0.08 |
+| Sums by year, month and article group (join) | 0.35 | 0.33 | 0.20 |
+| Sums by article group for two countries since a date (two joins) | 0.17 | 0.13 | 0.14 |
+| Quantities by customer and article in one year, the 5 largest | 0.46 | 0.43 | 0.35 |
+| The 5 largest rows | 0.09 | 0.09 | 0.03 |
+| Sum since a date | 0.02 | 0.02 | 0.01 |
+
 ## Averages and float sums of many groups
 
 31 December 2026, a cloud machine with 4 threads. The first three group 10M made-up page views, median of 2 runs, in ms. The last is the query with 2M customers of
