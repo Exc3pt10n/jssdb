@@ -147,7 +147,6 @@ fn schema_of(n: &Node, db: &Database) -> Schema {
     validate(n.clone().into_plan(db), db).expect("generator emits valid plans").output_schema().clone()
 }
 
-/// A sub-plan. Column names carry `tag`, so that joined sides never clash.
 /// A decimal with many digits made from an i64, sometimes so large that a few of them overflow.
 fn long_of(r: &mut Rng, e: Expr) -> Expr {
     let x = long(LongFn::Of, vec![e]);
@@ -159,6 +158,7 @@ fn long_of(r: &mut Rng, e: Expr) -> Expr {
     }
 }
 
+/// A sub-plan. Column names carry `tag`, so that joined sides never clash.
 fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
     let source = r.pick(&["t", "u"]);
     let all: Vec<_> = (0..db.table(source).unwrap().columns().len()).collect();
@@ -441,6 +441,60 @@ fn join_orders_keep_the_rows() {
     }
     println!("{cases} trees, {filled} with rows, {reordered} reordered");
     assert!(filled * 3 > cases && reordered * 3 > cases);
+}
+
+/// Groupings by the keys of a join, which can be computed before it.
+#[test]
+fn grouping_before_a_join_keeps_the_rows() {
+    let cases = env("JSSDB_CASES", 6_000) / 2;
+    let (mut early, mut filled, mut failed) = (0u64, 0u64, 0u64);
+    for case in 0..cases {
+        let id = env("JSSDB_SEED", 1) << 40 | 10 << 32 | case;
+        let mut r = Rng(id);
+        let mut db = Database::default();
+        db.insert("t", table(&mut r, "t"));
+        db.insert("u", table(&mut r, "u"));
+        let schema = |db: &Database, t: &str| db.table(t).unwrap().schema().clone();
+        let (a, b) = (schema(&db, "t"), schema(&db, "u"));
+        let pairs: Vec<(usize, usize)> = (0..a.fields.len()).flat_map(|i| (0..b.fields.len()).map(move |j| (i, j)))
+            .filter(|(i, j)| a.fields[*i].ty == b.fields[*j].ty).collect();
+        if pairs.is_empty() { continue; }
+        let on: Vec<_> = (0..1 + r.below(2)).map(|_| r.pick(&pairs)).collect();
+        let kind = r.pick(&[JoinKind::Inner, JoinKind::Left]);
+        let all: Vec<usize> = (0..a.fields.len()).collect();
+        let (left, right) = (scan("t", &all), scan("u", &(0..b.fields.len()).collect::<Vec<_>>()));
+        let joined = left.join_as(kind, right, &on, None);
+        let s = schema_of(&joined, &db);
+        let of_right = r.chance(30);
+        let mut keys: Vec<_> = on.iter().enumerate()
+            .map(|(i, (x, y))| (format!("k{i}"), col(if of_right { a.fields.len() + y } else { *x }))).collect();
+        let more = r.below(3);
+        keys.extend(named(&mut r, &s, more, "m"));
+        let side: Vec<usize> = if of_right { (a.fields.len()..s.fields.len()).collect() } else { all };
+        let aggs = (0..1 + r.below(3)).map(|i| {
+            let c = r.pick(&side);
+            let sums = matches!(s.fields[c].ty, DataType::Int64 | DataType::Float64);
+            let func = r.pick(AggFunc::ALL);
+            let func = if func == AggFunc::Sum && !sums { AggFunc::Count } else { func };
+            agg(&format!("a{i}"), func, if func == AggFunc::Count && r.chance(50) { None } else { Some(col(c)) })
+        }).collect();
+        let n = Node::Aggregate { keys, aggs, input: joined.into() };
+        let v = validate(n.into_plan(&db), &db).unwrap();
+        let mut stats = Statistics::new(1024);
+        for t in ["t", "u"] { stats.collect(t, db.table(t).unwrap()); }
+        let new = rewrite_eagerly(&v, &db, &stats, id);
+        assert_eq!(v.output_schema(), new.output_schema(), "case {id}");
+        early += u64::from(print(new.plan()).contains("early"));
+        let want = execute(&v, &db, Backend::Reference, Limits::default());
+        for b in [Backend::Reference, Backend::Vectorized(VectorOptions::default().with_threads(2).with_batch(64))] {
+            let got = execute(&new, &db, b, Limits::default());
+            assert!(agree(&want, &got), "case {id}\n{}\nrewritten\n{}\nwant {want:?}\ngot {got:?}", print(v.plan()), print(new.plan()));
+        }
+        failed += u64::from(want.is_err());
+        filled += u64::from(want.is_ok_and(|q| !q.rows.is_empty()));
+    }
+    println!("{cases} groupings, {early} early, {filled} with rows, {failed} raised errors");
+    assert!(filled * 3 > cases && early * 8 > cases);
 }
 
 /// A part that is used two or three times, each time with something else above it.

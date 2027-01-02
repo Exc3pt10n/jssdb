@@ -51,6 +51,7 @@ fn run(plan: &ValidatedPlan, catalog: &dyn Catalog, stats: &Statistics, eager: O
             let mut reducer = Reducer::new(plan, catalog, Estimator::new(stats, tables), eager);
             let root = if reduce {
                 let all = vec![true; node_width(&root)];
+                let root = reducer.group_early(root)?;
                 let root = reducer.reorder(root, &all)?;
                 reducer.node(root)?
             } else {
