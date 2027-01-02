@@ -2,7 +2,8 @@
 # A new version, from the check before to the draft of its release. Used by .github/workflows; see docs/releasing.md.
 #
 #   release.sh notes VERSION             its part of CHANGELOG.md
-#   release.sh tested                    the newest commit of main whose checks have passed
+#   release.sh tested [COMMIT]           the newest commit of main whose checks have passed; or COMMIT, if it may become a
+#                                        version: see there
 #   release.sh begin VERSION             check everything and make an empty draft for the commit that is checked out;
 #                                        prints its number
 #   release.sh add DRAFT FILE NAME       put a file into the draft as NAME; prints its checksum
@@ -11,9 +12,10 @@
 #                                        prints its path, or nothing if no version is published
 #
 # It never publishes anything. A draft can be seen only by people who may write to the repository.
-# Needs gh with GH_TOKEN, and GITHUB_REPOSITORY; `begin` also GITHUB_REF.
+# Needs gh with GH_TOKEN, and GITHUB_REPOSITORY; `begin` and `tested COMMIT` also GITHUB_REF, GITHUB_SHA and all commits.
+# JSSDB_ROOT is the checkout to work on, if not the one this script is in.
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=${JSSDB_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
 
 stop() { echo "release.sh: $*" >&2; exit 1; }
 api() { gh api "repos/$GITHUB_REPOSITORY/$1" "${@:2}"; }
@@ -31,16 +33,40 @@ notes() { # VERSION
   printf '%s\n' "$text"
 }
 
+passed() { # COMMIT
+  local runs
+  runs=$(api "actions/workflows/checks.yml/runs?head_sha=$1&branch=main&event=push&status=success" --jq .total_count) ||
+    stop "GitHub does not say whether the checks of $1 have passed"
+  [[ $runs != 0 ]]
+}
+
 # Not simply the head of main: it moves on while its checks run, and a newer commit replaces one that waits for them.
-tested() {
-  local commit
+#
+# COMMIT is for a version whose number main has left behind. It has to be in the history of main. If the checks did not run
+# for it, they must have passed on main for a commit before it, and since then only notices may have changed: the texts of
+# licenses, what collects them, and the pages in the top folder. So the program is the one that was tested.
+tested() { # [COMMIT]
+  local commit=${1:-} before
+  if [[ -n $commit ]]; then
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || stop "the commit has to be named in full"
+    git -C "$root" merge-base --is-ancestor "$commit" "$GITHUB_SHA" || stop "$commit is not in the history of main"
+    for before in $(git -C "$root" rev-list --first-parent -n 20 "$commit"); do
+      git -C "$root" diff --quiet "$before" "$commit" -- . ':!packaging/lizenzen' ':!packaging/windows/lizenzen.py' \
+        ':(exclude,glob)*.md' || break
+      if passed "$before"; then
+        echo "$commit"
+        return
+      fi
+    done
+    stop "the checks of $commit on main have not passed"
+  fi
   commit=$(api "actions/workflows/checks.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[].head_sha')
   [[ -n $commit ]] || stop "no commit on main has passed the checks"
   echo "$commit"
 }
 
 begin() { # VERSION
-  local version=$1 tag=v$1 own old runs commit
+  local version=$1 tag=v$1 own old commit
   commit=$(git -C "$root" rev-parse HEAD)
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || stop "a version looks like 0.2.0"
   [[ $GITHUB_REF == refs/heads/main ]] || stop "versions are made from main only"
@@ -50,8 +76,7 @@ begin() { # VERSION
   old=$(api "git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")
   [[ -z $old ]] || stop "$version is out already"
   # Both packages are tried again in this run, but the tests of the program are not.
-  runs=$(api "actions/workflows/checks.yml/runs?head_sha=$commit&branch=main&event=push&status=success" --jq .total_count)
-  [[ $runs != 0 ]] || stop "the checks of $commit on main have not passed"
+  tested "$commit" > /dev/null
   # Left over from an attempt before. Published ones stay. By name too: a draft can lose its tag, see `finish`.
   for old in $(api "releases?per_page=100" --jq ".[] | select(.draft and (.tag_name == \"$tag\" or .name == \"JSSDB $version\"
     or .name == \"JSSDB $version (unvollständig)\")) | .id"); do
