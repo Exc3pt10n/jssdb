@@ -52,6 +52,10 @@ turns into a new table. Tell the advisor with `applied`, and collect statistics 
   put into a hash table as a whole. The keys come from a cheap part of the other side, which is computed a second
   time. In plans this is a semi join with a relation whose only column is called `reduced`.
 
+- A grouping above a join whose keys contain those of the join groups one side before the join (`early.rs`): sales are added up per
+  customer before the names of the customers are looked up. Only below inner and left joins without a further condition, for COUNT, MIN,
+  MAX and sums of integers that cannot overflow, whose arguments all come from that side. From 100,000 rows and four rows per group on, by estimate.
+
 The two about semi joins (`reduce.rs`) are chosen by estimated work in rows: a move must save 2% of the join and all below it, a copy 20%,
 and both 50,000 rows. They are not tried if no table has 20,000 rows or one lacks statistics. `rewrite_eagerly` does
 all that is legal, so that the random tests reach them with small tables.
@@ -202,6 +206,8 @@ These choices are made during execution and do not use the optimizer:
 | Pack grouping keys into one integer | Bounds or texts of every key are known and all combinations number at most 2^62. Up to 65,536 texts are merged if they come from several places; plain columns count up to 16,383 rows |
 | Dense grouping | Up to 65,536 combinations, or 262,144 if there are 16 rows for each; on one thread as many as input rows |
 | Scatter by key range | More combinations than that, but at most four per input row |
+| Scatter without a range | More than 32,768 groups in a worker, and fewer than five rows for each |
+| Put a table of groups aside and begin a new one | 32,768 groups of a worker, if at least half of its rows have the key of the row before |
 | Partitions | One per 65,536 rows or combinations, at least 4 per thread, at most 128 |
 | Join by dictionary code | At least 4 probe rows per string of the dictionary, at most 262,144 strings |
 | Dictionary-encode text | At least 16 rows per value, at most 65,536 values, and smaller |

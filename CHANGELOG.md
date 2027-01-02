@@ -55,6 +55,7 @@ Noch in Arbeit.
 - `STDDEV`, `VARIANCE`, `MEDIAN` und Quantile in SQL sind meist 10- bis 40-mal so schnell und brauchen weniger Speicher. `STDDEV` und `VARIANCE` rechnen jetzt genau und runden erst am Ende, die letzte Stelle kann deshalb von früheren Ergebnissen abweichen.
 - Abfragen auf Tabellen, die nicht in den Speicher passen, brauchen bis zu einem Viertel weniger Zeit.
 - Summen und Durchschnitte von Dezimalzahlen mit mehr als 18 Stellen sind in SQL 10- bis 30-mal so schnell, Rechnungen mit ihnen 3- bis 20-mal.
+- Berichte, die Bewegungen je Kunde, Artikel oder Beleg summieren und dann Texte dazu nachschlagen, sind bis zu fünfmal so schnell. Ein einzelner Beleg wird ab der dritten Abfrage in etwa einer Millisekunde gefunden, wenn die Belegnummern mit den Zeilen steigen.
 - `ARG_MAX` und `ARG_MIN` in SQL sind je nach Zahl der Gruppen 2- bis 60-mal so schnell.
 - Ist eine Tabelle in MySQL oder MariaDB gesperrt, endet ein Lauf nach einer Minute mit einer Meldung, statt zu warten.
 
