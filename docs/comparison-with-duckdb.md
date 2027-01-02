@@ -33,7 +33,8 @@ comes from two runs of the whole set; before and after ran in turn on the same m
 - On the PC: in `large` `customer_and_item` 3.1 and 3.5, `top_customers` 2.9, `two_regions` 2.7, `different_documents` 2.4, `star` 2.4 and 2.3, `largest_rows` 2.1 and 2.0; in `changes` `load_parquet` 2.9, `update_a_month` 2.8 and 2.3,
   `totals_as_table` 2.1 and 2.2. `since_a_day` was above it in one run only (2.3, then 1.2).
 - **With little memory JSSDB gains nothing from the 16 threads of the PC.** In `large`, `top_customers` takes 2.8 s there and 0.8 s with 4 threads in the cloud, `different_documents` 3.1 s and 1.9 s, `customer_and_item`
-  0.73 s and 0.36 s. DuckDB is faster on the PC in all three. The cause was not examined. System, compiler and disk differ as well.
+  0.73 s and 0.36 s. DuckDB is faster on the PC in all three. Two causes were found and
+  removed [after this measurement](performance-results.md#many-threads); the PC was not measured again.
 - **The work on speed had this set before its eyes**, so other queries have probably gained less.
 - Some times of JSSDB scatter widely on the PC, such as `last_month` from 1.1 to 37 ms, before and after. The cause is unknown.
 

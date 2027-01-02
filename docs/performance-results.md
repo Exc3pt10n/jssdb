@@ -555,6 +555,31 @@ What helped, with the three sums by region as the example (in the process, 160 m
   21.4 to 8.6 ms, 0.86 times DuckDB's time instead of 2.48.
 - Year and month of dates with AVX2: 216 to 157 ms for the sums by month and article group.
 
+### Many threads
+
+2 January 2027, the same ten queries with 16 threads on a machine of GitHub with Windows and 4 processors, medians of 3 in ms. Before and after ran on the same machine.
+
+| | Before: JSSDB | DuckDB | Ratio | Now: JSSDB | DuckDB | Ratio |
+|---|--:|--:|--:|--:|--:|--:|
+| `by_region` | 224 | 237 | 0.95 | 166 | 233 | 0.71 |
+| `since_a_day` | 9.2 | 6.5 | 1.42 | 8.8 | 6.5 | 1.36 |
+| `two_regions` | 166 | 184 | 0.91 | 113 | 178 | 0.63 |
+| `month_and_group` | 289 | 518 | 0.56 | 273 | 521 | 0.52 |
+| `by_country` | 422 | 1425 | 0.30 | 355 | 1325 | 0.27 |
+| `star` | 165 | 217 | 0.76 | 119 | 217 | 0.55 |
+| `top_customers` | 5960 | 3132 | 1.90 | 1457 | 3178 | 0.46 |
+| `customer_and_item` | 1461 | 985 | 1.48 | 673 | 946 | 0.71 |
+| `largest_rows` | 60 | 61 | 0.98 | 57 | 62 | 0.92 |
+| `different_documents` | 6290 | 4576 | 1.37 | 3147 | 4184 | 0.75 |
+| **Mean** | | | **0.95** | | | **0.63** |
+
+With 4 threads the mean is 0.62 instead of 0.69 there. On Linux it is 0.74 instead of 0.81 with 16 threads, and about the same as before with 4. Two things were slow:
+
+- Each worker had groups of its own, and 16 times those of 2M customers did not fit into 400 MiB. So all rows went to a temporary file. Now the workers
+  [share the groups](execution-engine.md#temporary-files).
+- **Windows lets only one thread at a time read through a file handle.** 512 MiB that the system had in memory, read in blocks of 6 KiB: 184 ms with one thread, 588 ms with
+  four, and 162 ms if each has a handle of its own. In blocks of 1 MiB it was 91, 101 and 60 ms. Linux has no such limit.
+
 ## Averages and float sums of many groups
 
 31 December 2026, a cloud machine with 4 threads. The first three group 10M made-up page views, median of 2 runs, in ms. The last is the query with 2M customers of
