@@ -648,7 +648,7 @@ fn mysql_is_a_source() {
 
     // The driver of MariaDB does not find the key itself if the server is a MySQL.
     let said = app(&["vorschlag", "PROJEKT", "jssdb_test.Auf trag", "--quelle", "erp"]);
-    assert!(!said.contains("keinen Primärschlüssel"), "{said}");
+    assert!(!said.contains("keinen eindeutigen Schlüssel"), "{said}");
     assert!(p.read("tabellen/auf_trag.yaml").contains("schluessel: [auftrags_nr, pos]"));
     let raw = p.read("tabellen/auf_trag_roh.yaml");
     assert!(raw.contains("betrag: {typ: \"dezimal(15,2)\"") && raw.contains("geaendert: {typ: \"zeitpunkt\""), "{raw}");
@@ -683,4 +683,53 @@ fn mysql_is_a_source() {
     app(&["ausfuehren", "PROJEKT"]);
     assert_eq!(p.query("SELECT COUNT(*), COUNT(b), COUNT(t), COUNT(f), COUNT(d), COUNT(z), COUNT(v) FROM viele_roh"), ["3000|2000|2000|2000|2000|2000|2000"]);
     sql("DROP DATABASE jssdb_test");
+}
+
+/// An Oracle that runs already, as `Driver=/PATH/libsqora.so.23.1;DBQ=127.0.0.1:1521/FREEPDB1;UID=erp;PWD=erp`.
+/// Not in the GitHub checks, because whoever uses it has to accept Oracle's license. The user may create
+/// tables and has none of these names.
+#[test]
+fn oracle_is_a_source() {
+    let Ok(all) = std::env::var("JSSDB_ODBC_ORACLE") else {
+        eprintln!("SKIPPED: JSSDB_ODBC_ORACLE does not name an Oracle");
+        return;
+    };
+    let (address, password) = all.split_once(";PWD=").unwrap();
+    let owner = address.split_once("UID=").unwrap().1.to_uppercase();
+    let admin = jssdb_odbc::Connection::new(&all, 15).unwrap();
+    let sql = |text: &str| admin.execute(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    let _ = admin.execute("DROP TABLE \"Jssdb test\"");
+    sql("CREATE TABLE \"Jssdb test\" (\"Nr.\" NUMBER(6) PRIMARY KEY, ja BOOLEAN, betrag NUMBER, name VARCHAR2(20), zeit TIMESTAMP(6) WITH TIME ZONE, \
+         dauer INTERVAL DAY TO SECOND, lang CLOB)");
+    sql("INSERT INTO \"Jssdb test\" VALUES (1, TRUE, 9999999999999999.99, UNISTR('Gr\\00FC\\00DFe \\20AC'), TIMESTAMP '2027-01-01 01:30:00.5 +02:00', \
+         INTERVAL '1 02:03:04' DAY TO SECOND, TO_CLOB('x'))");
+    sql("INSERT INTO \"Jssdb test\" SELECT 1 + LEVEL, MOD(LEVEL, 2) = 0, -0.25, NULL, NULL, NULL, NULL FROM DUAL CONNECT BY LEVEL < 3000");
+    let p = Project::new("oracle");
+    let app = |args: &[&str]| p.run(password, &[&["app"], args].concat()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+    app(&["quelle", "PROJEKT", "erp", &format!("odbc:{address}")]);
+    assert!(app(&["quelle", "PROJEKT", "erp"]).contains(&format!("{owner}.\"Jssdb test\"\n")));
+    // Oracle takes some seconds until it reads a table as of one moment that has just been created.
+    let readable = |p: &Project| (0..20).find_map(|_| match p.run(password, &["app", "vorschlag", "PROJEKT", &format!("{owner}.Jssdb test"), "--quelle", "erp"]) {
+        Err(e) if e.contains("ORA-01466") => {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            None
+        }
+        done => Some(done.unwrap()),
+    }).expect("the table stays unreadable");
+    let said = readable(&p);
+    assert!(!said.contains("keinen eindeutigen Schlüssel"), "{said}");
+    let raw = p.read("tabellen/jssdb_test_roh.yaml");
+    p.write("tabellen/jssdb_test_roh.yaml", &raw.replace("betrag: {typ: \"gleitkomma\"", "betrag: {typ: \"dezimal(18,2)\""));
+    app(&["ausfuehren", "PROJEKT"]);
+    assert_eq!(p.query("SELECT ja, betrag, name, zeit, dauer, lang FROM jssdb_test_roh WHERE nr = 1"),
+        ["true|9999999999999999.99|Grüße €|2026-12-31 23:30:00.5|+01 02:03:04.000000|x"]);
+    assert_eq!(p.query("SELECT COUNT(*), COUNT(ja), SUM(CASE WHEN ja THEN 1 ELSE 0 END) FROM jssdb_test_roh"), ["3000|3000|1500"]);
+    // A key that Oracle does not check is none.
+    sql("ALTER TABLE \"Jssdb test\" MODIFY PRIMARY KEY DISABLE");
+    sql("INSERT INTO \"Jssdb test\" (\"Nr.\") VALUES (1)");
+    let p = Project::new("oracle-key");
+    p.run(password, &["app", "quelle", "PROJEKT", "erp", &format!("odbc:{address}")]).unwrap();
+    let said = readable(&p);
+    assert!(said.contains("keinen eindeutigen Schlüssel"), "{said}");
+    sql("DROP TABLE \"Jssdb test\"");
 }
