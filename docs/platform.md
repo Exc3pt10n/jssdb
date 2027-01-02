@@ -192,7 +192,9 @@ datei: daten/absatz.csv
 trennzeichen: ";"            # default ","
 dezimalzeichen: ","          # default "."
 datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT, which also reads 20270131; also TT/MM/JJJJ, MM/TT/JJJJ, TT-MM-JJJJ; with years of two digits: TT.MM.JJ, TT/MM/JJ, MM/TT/JJ (70 to 99 are 1970 to 1999); months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
-zeichensatz: windows-1252    # default utf-8
+zeichensatz: windows-1252    # default utf-8; UTF-16 is recognized
+summenzeilen: weglassen      # leave out lines with the sum of others; default: load them and warn, see below
+leerzeichen: weglassen       # texts lose spaces around them; default behalten
 falsche_zeilen: aussortieren # default abbrechen
 hoechstens_alt: 26 Stunden    # tell people if it stays unchanged for longer, see below
 felder:
@@ -264,6 +266,20 @@ Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbo
 `vorschlag` takes all sheets that have the columns of the first table, and names those with other columns or without a table. If rows of two sheets are from the same time, it says how many are equal. If all rows that the earlier sheet has in this time stand in the later one too, the new query takes them only from there. Otherwise it asks. Without a column with date, month or year, the sheet becomes a `Merkmal`. `--blatt` takes only one sheet. If a table reads another sheet with the same columns already, the sheet is added there, also when the table reads only the first one so far.
 
 `vorschau` and `ausfuehren` warn if two sheets have at least half of the rows of a common time in common, as long as the query does not mention the field with the sheet. They warn as well if that is so for two tables of one `sicht` with the same `merkmale` and a common `kennzahl`, and name the sums that are counted twice. Name the one table in the `beschreibung` of the other if it is meant to be. `pruefen` does not read data, so it cannot tell.
+
+<a id="untidy-files"></a>
+
+**Untidy files.** What SAP, Excel and people deliver is read if it can mean only one thing. Otherwise the line counts as wrong, or `vorschlag`, `vorschau` and `ausfuehren` say something about it:
+
+- **Lines with sums** such as `Summe`, `Nord Ergebnis`, `*` and `**` of SAP, or a last line with amounts only. With `summenzeilen: weglassen`, which `vorschlag` writes if it finds some, they are not loaded, on any number of levels, and the run says how many. A line counts as a sum only if its numbers are those of the lines above it, so the sums are checked too: if a line that is called just `Summe` does not add up, it is a wrong line, because others may have got lost on the way. Without this key all lines are loaded and the run warns. `summenzeilen: behalten` turns the warning off. Sums that stand above their lines can be left out only if they are of the whole file.
+- **Lists of SAP** with `|` at both ends: lines of dashes, the title and the headings on each further page are skipped, and texts lose the spaces that fill up the columns. In every file a line that only repeats the headings is skipped.
+- **Character sets.** A mark at the beginning of the file counts more than `zeichensatz`: UTF-16, as Excel writes it for "Unicode Text", and UTF-8. A file that is valid UTF-8 is read as such also with `zeichensatz: windows-1252`. Bytes that do not exist in the character set are an error.
+- **Numbers as texts in cells** of a workbook count if they can be read in one way: `1.234,50-`, `12,5`. Whether `1.500` is 1500 or 1.5 is decided by the other texts in the column. If these do not tell, the line is wrong. Texts such as `01.02.2026` count as days.
+- **Formulas without a result**, as some programs write them, are wrong lines. Opening and saving the file in Excel computes them.
+- `00.00.0000` is no day, as `00000000` is. Separators at the end of a line do not matter, and neither does `sep=;` in the first line, if `kopfzeile` names the next one.
+- **Broken texts** are loaded with a warning: errors of Excel such as `#NV`, long numbers shortened to `4,00123E+12`, umlauts such as `Ã¼`, `#####` of narrow columns, and spaces around a text.
+
+Not read: amounts in brackets or with a currency, percent signs, headings in several lines, and UTF-16 without a mark.
 
 **Several files of one kind.** `datei: daten/absatz_*.csv` loads every file whose name fits, each as a delivery, in the order of the names. `*` stands for any text, may occur once and only in the name of the file, and capitals make no difference. A new file only has to be put into the folder. If it comes later than one that sorts behind it, it still counts as the later delivery. A file that was changed after it was loaded is another delivery, as always. `vorschlag` proposes such a pattern for files with a year at the end of the name. If a file only is another delivery of a table that is there, `vorschlag` says so.
 

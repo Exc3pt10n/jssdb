@@ -2,6 +2,9 @@
 //! separator, and old character sets.
 
 use crate::model::{Field, Table, Type};
+use crate::model::SumLines;
+use crate::untidy::{self, Found, Line, Odd, Said, Sums, Verdict};
+use std::collections::BTreeMap;
 use jssdb_types::{DataType, Meaning, Value, decimal, time};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +22,8 @@ pub enum DateFormat {
     DayFirstShort,
     MonthFirstShort,
     Dashes,
+    /// Days of cells in a workbook, and texts such as 01.02.2026 beside them.
+    Cell,
 }
 
 impl DateFormat {
@@ -40,6 +45,7 @@ impl DateFormat {
             DateFormat::DayFirstShort => "TT/MM/JJ",
             DateFormat::MonthFirstShort => "MM/TT/JJ",
             DateFormat::Dashes => "TT-MM-JJJJ",
+            DateFormat::Cell => "TT.MM.JJJJ oder JJJJ-MM-TT",
         }
     }
 
@@ -55,6 +61,9 @@ impl DateFormat {
 
     /// Days since 1970-01-01.
     pub fn parse(self, s: &str) -> Option<i64> {
+        if self == DateFormat::Cell {
+            return DateFormat::Iso.parse(s).or_else(|| DateFormat::German.parse(s));
+        }
         if self == DateFormat::Iso {
             // SAP writes 20270131.
             if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
@@ -107,23 +116,60 @@ impl Default for Format {
     }
 }
 
+/// A text in a cell says nothing about its decimal sign. It counts if it can be read in one way only.
+pub const EITHER: char = '\0';
+
+/// How values are written that come from cells of a workbook.
+pub const CELLS: Format = Format { separator: ',', decimal: EITHER, date: DateFormat::Cell, latin: false };
+
 /// The characters of 0x80 to 0x9f. The five unused bytes are control characters.
 const WINDOWS: [char; 32] = [
     '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“',
     '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
 ];
 
+/// The marks of UTF-16 at the beginning of a file, as Excel writes it for "Unicode Text" and SAP for lists.
+pub fn is_wide(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff])
+}
+
+fn unit(pair: [u8; 2], big: bool) -> u16 {
+    if big { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) }
+}
+
+/// Whether a file is in Windows-1252, if the model says so. One that is UTF-8 all over is UTF-8, whoever says what,
+/// because otherwise all its umlauts would be broken. Only an accident makes other files look like it.
+pub fn is_latin(bytes: &[u8], said: bool) -> bool {
+    said && !is_wide(bytes) && std::str::from_utf8(bytes).is_err()
+}
+
+/// All of a file.
 pub fn decode(bytes: &[u8], latin: bool) -> Result<String, String> {
-    if latin {
-        let char = |b: &u8| match b {
-            0x80..=0x9f => WINDOWS[usize::from(b - 0x80)],
-            b => char::from(*b),
-        };
-        return Ok(bytes.iter().map(char).collect());
+    Decoder::new(is_latin(bytes, latin)).decode(bytes, true)
+}
+
+/// Windows-1252, whatever the bytes are.
+pub fn windows(bytes: &[u8]) -> String {
+    let char = |b: &u8| match b {
+        0x80..=0x9f => WINDOWS[usize::from(b - 0x80)],
+        b => char::from(*b),
+    };
+    bytes.iter().map(char).collect()
+}
+
+/// A part of a file in this character set.
+pub fn decode_part(bytes: &[u8], latin: bool) -> Result<String, String> {
+    if bytes.contains(&0) {
+        return Err(NO_TEXT.into());
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| NOT_UTF8.to_string())?;
-    Ok(text.trim_start_matches('\u{feff}').to_string())
+    if latin {
+        // Nobody writes control characters. Other old character sets have an ü there.
+        if bytes.iter().any(|b| matches!(b, 0x81 | 0x8d | 0x8f | 0x90 | 0x9d)) {
+            return Err(NOT_WINDOWS.into());
+        }
+        return Ok(windows(bytes));
+    }
+    std::str::from_utf8(bytes).map(String::from).map_err(|_| NOT_UTF8.to_string())
 }
 
 /// The bytes of a text in a file. What Windows-1252 cannot write becomes a question mark.
@@ -143,40 +189,91 @@ pub struct Decoder {
     latin: bool,
     /// Whether this is not the beginning.
     begun: bool,
+    /// Whether it is UTF-16, and then whether the larger half of a character stands first.
+    wide: Option<bool>,
     /// The beginning of a character that goes on in the next piece.
     rest: Vec<u8>,
 }
 
 impl Decoder {
+    /// See `is_latin`.
     pub fn new(latin: bool) -> Decoder {
-        Decoder { latin, begun: false, rest: Vec::new() }
+        Decoder { latin, begun: false, wide: None, rest: Vec::new() }
     }
 
     /// `last` says that nothing follows.
     pub fn decode(&mut self, bytes: &[u8], last: bool) -> Result<String, String> {
-        if self.latin {
-            return decode(bytes, true);
+        if self.latin && self.begun {
+            return decode_part(bytes, true);
         }
         self.rest.extend_from_slice(bytes);
+        if !self.begun {
+            if self.rest.len() < 3 && !last {
+                return Ok(String::new());
+            }
+            self.begun = true;
+            if is_wide(&self.rest) {
+                self.wide = Some(self.rest[0] == 0xfe);
+                self.rest.drain(..2);
+            } else if self.rest.starts_with("\u{feff}".as_bytes()) {
+                self.rest.drain(..3);
+            }
+        }
+        if let Some(big) = self.wide {
+            let mut units: Vec<u16> = self.rest.as_chunks().0.iter().map(|p| unit(*p, big)).collect();
+            if !last && units.last().is_some_and(|u| (0xd800..0xdc00).contains(u)) {
+                units.pop();
+            }
+            if last && self.rest.len() % 2 > 0 {
+                return Err(CUT.into());
+            }
+            self.rest.drain(..units.len() * 2);
+            return String::from_utf16(&units).map_err(|_| CUT.into());
+        }
         let cut = match std::str::from_utf8(&self.rest) {
-            Err(e) if !last && e.error_len().is_none() => e.valid_up_to(),
+            Err(e) if !self.latin && !last && e.error_len().is_none() => e.valid_up_to(),
             _ => self.rest.len(),
         };
         let rest = self.rest.split_off(cut);
         let all = std::mem::replace(&mut self.rest, rest);
-        let text = if self.begun { String::from_utf8(all).map_err(|_| NOT_UTF8.to_string()) } else { decode(&all, false) };
-        self.begun |= cut > 0;
-        text
+        decode_part(&all, self.latin)
     }
 }
 
 const NOT_UTF8: &str = "die Datei ist kein UTF-8, vielleicht hilft zeichensatz: windows-1252";
+const NOT_WINDOWS: &str = "in der Datei stehen Zeichen, die es in windows-1252 nicht gibt. Vermutlich kommt sie aus einem alten Programm (DOS, Zeichensatz 850), und Umlaute kämen falsch an. \
+                           Speichere sie als CSV UTF-8";
+const NO_TEXT: &str = "die Datei hat Bytes, die es in Text nicht gibt. Sie ist beschädigt, in UTF-16 ohne Kennzeichen geschrieben oder gar keine CSV-Datei. Speichere sie als CSV UTF-8";
+const CUT: &str = "die Datei ist in UTF-16 geschrieben, aber mitten in einem Zeichen zu Ende oder beschädigt";
 
 /// One line of the file, which may contain line breaks within quotes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub line: usize,
     pub values: Vec<String>,
+    /// What there is to know about cells of a workbook.
+    pub notes: Vec<(usize, Note)>,
+}
+
+impl Record {
+    pub fn new(line: usize, values: Vec<String>) -> Record {
+        Record { line, values, notes: Vec::new() }
+    }
+
+    pub fn note(&self, column: usize) -> Option<Note> {
+        self.notes.iter().find(|n| n.0 == column).map(|n| n.1)
+    }
+}
+
+/// What the text of a cell does not tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// A text such as 1.234, and how other texts in the column say it is meant.
+    Decimal(char),
+    /// Nothing says it.
+    Unclear,
+    /// A formula without a result.
+    Uncomputed,
 }
 
 /// Split into records. Lines without any content are left out.
@@ -243,7 +340,9 @@ impl Splitter {
         self.long = 0;
         let width = self.values.len();
         let values = std::mem::replace(&mut self.values, Vec::with_capacity(width));
-        if values.iter().any(|v| !v.is_empty()) { each(Record { line: self.start, values }) } else { Ok(()) }
+        // Programs for DOS end a file with this character.
+        let is_empty = values.iter().all(String::is_empty) || values == ["\u{1a}"];
+        if is_empty { Ok(()) } else { each(Record::new(self.start, values)) }
     }
 
     /// Whether `next` is done, too.
@@ -267,8 +366,10 @@ impl Splitter {
             }
             c if self.quoted => self.value.push(c),
             '"' if self.value.is_empty() => self.quoted = true,
-            '\r' if next == Some('\n') => {}
-            '\n' => {
+            '\r' if matches!(next, Some('\n' | '\r')) => {}
+            // Excel for the Mac ends lines only with this one.
+            '\n' | '\r' => {
+                self.line += usize::from(c == '\r');
                 self.end(each)?;
                 self.start = self.line;
             }
@@ -287,6 +388,15 @@ impl Splitter {
 /// A number with `.` as decimal point and without separators of thousands. The minus may stand behind it, as SAP
 /// writes it, and thousands may also be separated by spaces or apostrophes.
 pub fn plain_number(s: &str, decimal: char) -> Option<String> {
+    if decimal == EITHER {
+        // Cells with numbers have a point and nothing else.
+        let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+        let is_plain = |s: &str| s.strip_prefix('-').unwrap_or(s).split_once('.').is_some_and(|(w, p)| digits(w) && digits(p));
+        return match (plain_number(s, ','), plain_number(s, '.')) {
+            (Some(a), Some(b)) => (a == b || is_plain(s)).then_some(b),
+            (a, b) => a.or(b),
+        };
+    }
     let group = if decimal == ',' { '.' } else { ',' };
     let (sign, digits) = match s.strip_prefix(['-', '\u{2212}']).or_else(|| s.strip_suffix('-')) {
         Some(d) => ("-", d),
@@ -313,8 +423,9 @@ pub fn value(s: &str, ty: Type, format: &Format) -> Option<Value> {
         return Some(Value::Null);
     }
     let t = s.trim();
-    // No day in SAP.
-    if ty.meaning == Meaning::Date && t == "00000000" {
+    // No day in SAP, as it is stored and as it is shown.
+    let no_day = || t.bytes().all(|b| matches!(b, b'0' | b'.' | b'-' | b'/' | b':' | b' ' | b'T')) && t.bytes().filter(|b| *b == b'0').count() >= if t.contains(['.', '-', '/']) { 6 } else { 8 };
+    if matches!(ty.meaning, Meaning::Date | Meaning::Timestamp) && t.starts_with('0') && no_day() {
         return Some(Value::Null);
     }
     Some(match (ty.ty, ty.meaning) {
@@ -372,6 +483,7 @@ impl std::fmt::Display for Bad {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.column.is_empty() {
             true => write!(f, "Zeile {}: {}", self.line, self.reason),
+            false if self.value.is_empty() => write!(f, "Zeile {}, Spalte \"{}\": {}", self.line, self.column, self.reason),
             false => write!(f, "Zeile {}, Spalte \"{}\": '{}' {}", self.line, self.column, self.value, self.reason),
         }
     }
@@ -394,9 +506,51 @@ pub struct Reading<'a> {
     format: Format,
     places: Vec<Place>,
     turned: Vec<(usize, &'a str, Value)>,
-    width: usize,
+    head: Record,
+    /// Whether texts lose spaces around them.
+    trims: bool,
+    is_list: bool,
+    /// The columns with numbers, those with texts and days, and the lines with their sums.
+    numbers: Vec<(usize, Type)>,
+    traits: Vec<usize>,
+    sums: Sums,
+    /// Odd texts by column: how many there are, and the first one.
+    odd: BTreeMap<(Odd, usize), (usize, usize, String)>,
+    /// Sums that are not loaded, or that count although they should perhaps not.
+    left_out: Vec<Found>,
+    kept: Vec<Found>,
     /// Lines that do not fit.
     pub bad: Vec<Bad>,
+}
+
+/// What there is to say about a file after all lines.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub bad: Vec<Bad>,
+    pub warnings: Vec<String>,
+    /// Lines with sums that were not loaded.
+    pub left_out: Vec<usize>,
+    /// Lines with sums that were loaded.
+    pub kept: Vec<Found>,
+}
+
+/// Whether texts of this file lose the spaces around them.
+pub fn trims(t: &Table, head: &Record, format: &Format) -> bool {
+    t.trims || untidy::is_list(head, format.separator)
+}
+
+/// What to say about lines with sums that count.
+pub fn says_sums(all: &[Found]) -> String {
+    let (are, count) = if all.len() == 1 { ("ist", "zählt") } else { ("sind", "zählen") };
+    format!("{} {are} wohl die Summe anderer Zeilen und {count} mit, dann ist alles doppelt. Mit 'summenzeilen: weglassen' in der Tabelle bleiben solche Zeilen weg, \
+             mit 'summenzeilen: behalten' kommt dieser Hinweis nicht mehr", lines(all))
+}
+
+pub fn lines(all: &[Found]) -> String {
+    const MOST: usize = 5;
+    let some: Vec<String> = all.iter().take(MOST).map(|f| f.label.as_ref().map_or(f.line.to_string(), |l| format!("{} (\"{}\")", f.line, short(l)))).collect();
+    let more = if all.len() > MOST { format!(" und {} weitere", all.len() - MOST) } else { String::new() };
+    format!("{} {}{more}", if all.len() == 1 { "Zeile" } else { "Zeilen" }, some.join(", "))
 }
 
 impl<'a> Reading<'a> {
@@ -432,53 +586,171 @@ impl<'a> Reading<'a> {
             Some(turn) => turn.columns.iter().map(|(heading, v)| Ok((column(heading)?, heading.as_str(), v.clone()))).collect::<Result<Vec<_>, String>>()?,
             None => vec![(0, "", Value::Null)],
         };
-        Ok(Reading { t, format: *format, places, turned, width: head.values.len(), bad: Vec::new() })
+        let mut numbers: Vec<(usize, Type)> = Vec::new();
+        let mut traits = Vec::new();
+        for (f, p) in t.fields.iter().zip(&places) {
+            match p {
+                Place::Column(i) if f.ty.is_number() => numbers.push((*i, f.ty)),
+                Place::Column(i) if f.heading != crate::source::SHEET => traits.push(*i),
+                Place::Cell if f.ty.is_number() => numbers.extend(turned.iter().map(|c| (c.0, f.ty))),
+                _ => {}
+            }
+        }
+        Ok(Reading {
+            t, format: *format, places, turned, sums: Sums::new(numbers.len()), numbers, traits, head: head.clone(), trims: trims(t, head, format),
+            is_list: untidy::is_list(head, format.separator), odd: BTreeMap::new(), left_out: Vec::new(), kept: Vec::new(), bad: Vec::new(),
+        })
     }
 
-    pub fn line(&mut self, r: Record, each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(), String> {
-        let (t, format, bad) = (self.t, &self.format, &mut self.bad);
-        // Each sheet counts its lines anew.
-        let place = || r.values.last().filter(|_| !t.part.more.is_empty()).map_or(String::new(), |s| format!(" (Blatt '{s}')"));
-        if r.values.len() != self.width {
-            let reason = format!("{} Werte statt {}{}", r.values.len(), self.width, place());
-            return keep(bad, Bad { line: r.line, column: String::new(), value: String::new(), reason });
+    pub fn line(&mut self, mut r: Record, each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(), String> {
+        let (t, format) = (self.t, &self.format);
+        // A list has its title on each page.
+        if untidy::is_rule(&r) || self.is_list && r.values.len() == 1 || untidy::is_head(&r, &self.head) {
+            return Ok(());
         }
+        // Each sheet counts its lines anew.
+        let sheet = r.values.last().filter(|_| !t.part.more.is_empty()).map_or(String::new(), |s| format!(" (Blatt '{s}')"));
+        if r.values.len() != self.head.values.len() {
+            let reason = format!("{} Werte statt {}{}", r.values.len(), self.head.values.len(), sheet);
+            if !untidy::fit(&mut r, &self.head) {
+                return keep(&mut self.bad, Bad { line: r.line, column: String::new(), value: String::new(), reason });
+            }
+        }
+        if self.trims {
+            r.values.iter_mut().filter(|v| v.trim().len() < v.len()).for_each(|v| *v = v.trim().into());
+        }
+        let said = if t.sums == SumLines::Keep { None } else { r.values.iter().find_map(|v| Some((Said::of(v)?, v.as_str()))) };
+        // Where a sum says what it is, there need not be a number.
+        let unread = |i: usize| said.is_some_and(|(_, v)| v == r.values[i]);
+        let wrong = |f: &Field, i: usize, heading: &str| {
+            let reason = match r.note(i) {
+                Some(Note::Uncomputed) => "hier steht eine Formel, deren Ergebnis nicht in der Datei steht. Öffne sie in Excel und speichere sie".into(),
+                Some(Note::Unclear) => "steht dort als Text und kann zwei Zahlen bedeuten, weil nichts sagt, ob Punkt oder Komma das Dezimalzeichen ist. Mach in Excel eine Zahl daraus".into(),
+                _ => format!("ist kein Wert vom Typ {}", f.ty.name()),
+            };
+            Bad { line: r.line, column: heading.into(), value: short(&r.values[i]), reason: reason + &sheet }
+        };
         let read = |f: &Field, i: usize, heading: &str| {
-            let v = &r.values[i];
-            value(v, f.ty, format).ok_or_else(|| {
-                let reason = format!("ist kein Wert vom Typ {}{}", f.ty.name(), place());
-                Bad { line: r.line, column: heading.into(), value: short(v), reason }
-            })
+            let of = |format: &Format| value(&r.values[i], f.ty, format).ok_or_else(|| wrong(f, i, heading));
+            match r.note(i).filter(|_| !r.notes.is_empty()) {
+                Some(Note::Uncomputed) => Err(wrong(f, i, heading)),
+                Some(Note::Unclear) if f.ty.is_number() => Err(wrong(f, i, heading)),
+                Some(Note::Decimal(decimal)) => of(&Format { decimal, ..*format }),
+                _ => of(format),
+            }
         };
         // What all rows of this line share is read, and found to be wrong, only once.
+        let mut failed = None;
         let shared = |(f, p): (&Field, &Place)| match p {
-            Place::Column(i) => read(f, *i, &f.heading),
+            Place::Column(i) => read(f, *i, &f.heading).or_else(|b| {
+                if !unread(*i) {
+                    return Err(b);
+                }
+                failed = Some(b);
+                Ok(Value::Null)
+            }),
             Place::Fixed(v) => Ok(v.clone()),
             Place::Meaning | Place::Cell => Ok(Value::Null),
         };
         let shared: Vec<Value> = match t.fields.iter().zip(&self.places).map(shared).collect() {
             Ok(row) => row,
-            Err(b) => return keep(bad, b),
+            Err(b) => return keep(&mut self.bad, b),
         };
-        for (i, heading, meaning) in &self.turned {
+        let cell = self.places.iter().position(|p| matches!(p, Place::Cell));
+        let cells: Vec<Result<Value, Bad>> = match cell {
+            Some(c) => self.turned.iter().map(|(i, heading, _)| read(&t.fields[c], *i, heading)).collect(),
+            None => Vec::new(),
+        };
+
+        if t.sums != SumLines::Keep && !self.numbers.is_empty() {
+            let numbers = self.places.iter().zip(&t.fields).enumerate().flat_map(|(n, (p, f))| {
+                let values: Vec<Option<&Value>> = match p {
+                    Place::Column(_) if f.ty.is_number() => vec![Some(&shared[n])],
+                    Place::Cell if f.ty.is_number() => cells.iter().map(|c| c.as_ref().ok()).collect(),
+                    _ => Vec::new(),
+                };
+                values.into_iter().map(|v| untidy::units(v?, f.ty.meaning))
+            });
+            let empty = self.traits.iter().filter(|i| r.values[**i].trim().is_empty()).count();
+            let line = Line { line: r.line, said, numbers: numbers.collect(), traits: self.traits.len(), empty };
+            let verdict = self.sums.look(&line);
+            let found = || Found { line: r.line, label: said.map(|s| s.1.trim().into()) };
+            match (verdict, t.sums) {
+                (Verdict::Sum, SumLines::LeaveOut) => {
+                    self.left_out.push(found());
+                    return Ok(());
+                }
+                // What is said about it waits for the end.
+                (Verdict::Claims, SumLines::LeaveOut) => return Ok(()),
+                (Verdict::Sum, _) if failed.is_none() => self.kept.push(found()),
+                _ => {}
+            }
+        }
+        if let Some(b) = failed {
+            return keep(&mut self.bad, b);
+        }
+        for (i, (f, p)) in t.fields.iter().zip(&self.places).enumerate() {
+            if let (DataType::Utf8, Place::Column(at)) = (f.ty.ty, p)
+                && let Some(odd) = Odd::of(&r.values[*at])
+            {
+                self.odd.entry((odd, i)).or_insert_with(|| (0, r.line, short(&r.values[*at]))).0 += 1;
+            }
+        }
+        if cell.is_none() {
+            return each(shared);
+        }
+        for ((_, _, meaning), v) in self.turned.iter().zip(cells) {
+            let v = match v {
+                Ok(v) => v,
+                Err(b) => {
+                    keep(&mut self.bad, b)?;
+                    continue;
+                }
+            };
             let mut row = shared.clone();
-            let mut wrong = None;
-            for (v, (f, p)) in row.iter_mut().zip(t.fields.iter().zip(&self.places)) {
+            for (to, p) in row.iter_mut().zip(&self.places) {
                 match p {
-                    Place::Meaning => *v = meaning.clone(),
-                    Place::Cell => match read(f, *i, heading) {
-                        Ok(cell) => *v = cell,
-                        Err(b) => wrong = Some(b),
-                    },
+                    Place::Meaning => *to = meaning.clone(),
+                    Place::Cell => *to = v.clone(),
                     _ => {}
                 }
             }
-            match wrong {
-                None => each(row)?,
-                Some(b) => keep(bad, b)?,
-            }
+            each(row)?;
         }
         Ok(())
+    }
+
+    /// After the last line.
+    pub fn finish(mut self) -> Result<Outcome, String> {
+        let mut warnings = Vec::new();
+        let (sums, others) = self.sums.finish();
+        let leave_out = self.t.sums == SumLines::LeaveOut;
+        let bad = |f: Found, reason: &str| Bad { line: f.line, column: String::new(), value: String::new(), reason: format!("sie heißt \"{}\", {reason}", short(&f.label.unwrap_or_default())) };
+        for (f, exact) in sums {
+            if leave_out && exact {
+                self.left_out.push(f);
+            } else if leave_out {
+                keep(&mut self.bad, bad(f, "und ist die Summe der Zeilen darunter. Weglassen kann JSSDB so eine Zeile nur, wenn sie unter den anderen steht. Lösche sie in der Datei"))?;
+            } else {
+                self.kept.push(f);
+            }
+        }
+        for (f, is_last) in others {
+            if leave_out && !self.bad.is_empty() {
+                // Without these lines nobody can tell.
+                self.left_out.push(f);
+            } else if leave_out {
+                keep(&mut self.bad, bad(f, "ist aber nicht die Summe der anderen Zeilen. Fehlen welche, oder ist es keine Summe? Dann gehört 'summenzeilen: behalten' in die Tabelle"))?;
+            } else if is_last {
+                self.kept.push(f);
+            }
+        }
+        self.kept.sort_by_key(|f| f.line);
+        for ((odd, field), (count, line, first)) in self.odd {
+            let more = if count > 1 { format!(" und in {} weiteren", count - 1) } else { String::new() };
+            warnings.push(odd.says(&self.t.fields[field].heading, &format!("\"{first}\" in Zeile {line}{more}")));
+        }
+        Ok(Outcome { bad: self.bad, warnings, left_out: self.left_out.iter().map(|f| f.line).collect(), kept: self.kept })
     }
 }
 
@@ -561,7 +833,7 @@ mod tests {
             }
         }
         assert!(Decoder::new(false).decode(b"a\xc3", true).is_err());
-        assert!(Decoder::new(false).decode(b"\xffa", false).is_err());
+        assert!(Decoder::new(false).decode(b"\xffab", false).is_err());
     }
 
     #[test]

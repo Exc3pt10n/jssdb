@@ -44,6 +44,17 @@ Drei Dinge ersparen dir später Arbeit:
 - **Dieselben Nummern.** `W01` in der einen und `01` in der anderen Datei sind für JSSDB zwei Wohnungen.
 - **Das Jahr im Namen.** Kommt `Mieten_2027.csv` dazu, lädt der nächste Lauf nur diese Datei.
 
+### Wenn Dateien unsauber sind
+
+Listen aus SAP und Excel musst du vorher nicht aufräumen. JSSDB liest, was eindeutig ist, und meldet den Rest, statt zu raten:
+
+- **Das liest JSSDB selbst:** Beträge wie `100,00-`, leere Daten wie `00.00.0000`, SAP-Listen mit `|`, Strichen und Überschriften auf jeder Seite, Titel über der Tabelle, Umlaute aus Windows und Dateien in „Unicode Text“.
+- **Summenzeilen** wie „Summe“, „Nord Ergebnis“ oder `**` lässt JSSDB weg, sobald `summenzeilen: weglassen` in der Tabelle steht. `vorschlag` schreibt das selbst hinein. JSSDB rechnet sie nach: Stimmt eine „Summe“ nicht, fehlen vielleicht Zeilen, und der Lauf bricht ab.
+- **Das meldet JSSDB:** Zahlen, die als Text in der Zelle stehen und zweierlei bedeuten können (`1.500`), Formeln ohne Ergebnis, Zeilen mit zu vielen oder zu wenigen Werten, `#NV`, zerstörte Umlaute und lange Nummern, die Excel zu `4,00123E+12` gekürzt hat.
+- **Das musst du selbst ändern:** Überschriften in mehreren Zeilen, Beträge in Klammern und Beträge mit `€` oder `%` in derselben Zelle.
+
+Kommt so etwas erst in einer späteren Datei vor, sagt es der Lauf mit `Achtung`, oder er bricht ab und lädt nichts.
+
 ## Aufnehmen, das Wichtigste zuerst
 
 Beginne mit der Datei, in der etwas geschieht: Mieten, Aufträge, Buchungen. Danach kommen die Listen, die sie beschreiben. In dieser Reihenfolge hängt JSSDB die Listen von selbst an. Andersherum geht es auch: Eine Liste, die nur Namen, Gruppen oder Größen enthält, wartet dann ohne eigenen Bericht, bis etwas dazukommt, das sie beschreibt.

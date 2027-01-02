@@ -118,6 +118,10 @@ felder:
 - Ein Strom wird nie neu gelesen. Deshalb darf eine Spalte dazukommen, aber keine wegfallen oder ihren Typ ändern. Sonst braucht die Tabelle einen neuen Namen.
 - `alle_sekunden: 5` in `zeitplan.yaml` holt neue Nachrichten laufend. MQTT: Nur mit QoS 2 kommt jede genau einmal; mit QoS 1 kann nach einer Unterbrechung eine doppelt kommen. Sag das dem Nutzer, wenn gezählt oder addiert wird.
 
+## Unsaubere Dateien aus SAP und Excel
+
+In Tabellen mit `datei` gehen außerdem `summenzeilen: weglassen` (Zeilen wie `Summe`, `Nord Ergebnis` oder `**` werden nachgerechnet und nicht geladen; `behalten` schaltet nur den Hinweis ab) und `leerzeichen: weglassen` (Leerzeichen am Rand von Texten). `vorschlag` schreibt beides selbst, wenn es nötig ist. Filtere Summenzeilen nicht im SQL. Meldet ein Lauf, dass eine Summe nicht stimmt, frag den Nutzer, ob in der Datei Zeilen fehlen, und schalte die Prüfung nicht ab.
+
 ## Änderungen aus SAP
 
 **Über einen OData-Dienst** (SAP Gateway, ODP): `entitaet` statt `thema`, sonst wie oben. Beginne mit `jssdb app vorschlag . AttrOf0CUSTOMER --quelle sap`. Der Vorschlag wertet `ODQ_CHANGEMODE` und `ODQ_ENTITYCNTR` schon aus. Der erste Lauf liest alles, jeder weitere nur Änderungen, aber nicht mit `alle_sekunden`. Kennt SAP den Merker nicht mehr, liest `jssdb app ausfuehren . --tabelle NAME_roh` neu.

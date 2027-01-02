@@ -50,7 +50,7 @@ impl Delivered {
     }
 
     /// Pass the rows on, and say how many there were and which lines do not fit.
-    fn read(&self, t: &Table, room: Room, each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(usize, Vec<csv::Bad>), String> {
+    fn read(&self, t: &Table, room: Room, each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(usize, csv::Outcome), String> {
         let from = &self.file.name;
         let at = self.at.as_ref().ok_or_else(|| format!("{from}: nicht geholt"))?;
         let mut reading: Option<csv::Reading> = None;
@@ -74,7 +74,7 @@ impl Delivered {
             return Err(format!("{from}: die Datei wurde geändert, während sie gelesen wurde"));
         }
         let reading = reading.ok_or_else(|| format!("{from}: die Datei ist leer"))?;
-        Ok((rows, reading.bad))
+        Ok((rows, reading.finish().map_err(|e| format!("{from}: {e}"))?))
     }
 }
 
@@ -265,17 +265,17 @@ impl<'a> Depot<'a> {
     }
 
     /// See `Delivered::read`. Afterwards a file that was fetched is gone.
-    pub fn read(&mut self, t: &Table, d: &mut Delivered, room: Room, each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(usize, Vec<csv::Bad>), String> {
+    pub fn read(&mut self, t: &Table, d: &mut Delivered, room: Room, each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(usize, csv::Outcome), String> {
         if let (Depot::Cloud(a), None) = (&mut *self, &d.at) {
             a.fetch(t, d)?;
         }
-        let (rows, bad) = d.read(t, room, each)?;
+        let (rows, said) = d.read(t, room, each)?;
         if let Depot::Cloud(a) = self {
-            d.is_empty = rows == 0 && bad.is_empty();
+            d.is_empty = rows == 0 && said.bad.is_empty();
             a.remember(t, d);
             d.at = None;
         }
-        Ok((rows, bad))
+        Ok((rows, said))
     }
 
     /// What to remember until the next run.

@@ -180,7 +180,7 @@ fn names_under_the_heading_of_a_text_key_are_translated() {
 fn names_that_are_nearly_equal_are_only_asked_for() {
     let h = Hire::new("ganzzahl", ["101", "102", "103", "104", "105"]);
     let said = h.suggest("daten/fahrten.csv", "Anleger,Datum,Boote\nNORDUFER,2027-05-01,4\nSchilf-Bucht,2027-05-01,2\nalte  werft ,2027-05-02,1\nNordufer West,2027-05-02,3\nNordufer 2,2027-05-02,5\nMOLE,2027-05-03,6\n");
-    has(&said, &["etwas anders geschrieben", "\"NORDUFER\" und \"Nordufer\"", "\"Nordufer West\" und \"Nordufer\"", "\"alte  werft \" und \"Alte Werft\"", "Ich habe sie nicht gleichgesetzt"]);
+    has(&said, &["etwas anders geschrieben", "\"NORDUFER\" und \"Nordufer\"", "\"Nordufer West\" und \"Nordufer\"", "\"alte  werft\" und \"Alte Werft\"", "Ich habe sie nicht gleichgesetzt"]);
     assert!(!said.contains("\"Nordufer 2\""), "{said}");
     has(&h.ok(&["ausfuehren"]), &["fahrten: 6 Zeilen (neu)", "Regel 'steg_bekannt': 6 Zeilen"]);
     // What the question offers works as it stands there.

@@ -13,6 +13,7 @@ Noch in Arbeit.
 
 **Neu**
 
+- **Unsaubere Dateien aus SAP und Excel:** `vorschlag` findet die Überschriften unter einem Titel, liest SAP-Listen mit `|` und Strichen, „Unicode Text“ aus Excel und Zahlen, die als Text in der Zelle stehen. `summenzeilen: weglassen` lässt Summen und Zwischensummen weg und rechnet sie nach, so fällt auf, wenn in einer Datei Zeilen fehlen. Ohne diese Angabe warnt der Lauf vor ihnen. `leerzeichen: weglassen` entfernt Leerzeichen am Rand. Auf `#NV`, zerstörte Umlaute und gekürzte Nummern wie `4,00123E+12` weist jeder Lauf hin. [Mehr dazu](docs/handbuch/eigenes-projekt.md#wenn-dateien-unsauber-sind)
 - **Prognose** in Planungen nach Monaten oder Quartalen: Mit `prognose: ja` im Modell schlägt JSSDB Werte aus dem bisherigen Verlauf vor, mit einer unteren und oberen Grenze. Jedes Verfahren muss an bekannten Monaten besser sein als der Vorjahreswert, sonst gilt dieser. Ein angefangener letzter Monat zählt nicht mit. Ein Klick übernimmt die Prognose in die Planung, dort lässt sie sich anpassen oder zurücknehmen.
 - Auffällige Ist-Werte stehen daneben, und ein Lauf weist darauf hin, wenn im letzten ganzen Monat neue dazukommen. Beides auch mit `jssdb app prognose`.
 - Dateien aus der Cloud: CSV, Excel und Parquet aus Amazon S3, aus Speichern mit demselben Protokoll und aus Azure Blob Storage, auch mit Mustern wie `lager/jahr=*/monat=*/*.parquet`. Jeder Lauf holt nur neue und geänderte Dateien. Ausprobiert mit Nachbauten auf dem eigenen Rechner, noch nicht mit einem echten Azure-Konto oder einem privaten Bucket bei Amazon.
@@ -74,11 +75,13 @@ Noch in Arbeit.
 
 **Behoben**
 
+- **Unsaubere Dateien kamen ohne Meldung falsch an.** Das betraf Zwischensummen und Summenzeilen (zählten doppelt), Zahlen als Text in Excel (`1,234` wurde 1234), Excel-Formeln ohne gespeichertes Ergebnis (fehlten), SAP-Listen mit Titel (wurden eine einzige Spalte) und Dateien in UTF-8, deren Modell `windows-1252` sagt (zerstörte Umlaute). Jetzt liest JSSDB sie richtig oder meldet sie.
+- **Dateien, die bisher luden, können deshalb anders laden oder abgewiesen werden:** Zahlen als Text in Excel, die zweierlei bedeuten können, Formeln ohne Ergebnis und Bytes, die es in `windows-1252` nicht gibt, sind jetzt Fehler. Zeilen, die nur die Überschriften wiederholen oder nur aus Strichen bestehen, kommen nicht mehr in die Rohdaten, und `00.00.0000` wird ein leeres Datum. Schon geladene Lieferungen ändern sich nicht, solange das Modell bleibt. Wer solche Dateien hat, liest sie mit `jssdb app ausfuehren PROJEKT --neu` noch einmal.
 - **Mit Komma als Dezimalzeichen wurde `0.750` als 750 gelesen**, in Dateien und im Planungsformular. Jetzt ist es ein falscher Wert und wird gemeldet. Ob das in euren Daten vorkam, zeigen zu große Werte in Spalten, deren Datei einen Punkt als Dezimalzeichen hat. Berichtigt werden sie mit einer richtigen Lieferung.
 - `vorschlag` fragt bei jeder Spalte nach, deren Zahlen sich auf zwei Arten lesen lassen, und nennt Spalten mit dem anderen Dezimalzeichen.
 - `vorschlag` bei Monaten nebeneinander: Eine Spalte mit deren Summe zählte in jedem Monat mit. Sie bleibt jetzt weg. Andere Zahlen daneben, etwa ein Budget, zählen über die Monate nur einmal. Bestehende Modelle ändern sich nicht: Seht nach, ob dort eine solche Spalte summiert wird.
 - `vorschlag` und Lieferungen verstehen Beträge wie `100,00-` aus SAP, `+1,5`, `1 000,50` und `1'000.50` und Daten wie `01.02.26` und `01-02-2026`. Bisher wurden solche Spalten ohne Hinweis Text.
-- `vorschlag` lässt eine letzte Zeile „Summe“ oder „Gesamt“ weg, die sonst alles doppelt zählte. Es fragt nach bei Spalten, die nur fast aus Zahlen oder Daten bestehen, bei Überschriften in mehreren Zeilen und bei verbundenen Zellen.
+- `vorschlag` fragt nach bei Spalten, die nur fast aus Zahlen oder Daten bestehen, bei Überschriften in mehreren Zeilen und bei verbundenen Zellen.
 - Zeitangaben wie `20261231120000` aus OData, Kafka und MQTT wurden zum Jahr 2612.
 - `--neu` wurde bei Tabellen mit `neu_ab` abgelehnt, wenn die Quelle alte Zeilen gelöscht hat. Dürfen sie auch hier weg, geht jetzt `--tabelle NAME --verwerfen`.
 - Fehlt in der Datenbank, bis wohin ein Strom gelesen ist, bricht der Lauf ab, statt alles doppelt zu laden.

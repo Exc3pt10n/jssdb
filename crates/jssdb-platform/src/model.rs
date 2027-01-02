@@ -279,6 +279,10 @@ pub struct Table {
     pub attributes: Vec<(String, usize)>,
     /// `Rohdaten` from files: every delivery has everything, so the last one replaces those before it.
     pub whole: bool,
+    /// `Rohdaten` from files: what becomes of lines with the sum of others.
+    pub sums: SumLines,
+    /// `Rohdaten` from files: texts lose spaces around them.
+    pub trims: bool,
     /// `Rohdaten`: rows with wrong values are set aside instead of stopping the run.
     pub sort_out: bool,
     /// Without a change for longer than this its data are too old.
@@ -293,6 +297,17 @@ pub struct Table {
     pub order: Option<(String, usize)>,
     /// `Bestand`: the column of the query that says that a key is gone.
     pub deleted: Option<(String, usize)>,
+}
+
+/// What becomes of lines in files that have the sum of others.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SumLines {
+    /// They are loaded, and the run says so.
+    #[default]
+    Warn,
+    LeaveOut,
+    /// Somebody knows that they are none.
+    Keep,
 }
 
 /// The columns with the first and the last day on which a row counts. No last day means forever.
@@ -2278,6 +2293,8 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         key: Vec::new(),
         attributes: Vec::new(),
         whole: false,
+        sums: SumLines::Warn,
+        trims: false,
         sort_out: false,
         max_age: None,
         rules: Vec::new(),
@@ -2300,7 +2317,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         } else if from_database {
             r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "aenderungen_von", "neu_ab", "ueberlappung", "felder", "falsche_zeilen", "hoechstens_alt"]);
         } else {
-            r.only(&["tabelle", "beschreibung", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung", "hoechstens_alt"]);
+            r.only(&["tabelle", "beschreibung", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung", "summenzeilen", "leerzeichen", "hoechstens_alt"]);
         }
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
@@ -2316,6 +2333,8 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         dates.push(("JJJJMMTT", crate::csv::DateFormat::Iso));
         t.format.date = r.one_of("datumsformat", &dates).unwrap_or(t.format.date);
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
+        t.sums = r.one_of("summenzeilen", &[("weglassen", SumLines::LeaveOut), ("behalten", SumLines::Keep)]).unwrap_or_default();
+        t.trims = r.one_of("leerzeichen", &[("behalten", false), ("weglassen", true)]).unwrap_or(false);
         t.whole = r.one_of("lieferung", &[("ergaenzend", false), ("vollstaendig", true)]).unwrap_or(false);
         if let Some((text, line)) = r.text("hoechstens_alt") {
             t.max_age = MaxAge::read(text);
