@@ -1,5 +1,5 @@
 <!-- Geschrieben von "jssdb app anleitung". Dieser Befehl ersetzt die Datei. -->
-# Rohdaten aus einer Datenbank, einem Strom oder einem SAP-Dienst
+# Rohdaten aus einer Datenbank, InfluxDB, einem Strom oder einem SAP-Dienst
 
 Gehört zu `SKILL.md` im selben Ordner.
 
@@ -20,6 +20,18 @@ felder:
 Ohne `neu_ab` ist die Tabelle ein Abbild der Quelle, auch bei gelöschten Zeilen. Mit `neu_ab` fallen gelöschte Zeilen nicht auf, und mit `addieren` zählen geänderte doppelt. Frag den Nutzer, bevor du es verwendest.
 Eine Quelle richtet nur der Nutzer selbst ein, mit `jssdb app quelle . erp postgresql://NUTZER@SERVER:5432/DATENBANK`. Adresse und Passwort gehören weder in das Modell noch in den Chat.
 Welche Quellen, Nachrichten und Geheimnisse auf diesem Rechner noch fehlen, zeigt `jssdb app einrichten .`, etwa nach dem Wiederherstellen oder einem `git clone`. Die Befehle darin gibt der Nutzer selbst ein.
+
+## Messwerte aus InfluxDB
+
+Wie eine Datenbank. Beginne mit `jssdb app quelle . messung` (Messungen) und `jssdb app vorschlag . MESSUNG --quelle messung`. Einrichten kann die Quelle nur der Nutzer: `jssdb app quelle . messung influxdb:https://SERVER:8086/DATENBANK` (Version 2 und 3, fragt nach dem Token) oder mit `NUTZER@` vor dem Server (Version 1, fragt nach dem Passwort).
+
+- Die Abfrage steht bei Version 1 und 2 in InfluxQL, bei Version 3 in SQL. Flux geht nicht. Tags hinter `GROUP BY` sind auch Spalten: `SELECT mean("temp") AS "temp" FROM "luft" WHERE time <= now() GROUP BY time(1h), "halle" fill(none)`.
+- `neu_ab: time` lädt nur Neues, `ueberlappung` sind Minuten für verspätete Werte. Frag den Nutzer, wie lange Geräte ohne Verbindung sein können. Bei Gruppen nach Zeit mindestens so lang wie eine Gruppe, und mach daraus einen `bestand` mit `ueberschreiben`, damit die letzte, unvollständige ersetzt wird.
+- Mit `neu_ab` gehen in InfluxQL kein `LIMIT` und keine Funktionen, die ältere Werte brauchen (`DIFFERENCE`, `CUMULATIVE_SUM`, `fill(previous)`). Rechne sie in der Umrechnung.
+- Lass `WHERE time <= now()` stehen: Ein Gerät mit falscher Uhr würde sonst alles Neue verdecken.
+- Zeiten sind in UTC, nicht in Ortszeit. Sag das dem Nutzer, wenn nach Tagen oder Schichten ausgewertet wird.
+- Kommazahlen schlägt `vorschlag` als `durchschnitt` vor. Bei Zählern und Mengen ist das falsch: frag nach.
+- Ein falsch geschriebenes Feld meldet InfluxQL nicht, die Spalte bleibt leer.
 
 ## Nachrichten aus Kafka oder MQTT
 

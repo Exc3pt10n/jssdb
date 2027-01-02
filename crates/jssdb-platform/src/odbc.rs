@@ -387,7 +387,7 @@ impl Connection for Odbc {
             let columns = columns.map_err(|e| format!("die Tabelle {table} gibt es dort nicht, oder der Nutzer darf sie nicht lesen ({e})"))?;
             let names: Vec<_> = columns.iter().map(|c| format!("  {}", self.ident(&c.name))).collect();
             let sql = format!("SELECT\n{}\nFROM {full}\n", names.join(",\n"));
-            return Ok(Described { sql, columns: columns.iter().map(|c| (c.name.clone(), model_type(c, self.product))).collect(), key: Vec::new() });
+            return Ok(Described { sql, columns: columns.iter().map(|c| (c.name.clone(), model_type(c, self.product))).collect(), key: Vec::new(), since: None });
         }
         let text = |r: &[Option<String>], i: usize| r.get(i).cloned().flatten().filter(|t| !t.is_empty());
         let first = &found[0];
@@ -404,7 +404,7 @@ impl Connection for Odbc {
         let columns = self.columns_of(&sql)?.iter().map(|c| (c.name.clone(), model_type(c, self.product))).collect();
         // Not every driver knows, and then the values have to tell.
         let key = self.connection.primary_key(catalog.as_deref(), schema.as_deref(), &name).unwrap_or_default();
-        Ok(Described { sql, columns, key: key.iter().filter_map(|r| text(r, 3)).collect() })
+        Ok(Described { sql, columns, key: key.iter().filter_map(|r| text(r, 3)).collect(), since: None })
     }
 
     fn headings(&mut self, sql: &str) -> Result<Vec<String>, (Option<usize>, String)> {

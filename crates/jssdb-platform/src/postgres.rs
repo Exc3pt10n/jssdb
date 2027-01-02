@@ -195,7 +195,7 @@ impl Connection for Postgres {
         let columns: Vec<(String, Option<Type>)> = rows.iter().map(|r| (r.get(0), model_type(r.get(1)))).collect();
         let key = rows.iter().filter(|r| r.get(2)).map(|r| r.get(0)).collect();
         let list: Vec<_> = columns.iter().map(|(n, _)| format!("  {}", ident(n))).collect();
-        Ok(Described { sql: format!("SELECT\n{}\nFROM {name}\n", list.join(",\n")), columns, key })
+        Ok(Described { sql: format!("SELECT\n{}\nFROM {name}\n", list.join(",\n")), columns, key, since: None })
     }
 
     fn headings(&mut self, sql: &str) -> Result<Vec<String>, (Option<usize>, String)> {

@@ -1416,7 +1416,8 @@ fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: 
     let mut rows = Vec::new();
     let columns: Vec<&str> = described.columns.iter().map(|c| c.0.as_str()).collect();
     link.read(&described.sql, &columns, None, Some(SAMPLE), &mut |r| rows.push(r))?;
-    let complete = rows.len() < SAMPLE as usize;
+    // Where rows are only added, others will come.
+    let complete = rows.len() < SAMPLE as usize && described.since.is_none();
     let mut s = suggest_table(&crate::area::within(&p, area), &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
     wish.grant(&p, &mut s);
     write_suggestion(project, &s, None)?;

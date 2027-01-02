@@ -34,6 +34,7 @@ mod functions;
 mod hierarchy;
 mod http;
 mod impact;
+mod influx;
 mod kafka;
 mod mailbox;
 mod mqtt;

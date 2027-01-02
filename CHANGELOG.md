@@ -31,6 +31,7 @@ Noch in Arbeit.
 - `vorschlag` nimmt alle Blätter einer Arbeitsmappe mit denselben Spalten auf einmal auf, auch ein Blatt, das später dazukommt. Zeilen, die in zwei Blättern stehen, zählen nur einmal, und weitere Blätter werden genannt.
 - `vorschau` und `ausfuehren` warnen, wenn zwei Blätter oder zwei Tabellen einer Sicht dieselben Zeilen enthalten, und nennen die Summen, die doppelt zählen.
 - `vorschlag` fragt nach Nummern, die sich nur in Groß- und Kleinschreibung unterscheiden.
+- InfluxDB als Quelle, Version 1, 2 und 3: `jssdb app quelle PROJEKT NAME influxdb:https://SERVER:8086/DATENBANK`. `vorschlag` macht aus einer Messung ein Modell, und jeder Lauf lädt nur neue Werte, auch verspätete. Was InfluxDB nach einer Frist löscht, bleibt in JSSDB erhalten.
 
 **Besser**
 
