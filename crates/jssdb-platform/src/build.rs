@@ -1426,7 +1426,8 @@ fn check_whole(name: &str, t: &Table, (rows, deliveries): (i64, i64), c: &Change
         return Ok(());
     }
     Err(format!(
-        "{name}: die Tabelle fehlt in der Datenbank. Sie hatte {rows} Zeilen, aus dem, was noch da ist, kommen nur {}, und alle Berichte daraus würden kleiner. \
+        "{name}: die Tabelle fehlt in der Datenbank. Sie hatte {rows} Zeilen aus {deliveries} Lieferungen. Aus dem, was noch da ist, kommen {} aus {loaded}, \
+         und in allen Berichten daraus würde etwas fehlen. \
          Nichts wurde gespeichert. Hol den letzten Stand aus der Sicherung, oder leg die fehlenden Lieferungen wieder ab. Dürfen die alten Zeilen \
          fehlen, dann lade mit --tabelle {name}", c.after))
 }
@@ -1495,7 +1496,7 @@ fn compute_with(p: &Project, db: &Database, load: Load, progress: &Progress, mut
         }
         let room = budget.left(&db);
         // A table that is damaged or was dropped. Whoever asks for it anew knows that.
-        let lost = bases.get(name).filter(|b| db.table(name).is_none() && !b.definition.is_empty()).map(|b| (b.rows, b.delivery));
+        let lost = stored.get(name).filter(|b| db.table(name).is_none() && !b.definition.is_empty() && load != Load::Table(name)).map(|b| (b.rows, b.delivery));
         let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions, &tests, room)?;
         if let Some(lost) = lost {
             check_whole(name, t, lost, &c)?;

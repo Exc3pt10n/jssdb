@@ -5474,7 +5474,9 @@ fn a_lost_table_does_not_come_back_smaller_in_silence() {
     };
     lose();
     let e = f.app(&["ausfuehren", "@p"]).unwrap_err();
-    assert!(e.contains("absatz_roh: die Tabelle fehlt in der Datenbank. Sie hatte 7 Zeilen, aus dem, was noch da ist, kommen nur 1"), "{e}");
+    assert!(e.contains("absatz_roh: die Tabelle fehlt in der Datenbank. Sie hatte 7 Zeilen aus 2 Lieferungen. Aus dem, was noch da ist, kommen 1 aus 1,"), "{e}");
+    let e = f.app(&["ausfuehren", "@p", "--neu"]).unwrap_err();
+    assert!(e.contains("die Tabelle fehlt in der Datenbank"), "{e}");
     assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["7"]);
     f.ok(&["ausfuehren", "@p", "--tabelle", "absatz_roh"]);
     assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["1"]);
