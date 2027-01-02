@@ -1560,6 +1560,7 @@ pub fn collect<'r>(
 }
 
 fn twice<T>(exec: Exec, run: impl Fn(&Exec) -> Result<T>) -> Result<T> {
+    let exec = Exec { spill: exec.spill || std::env::var_os("JSSDB_SPILL").is_some(), ..exec }; // TRIAL
     match run(&exec) {
         Err(Error::ResourceLimit(_)) if !exec.spill && exec.memory.has_refused() => {
             let given_up = exec.memory.has_given_up();

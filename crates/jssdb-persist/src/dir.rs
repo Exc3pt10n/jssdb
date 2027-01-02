@@ -1,6 +1,7 @@
 //! The few file operations the store needs, so that tests can make them fail.
 
 use crate::{Error, Result};
+use jssdb_storage::Handles;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -40,14 +41,9 @@ pub trait ReadAt: Send + Sync {
     fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<usize>;
 }
 
-impl ReadAt for File {
-    #[cfg(unix)]
+impl ReadAt for Handles {
     fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
-        std::os::unix::fs::FileExt::read_at(self, out, offset)
-    }
-    #[cfg(windows)]
-    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
-        std::os::windows::fs::FileExt::seek_read(self, out, offset)
+        Handles::read_at(self, offset, out)
     }
 }
 
@@ -57,6 +53,9 @@ pub trait DirFile: Send {
     /// Make contents and length durable.
     fn sync(&mut self) -> io::Result<()>;
 }
+
+/// The size from which a file gets more than one handle.
+const SEVERAL_HANDLES: u64 = 16 << 20;
 
 /// A directory on disk, locked against other stores while this value lives.
 pub(crate) struct RealDir {
@@ -136,9 +135,12 @@ impl Dir for RealDir {
     }
     fn open_to_read(&self, name: &str) -> io::Result<(Box<dyn ReadAt>, u64)> {
         // On Windows, too, others may remove a file that is opened like this.
-        let f = File::open(self.path.join(name))?;
+        let path = self.path.join(name);
+        let f = File::open(&path)?;
         let len = f.metadata()?.len();
-        Ok((Box::new(f), len))
+        // Few threads at a time read from a small file.
+        let again = || if len < SEVERAL_HANDLES { Err(io::ErrorKind::Other.into()) } else { File::open(&path) };
+        Ok((Box::new(Handles::new(f, again)), len))
     }
     fn create(&self, name: &str) -> io::Result<Box<dyn DirFile>> {
         Ok(Box::new(File::create(self.path.join(name))?))
