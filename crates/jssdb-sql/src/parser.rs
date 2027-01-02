@@ -1,11 +1,12 @@
 use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
-use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, FrameFunc, FrameUnit, MAX_DEPTH, MAX_PAD, MAX_REGEXES, Share, TextFn, WindowFunc};
+use jssdb_jqir::{AggFunc, ArithOp, CallFn, CmpOp, DatePart, FrameFunc, FrameUnit, MAX_DEPTH, MAX_PAD, MAX_REGEXES, Share, TextFn, WindowFunc};
 use crate::types::{Step, Type, Unit};
 use jssdb_types::zone::Zone;
-use jssdb_types::{Meaning, Value, View, decimal, long};
+use jssdb_types::{Meaning, Value, View, decimal, long, time::MICROS_PER_DAY};
 use crate::params::{Inferred, Params};
 use crate::Environment;
+use jssdb_storage::ONE_ROW;
 use std::rc::Rc;
 
 
@@ -30,18 +31,12 @@ fn instead_of(function: &str) -> Option<&'static str> {
         "approx_count_distinct" | "count_distinct" | "uniq" | "uniqexact" => "write COUNT(DISTINCT x)",
         "topk" | "approx_top_k" | "most_common" => "MODE(x) gives the most frequent value; for more of them, group by x and number the groups with ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC)",
         "array_agg" | "list" => "STRING_AGG(x, ', ' ORDER BY x) joins the values to a text",
-        "power" | "pow" => "write x * x, and SQRT(x) for the square root",
-        "ifnull" | "nvl" | "isnull" => "write COALESCE(x, y)",
-        "if" | "iif" | "decode" => "write CASE WHEN condition THEN x ELSE y END",
-        "greatest" | "least" => "write CASE WHEN a > b THEN a ELSE b END",
-        "abs" => "write CASE WHEN x < 0 THEN -x ELSE x END",
-        "mod" => "for integers write a - a / b * b",
-        "length" | "len" | "char_length" | "character_length" => "STRLEN(s) gives the length in bytes",
-        "left" | "mid" => "write SUBSTRING(s, 1, 3) with the first position and the length",
-        "concat_ws" => "write a || ', ' || b",
-        "replace" => "REGEXP_REPLACE(s, 'pattern', 'replacement') replaces the first match",
-        "contains" | "instr" | "position" | "strpos" | "starts_with" | "ends_with" | "regexp_matches" => "write s LIKE '%text%'",
-        "year" | "month" | "day" | "hour" | "minute" | "second" | "date_part" | "datepart" => "write EXTRACT(YEAR FROM t), with any unit from SECOND to YEAR",
+        "decode" => "write CASE x WHEN 1 THEN 'one' ELSE 'other' END",
+        "mid" => "write SUBSTRING(s, 1, 3) with the first position and the length",
+        "regexp_matches" | "regexp_like" => "write s LIKE '%text%', or CONTAINS(s, 'text')",
+        "dayofweek" | "weekday" | "dow" => "EXTRACT(ISODOW FROM t) is 1 on Mondays and 7 on Sundays, EXTRACT(DOW FROM t) 0 on Sundays",
+        "getdate" | "sysdate" | "curdate" | "systimestamp" | "getutcdate" => "CURRENT_DATE is today and NOW() the point in time, both in UTC",
+        "log2" => "write LN(x) / LN(2)",
         "strftime" | "to_char" | "date_format" | "format" => "write CAST(t AS VARCHAR), which gives 2027-01-31, and SUBSTRING of that",
         _ => return None,
     })
@@ -62,13 +57,20 @@ const UNSUPPORTED: [&str; 28] = [
     "GLOB", "EXISTS", "VALUES", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
 ];
 
-#[derive(Clone, Debug)]
+/// Sets of keys, by their places.
+pub type Sets = Vec<Vec<usize>>;
+
+#[derive(Clone, Debug, Default)]
 pub struct Select {
     pub distinct: bool,
+    /// DISTINCT ON: of the rows that are equal in these, only the first stays.
+    pub on: Vec<Ast>,
     pub items: Vec<Item>,
     pub from: Vec<Source>,
     pub filter: Option<Ast>,
     pub group: Vec<Ast>,
+    /// With ROLLUP, CUBE or GROUPING SETS: each time the rows are grouped by these keys, and the others are NULL.
+    pub sets: Option<Sets>,
     pub having: Option<Ast>,
     /// What rows have to fulfil once the window functions are computed.
     pub qualify: Option<Box<Ast>>,
@@ -80,9 +82,13 @@ pub struct Select {
 impl Select {
     /// `SELECT * FROM input`.
     pub fn all_of(input: Input, pos: usize) -> Select {
-        let from = Source { input, name: None, columns: vec![], pos, on: None, join: Join::Inner };
+        let from = Source { input, name: None, columns: vec![], pos, on: None, join: Join::Inner, using: vec![], apart: true };
         let items = vec![Item::Star { table: None, pos }];
-        Select { distinct: false, items, from: vec![from], filter: None, group: vec![], having: None, qualify: None, order: vec![], limit: None, offset: 0 }
+        Select { items, from: vec![from], ..Select::default() }
+    }
+    /// What is computed last: DISTINCT ON and ORDER BY.
+    pub fn last(&self) -> impl Iterator<Item = &Ast> {
+        self.on.iter().chain(self.order.iter().map(|o| &o.ast))
     }
 }
 
@@ -103,7 +109,16 @@ pub struct Source {
     pub pos: usize,
     pub on: Option<Ast>,
     pub join: Join,
+    /// Columns that it has in common with the sources it is joined to. `on` says that they are equal.
+    pub using: Vec<(usize, String)>,
+    /// It is not joined to those before it, but stands behind a comma or first.
+    pub apart: bool,
 }
+
+/// In place of a table in the conditions that USING stands for: the sources before the joined one, and itself.
+/// No statement can write these.
+pub const BEFORE: &str = "\0before";
+pub const HERE: &str = "\0here";
 
 /// How a source is joined to those before it. All but `Inner` have a condition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,10 +139,35 @@ pub enum Input {
     /// The rows of the first part that are in every other one, or in none if `except`. Each once, or
     /// with `all` as often as in the part that has it least, or as it is left over.
     Compared { parts: Vec<Select>, except: bool, all: bool },
+    Pivot(Rc<Pivot>),
+    Unpivot(Rc<Unpivot>),
     /// Defined by WITH RECURSIVE.
     Recursive(Rc<Recursive>),
     /// In the second part of such a definition, with its number: the rows that the last round added.
     Working(usize),
+}
+
+/// `source PIVOT (aggregates FOR column IN (values))`.
+#[derive(Clone, Debug)]
+pub struct Pivot {
+    pub source: Source,
+    /// The rows are grouped by these, or else by all columns but `used`.
+    pub group: Option<Vec<Ast>>,
+    pub used: Vec<String>,
+    /// Each aggregate for each value.
+    pub items: Vec<Item>,
+}
+
+/// `source UNPIVOT (value FOR name IN (columns))`: for each of the columns a row with its name and its value.
+#[derive(Clone, Debug)]
+pub struct Unpivot {
+    pub source: Source,
+    /// Each with the text that stands for it.
+    pub columns: Vec<(usize, String, String)>,
+    pub name: String,
+    pub value: String,
+    /// Also rows where the value is NULL.
+    pub nulls: bool,
 }
 
 /// `first UNION [ALL] step`, where `step` reads what is being defined.
@@ -177,6 +217,61 @@ pub enum Func {
     Spread { sample: bool, root: bool },
     /// The texts of the first argument, one after the other, sorted by the others if there are some.
     Collect { distinct: bool, order: Directions },
+    /// GROUPING: for each argument, the first being the highest bit, whether the row is not grouped by it.
+    Grouping,
+}
+
+/// A function that is no aggregate, apart from those with a kind of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Function {
+    /// With operands of the types in `CallFn::inputs`.
+    Call(CallFn),
+    Abs,
+    Sign,
+    /// The rest of a division, with the sign of the first operand.
+    Mod,
+    /// To an integer: down, up or towards 0.
+    Floor,
+    Ceil,
+    Trunc,
+    /// Of the values that are not NULL.
+    Greatest,
+    Least,
+    Contains,
+    StartsWith,
+    EndsWith,
+    AddMonths,
+    LastDay,
+    Calendar(Calendar),
+}
+
+/// Numbers that follow from the days on which years, months and weeks begin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Calendar {
+    Quarter,
+    /// The week with the first Thursday of a year is its first, and weeks begin on Mondays.
+    Week,
+    /// The year that this week belongs to.
+    WeekYear,
+    /// 1 to 7 from Monday on.
+    Weekday,
+    /// 0 to 6 from Sunday on.
+    FromSunday,
+    YearDay,
+}
+
+impl Calendar {
+    fn parse(s: &str) -> Option<Calendar> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "quarter" => Calendar::Quarter,
+            "week" | "weekofyear" => Calendar::Week,
+            "isoyear" => Calendar::WeekYear,
+            "isodow" => Calendar::Weekday,
+            "dow" => Calendar::FromSunday,
+            "doy" | "dayofyear" => Calendar::YearDay,
+            _ => return None,
+        })
+    }
 }
 
 /// Bit i is for the key i of an order.
@@ -216,6 +311,9 @@ pub enum Kind {
     /// To so many decimal places.
     Round(Box<Ast>, u8),
     Sqrt(Box<Ast>),
+    Func(Function, Vec<Ast>),
+    /// The current time, or day: microseconds or days since 1970.
+    Now(i64, Type),
     /// The new value of a column of this type.
     Stored(Box<Ast>, Type),
     /// The operand, if any, pairs of condition and result, and the default.
@@ -227,8 +325,8 @@ pub enum Kind {
     /// NULL if both are equal, else the first.
     NullIf(Box<[Ast; 2]>),
     Text(TextFn, Box<Ast>),
-    /// A date or timestamp plus months and days.
-    Shift { from: Box<Ast>, months: i64, days: i64 },
+    /// A date or timestamp plus months, days and microseconds.
+    Shift { from: Box<Ast>, months: i64, days: i64, micros: i64 },
     Extract(Unit, Box<Ast>),
     DatePart(DatePart, Box<Ast>),
     /// `DATE_TRUNC` to a day or more.
@@ -308,12 +406,12 @@ impl Kind {
     /// Not those inside a subquery.
     pub fn children(&self) -> Vec<&Ast> {
         match self {
-            Kind::Column { .. } | Kind::Literal(_) | Kind::Value(..) | Kind::Default | Kind::Param(..) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
+            Kind::Column { .. } | Kind::Literal(_) | Kind::Value(..) | Kind::Now(..) | Kind::Default | Kind::Param(..) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
             Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Epoch(a) | Kind::Round(a, _) | Kind::Sqrt(a) | Kind::Text(_, a)
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Begin(_, a) | Kind::Zone(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
-            Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) | Kind::Concat(v, _) | Kind::Aggregate(_, v) => v.iter().collect(),
+            Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) | Kind::Concat(v, _) | Kind::Aggregate(_, v) | Kind::Func(_, v) => v.iter().collect(),
             Kind::Between(v) => v.iter().collect(),
             Kind::NullIf(v) | Kind::DateDiff(_, v) => v.iter().collect(),
             Kind::Case(x, whens, other) => {
@@ -353,6 +451,11 @@ impl Ast {
         let Ast { pos, has_aggregate, has_subquery, has_window, height, .. } = self;
         Ast { pos, has_aggregate, has_subquery, has_window, height: height + 1, kind: kind(self.into()) }
     }
+}
+
+/// The place of the first part that stands for the current time.
+pub fn clock_in(a: &Ast) -> Option<usize> {
+    if let Kind::Now(..) = a.kind { Some(a.pos) } else { a.kind.children().into_iter().find_map(clock_in) }
 }
 
 pub fn for_each_column(a: &Ast, f: &mut dyn FnMut(Option<&str>, &str)) {
@@ -566,8 +669,8 @@ pub enum Statement {
 
 impl Input {
     /// Not the single row of a SELECT without FROM.
-    fn is_named(&self) -> bool {
-        !matches!(self, Input::Table(t) if t == crate::ONE_ROW)
+    pub fn is_named(&self) -> bool {
+        !matches!(self, Input::Table(t) if t == ONE_ROW)
     }
 }
 
@@ -599,10 +702,29 @@ struct Parser<'a> {
     first_recursion: usize,
     /// The names that the WINDOW of the current SELECT defines, and where the parentheses begin.
     windows: Vec<(String, usize)>,
-    /// How many tokens were read again because of such names.
+    /// How many tokens were read again because of such names, or for each value of a PIVOT.
     reread: usize,
-    /// Whether this is a DELETE, UPDATE or MERGE, which can use SELECT without FROM.
-    changes: bool,
+    /// In PIVOT: the rows that the aggregates are to see.
+    only: Option<Ast>,
+}
+
+const MAX_SETS: usize = 256;
+const MAX_PIVOTED: usize = 1_000;
+
+fn few_sets(pos: usize, n: usize) -> Res<()> {
+    if n > MAX_SETS { too_large(pos, format!("more than {MAX_SETS} sets to group by")) } else { Ok(()) }
+}
+
+/// All of the parts, then all but the last one, and so on down to none.
+fn rollup(parts: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    (0..=parts.len()).rev().map(|n| parts[..n].concat()).collect()
+}
+
+/// Every choice of the parts.
+fn cube(pos: usize, parts: &[Vec<usize>]) -> Res<Vec<Vec<usize>>> {
+    few_sets(pos, 1usize.checked_shl(parts.len() as u32).unwrap_or(usize::MAX))?;
+    let chosen = |bits: usize| parts.iter().enumerate().filter(|(i, _)| bits >> (parts.len() - 1 - i) & 1 == 1).flat_map(|(_, p)| p).copied().collect();
+    Ok((0..1usize << parts.len()).rev().map(chosen).collect())
 }
 
 /// A SELECT that stands alone, such as that of a view, and how deeply it nests. Its recursive definitions get
@@ -675,7 +797,7 @@ pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -
 
 impl<'a> Parser<'a> {
     fn new(sql: &'a str, tokens: Vec<Token>, env: &'a Environment<'a>, params: Params<'a>) -> Parser<'a> {
-        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0, windows: vec![], reread: 0, changes: false }
+        Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![], first_recursion: 0, windows: vec![], reread: 0, only: None }
     }
 }
 
@@ -825,7 +947,6 @@ impl Parser<'_> {
 
     /// What follows `DELETE FROM` or `UPDATE`.
     fn edit(&mut self, update: bool) -> Res<Edit> {
-        self.changes = true;
         let pos = self.pos();
         let table = self.table("a table name")?;
         // Neither is reserved, but none of them is meant as an alias here.
@@ -867,7 +988,6 @@ impl Parser<'_> {
 
     /// What follows `MERGE INTO`.
     fn merge(&mut self) -> Res<Merge> {
-        self.changes = true;
         let pos = self.pos();
         let table = self.table("a table name")?;
         let alias = self.alias()?;
@@ -1498,8 +1618,8 @@ impl Parser<'_> {
         }
         let grouped = |a: &Ast| a.has_aggregate || a.has_window;
         let items = |i: &Item| matches!(i, Item::Expr { ast, .. } if grouped(ast));
-        if !step.group.is_empty() || step.having.is_some() || step.qualify.is_some() || step.items.iter().any(items) || !step.order.is_empty() || step.limit.is_some() || step.offset > 0 {
-            return unsupported(pos, "grouping, window functions, ORDER BY or LIMIT in the recursive part of a definition");
+        if !step.on.is_empty() || !step.group.is_empty() || step.sets.is_some() || step.having.is_some() || step.qualify.is_some() || step.items.iter().any(items) || !step.order.is_empty() || step.limit.is_some() || step.offset > 0 {
+            return unsupported(pos, "grouping, window functions, DISTINCT ON, ORDER BY or LIMIT in the recursive part of a definition");
         }
         let (all, before) = (parts.len() + 1, distinct.min(parts.len()));
         let first = if parts.len() == 1 { parts.remove(0) } else { Select::all_of(Input::Union { parts, distinct: before }, pos) };
@@ -1622,13 +1742,30 @@ impl Parser<'_> {
     }
 
     fn body(&mut self) -> Res<Select> {
+        // What PIVOT restricts does not include subqueries.
+        let only = self.only.take();
+        let s = self.plain_body();
+        self.only = only;
+        s
+    }
+
+    fn plain_body(&mut self) -> Res<Select> {
+        if self.is_word("PIVOT") || self.is_word("UNPIVOT") {
+            return unsupported(self.pos(), "PIVOT and UNPIVOT as statements of their own; write SELECT * FROM t PIVOT (SUM(x) FOR y IN ('a', 'b'))");
+        }
         self.need_word("SELECT")?;
         self.windows = self.named_windows();
-        let distinct = self.word("DISTINCT");
-        if distinct && self.is_word("ON") {
-            return unsupported(self.pos(), "DISTINCT ON");
-        }
-        if !distinct {
+        let mut distinct = self.word("DISTINCT");
+        let mut on = Vec::new();
+        if distinct && self.word("ON") {
+            distinct = false;
+            self.need_sym("(")?;
+            on.push(self.expr()?);
+            while self.sym(",") {
+                on.push(self.expr()?);
+            }
+            self.need_sym(")")?;
+        } else if !distinct {
             self.word("ALL");
         }
         let mut items = vec![self.item()?];
@@ -1637,38 +1774,128 @@ impl Parser<'_> {
         }
         let at = self.pos();
         let mut from = Vec::new();
-        if (self.env.postgres || self.changes) && !self.is_word("FROM") {
+        if !self.is_word("FROM") {
             if let Some(Item::Star { pos, .. }) = items.iter().find(|i| matches!(i, Item::Star { .. })) {
                 return syntax(*pos, "SELECT * needs FROM");
             }
-            // One row, from a table that only the caller's catalog has.
-            let input = Input::Table(crate::ONE_ROW.into());
-            from.push(Source { input, name: None, columns: vec![], pos: at, on: None, join: Join::Inner });
+            let input = Input::Table(ONE_ROW.into());
+            from.push(Source { input, name: None, columns: vec![], pos: at, on: None, join: Join::Inner, using: vec![], apart: true });
         } else {
-            if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| self.is_word(w)) {
-                return unsupported(at, "SELECT without FROM");
-            }
-            self.need_word("FROM")?;
+            self.advance();
             from.push(self.source()?);
         }
         if from[0].input.is_named() {
             self.more_sources(&mut from, false)?;
         }
         let filter = if self.word("WHERE") { Some(self.expr()?) } else { None };
-        let mut group = Vec::new();
+        let (mut group, mut sets) = (Vec::new(), None);
         if self.word("GROUP") {
             self.need_word("BY")?;
-            group.push(self.expr()?);
-            while self.sym(",") {
-                group.push(self.expr()?);
-            }
+            (group, sets) = self.groups()?;
         }
         let having = if self.word("HAVING") { Some(self.expr()?) } else { None };
         if self.word("WINDOW") {
             self.define_windows()?;
         }
         let qualify = if self.word("QUALIFY") { Some(self.expr()?.into()) } else { None };
-        Ok(Select { distinct, items, from, filter, group, having, qualify, order: vec![], limit: None, offset: 0 })
+        Ok(Select { distinct, on, items, from, filter, group, sets, having, qualify, ..Select::default() })
+    }
+
+    /// What stands behind GROUP BY: all keys, and the sets of them to group by if there are several.
+    fn groups(&mut self) -> Res<(Vec<Ast>, Option<Sets>)> {
+        let pos = self.pos();
+        let (mut keys, mut sets) = (Vec::new(), vec![vec![]]);
+        let mut plain = true;
+        loop {
+            let (each, simple) = self.group_element(&mut keys)?;
+            plain &= simple;
+            // Every set of one element together with every one of the others.
+            let pairs = || sets.iter().flat_map(|a: &Vec<usize>| each.iter().map(move |b| [&a[..], b].concat()));
+            few_sets(pos, sets.len() * each.len())?;
+            sets = pairs().collect();
+            if !self.sym(",") {
+                break;
+            }
+        }
+        if self.is_word("WITH") && (self.next_is_word("ROLLUP") || self.next_is_word("CUBE")) {
+            if !plain {
+                return syntax(self.pos(), "WITH ROLLUP and WITH CUBE need plain keys before them");
+            }
+            self.advance();
+            let parts: Vec<_> = (0..keys.len()).map(|i| vec![i]).collect();
+            sets = if self.word("ROLLUP") { rollup(&parts) } else { cube(self.pos(), &parts)? };
+            self.word("CUBE");
+            plain = false;
+        }
+        Ok(if plain && !keys.is_empty() { (keys, None) } else { (keys, Some(sets)) })
+    }
+
+    /// One element of GROUP BY as sets of keys, and whether it is only keys.
+    fn group_element(&mut self, keys: &mut Vec<Ast>) -> Res<(Vec<Vec<usize>>, bool)> {
+        let pos = self.pos();
+        let named = |p: &Self, w: &str| p.is_word(w) && p.next_is(&Tok::Sym("("));
+        for all in [false, true] {
+            if named(self, if all { "CUBE" } else { "ROLLUP" }) {
+                self.at += 2;
+                let mut parts = vec![self.key_list(keys)?];
+                while self.sym(",") {
+                    parts.push(self.key_list(keys)?);
+                }
+                self.need_sym(")")?;
+                return Ok((if all { cube(pos, &parts)? } else { rollup(&parts) }, false));
+            }
+        }
+        if self.is_word("GROUPING") && self.next_is_word("SETS") {
+            self.at += 2;
+            self.need_sym("(")?;
+            let mut sets = self.nested(|p| p.group_element(keys))?.0;
+            while self.sym(",") {
+                sets.extend(self.nested(|p| p.group_element(keys))?.0);
+                few_sets(pos, sets.len())?;
+            }
+            self.need_sym(")")?;
+            return Ok((sets, false));
+        }
+        Ok((vec![self.key_list(keys)?], true))
+    }
+
+    /// A key, or several or none in parentheses.
+    fn key_list(&mut self, keys: &mut Vec<Ast>) -> Res<Vec<usize>> {
+        let first = keys.len();
+        if self.lists() {
+            self.advance();
+            if !self.is_sym(")") {
+                keys.push(self.expr()?);
+                while self.sym(",") {
+                    keys.push(self.expr()?);
+                }
+            }
+            self.need_sym(")")?;
+        } else {
+            keys.push(self.expr()?);
+        }
+        Ok((first..keys.len()).collect())
+    }
+
+    /// Whether parentheses begin here that have nothing or a comma in them, and no expression.
+    fn lists(&self) -> bool {
+        if !self.is_sym("(") {
+            return false;
+        }
+        if self.next_is(&Tok::Sym(")")) {
+            return true;
+        }
+        let mut depth = 0;
+        for t in &self.tokens[self.at..] {
+            match t.tok {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") if depth == 1 => return false,
+                Tok::Sym(")") => depth -= 1,
+                Tok::Sym(",") if depth == 1 => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Joins behind the first source. `comma`: whether there is one before.
@@ -1681,7 +1908,7 @@ impl Parser<'_> {
             }
             if self.word("CROSS") {
                 self.need_word("JOIN")?;
-                from.push(self.source()?);
+                from.push(Source { apart: false, ..self.source()? });
                 continue;
             }
             let at = self.pos();
@@ -1699,9 +1926,30 @@ impl Parser<'_> {
             } else if !self.word("JOIN") {
                 return Ok(());
             }
-            let mut s = self.source()?;
-            self.need_word("ON")?;
-            s.on = Some(self.expr()?);
+            let mut s = Source { apart: false, ..self.source()? };
+            if self.word("USING") {
+                let pos = self.pos();
+                self.need_sym("(")?;
+                let mut equal = Vec::new();
+                loop {
+                    let at = self.pos();
+                    let name = self.ident("a column name")?;
+                    if s.using.iter().any(|(_, n)| *n == name) {
+                        return semantic(at, format!("column '{}' is named twice", clip(&name)));
+                    }
+                    let side = |p: &Self, side: &str| p.node(at, Kind::Column { table: Some(side.into()), name: name.clone() });
+                    equal.push(self.node(at, Kind::Compare(CmpOp::Eq, side(self, BEFORE)?.into(), side(self, HERE)?.into()))?);
+                    s.using.push((at, name));
+                    if !self.sym(",") {
+                        break;
+                    }
+                }
+                self.need_sym(")")?;
+                s.on = Some(if equal.len() == 1 { equal.remove(0) } else { self.node(pos, Kind::And(equal))? });
+            } else {
+                self.need_word("ON")?;
+                s.on = Some(self.expr()?);
+            }
             s.join = outer.unwrap_or(Join::Inner);
             from.push(s);
         }
@@ -1751,6 +1999,186 @@ impl Parser<'_> {
     }
 
     fn source(&mut self) -> Res<Source> {
+        let mut s = self.plain_source()?;
+        while self.pivots() {
+            let pos = self.pos();
+            let input = if self.word("UNPIVOT") { Input::Unpivot(self.unpivot(s)?.into()) } else { Input::Pivot(self.pivot(s)?.into()) };
+            self.deeper()?;
+            let name = if self.pivots() { None } else { self.alias()? };
+            let columns = if name.is_some() { self.column_names()? } else { vec![] };
+            s = Source { input, name, columns, pos, on: None, join: Join::Inner, using: vec![], apart: true };
+        }
+        Ok(s)
+    }
+
+    /// Neither word is reserved.
+    fn pivots(&self) -> bool {
+        (self.is_word("PIVOT") || self.is_word("UNPIVOT")) && (self.next_is(&Tok::Sym("(")) || self.next_is_word("INCLUDE") || self.next_is_word("EXCLUDE"))
+    }
+
+    fn pivot(&mut self, source: Source) -> Res<Pivot> {
+        self.need_word("PIVOT")?;
+        self.need_sym("(")?;
+        let first = self.at;
+        let (mut used, mut aggregates) = (Vec::new(), 0);
+        loop {
+            let at = self.pos();
+            let (ast, ..) = self.pivot_item()?;
+            if !ast.has_aggregate || ast.has_window {
+                return semantic(at, "PIVOT needs aggregates such as SUM(x) before FOR");
+            }
+            for_each_column(&ast, &mut |_, n| used.push(n.to_string()));
+            aggregates += 1;
+            if !self.sym(",") {
+                break;
+            }
+        }
+        let end = self.at;
+        self.need_word("FOR")?;
+        // The conditions and names of all combinations.
+        let mut all: Vec<(Vec<Ast>, String)> = vec![(vec![], String::new())];
+        loop {
+            let pos = self.pos();
+            let column = self.pivot_column()?;
+            if let Kind::Column { name, .. } = &column.kind {
+                used.push(name.clone());
+            }
+            if !self.is_word("IN") || !self.next_is(&Tok::Sym("(")) || matches!(self.tokens.get(self.at + 2).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("SELECT")) {
+                return unsupported(self.pos(), "PIVOT without the values in the text, because the columns of a result are settled before data is read; write FOR y IN ('a', 'b')");
+            }
+            self.at += 2;
+            let mut values = Vec::new();
+            loop {
+                values.push(self.pivot_value(pos, &column)?);
+                if !self.sym(",") {
+                    break;
+                }
+            }
+            self.need_sym(")")?;
+            if all.len() * values.len() * aggregates > MAX_PIVOTED {
+                return too_large(pos, format!("PIVOT with more than {MAX_PIVOTED} columns"));
+            }
+            let join = |(c, n): &(Vec<Ast>, String), (ast, name): &(Ast, String)| {
+                ([&c[..], std::slice::from_ref(ast)].concat(), if c.is_empty() { name.clone() } else { format!("{n}_{name}") })
+            };
+            all = all.iter().flat_map(|a| values.iter().map(move |v| join(a, v))).collect();
+            if !self.word("FOR") && (self.is_sym(")") || self.is_word("GROUP")) {
+                break;
+            }
+        }
+        let mut group = None;
+        if self.word("GROUP") {
+            self.need_word("BY")?;
+            let mut by = vec![self.pivot_column()?];
+            while self.sym(",") {
+                by.push(self.pivot_column()?);
+            }
+            group = Some(by);
+        }
+        let behind = self.at;
+        self.reread += (end - first) * all.len();
+        if self.reread > MAX_REREAD {
+            return too_large(source.pos, "PIVOT with too many values for such long aggregates");
+        }
+        let mut items = Vec::new();
+        for (mut conditions, value) in all {
+            let pos = conditions[0].pos;
+            self.only = Some(if conditions.len() == 1 { conditions.remove(0) } else { self.node(pos, Kind::And(conditions))? });
+            self.at = first;
+            for i in 0..aggregates {
+                if i > 0 {
+                    self.need_sym(",")?;
+                }
+                let (ast, alias, text) = self.pivot_item()?;
+                let name = match alias.or((aggregates > 1).then_some(text)) {
+                    Some(name) => format!("{value}_{name}"),
+                    None => value.clone(),
+                };
+                items.push(Item::Expr { ast, alias: Some(name.clone()), name });
+            }
+        }
+        self.only = None;
+        self.at = behind;
+        self.need_sym(")")?;
+        Ok(Pivot { source, group, used, items })
+    }
+
+    /// An expression over aggregates, its alias and how it is written.
+    fn pivot_item(&mut self) -> Res<(Ast, Option<String>, String)> {
+        let pos = self.pos();
+        let ast = self.expr()?;
+        let text = self.sql[pos..self.tokens[self.at - 1].end].to_string();
+        let alias = if self.is_word("FOR") { None } else { self.alias()? };
+        Ok((ast, alias, text))
+    }
+
+    fn pivot_column(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        let mut name = self.ident("a column name")?;
+        let mut table = None;
+        if self.sym(".") {
+            table = Some(std::mem::replace(&mut name, self.ident("a column name")?));
+        }
+        self.node(pos, Kind::Column { table, name })
+    }
+
+    /// The condition for one of the values, and what its column is called.
+    fn pivot_value(&mut self, pos: usize, column: &Ast) -> Res<(Ast, String)> {
+        let at = self.pos();
+        let value = self.expr()?;
+        let mut constant = !value.has_aggregate && !value.has_subquery && !value.has_window;
+        for_each_column(&value, &mut |_, _| constant = false);
+        if !constant {
+            return unsupported(at, "a value in PIVOT that is no constant");
+        }
+        let last = &self.tokens[self.at - 1];
+        let written = match &last.tok {
+            // Also of DATE '2027-01-31'.
+            Tok::Str(s) => s.clone(),
+            _ => self.sql[at..last.end].to_string(),
+        };
+        let name = self.alias()?.unwrap_or(written);
+        let same = if let Kind::Literal(Value::Null) = value.kind { Kind::IsNull(column.clone().into()) } else { Kind::Compare(CmpOp::Eq, column.clone().into(), value.into()) };
+        Ok((self.node(pos, same)?, name))
+    }
+
+    fn unpivot(&mut self, source: Source) -> Res<Unpivot> {
+        let nulls = self.word("INCLUDE");
+        if nulls || self.word("EXCLUDE") {
+            self.need_word("NULLS")?;
+        }
+        self.need_sym("(")?;
+        let value = self.ident("a name for the values")?;
+        self.need_word("FOR")?;
+        let name = self.ident("a name for the column of names")?;
+        self.need_word("IN")?;
+        self.need_sym("(")?;
+        let mut columns: Vec<(usize, String, String)> = Vec::new();
+        loop {
+            let at = self.pos();
+            let column = self.ident("a column name")?;
+            self.word("AS");
+            let label = match self.tok().clone() {
+                Tok::Str(s) => {
+                    self.advance();
+                    Some(s)
+                }
+                _ => self.try_ident(),
+            };
+            if columns.iter().any(|c| c.1 == column) {
+                return semantic(at, format!("column '{}' is named twice", clip(&column)));
+            }
+            columns.push((at, column.clone(), label.unwrap_or(column)));
+            if !self.sym(",") {
+                break;
+            }
+        }
+        self.need_sym(")")?;
+        self.need_sym(")")?;
+        Ok(Unpivot { source, columns, name, value, nulls })
+    }
+
+    fn plain_source(&mut self) -> Res<Source> {
         let pos = self.pos();
         let mut columns = Vec::new();
         let (input, default) = if self.sym("(") {
@@ -1783,14 +2211,14 @@ impl Parser<'_> {
                 None => (Input::Table(t.clone()), Some(t)),
             }
         };
-        let name = self.alias()?.or(default);
-        if name.is_some() {
+        let name = if self.pivots() { default } else { self.alias()?.or(default) };
+        if name.is_some() && !self.pivots() {
             // New names for the first columns, the others keep theirs.
             for (i, c) in self.column_names()?.into_iter().enumerate() {
                 if i < columns.len() { columns[i] = c } else { columns.push(c) }
             }
         }
-        Ok(Source { input, name, columns, pos, on: None, join: Join::Inner })
+        Ok(Source { input, name, columns, pos, on: None, join: Join::Inner, using: vec![], apart: true })
     }
 
     fn order(&mut self) -> Res<Order> {
@@ -1840,6 +2268,7 @@ impl Parser<'_> {
         let own = match &kind {
             Kind::Case(_, whens, _) => whens.len(),
             Kind::Coalesce(v) => v.len(),
+            Kind::Func(Function::Greatest | Function::Least, v) => v.len() + 1,
             _ => 1,
         };
         let height = own + children.iter().map(|c| c.height).max().unwrap_or(0);
@@ -2056,13 +2485,17 @@ impl Parser<'_> {
     fn interval(&mut self, pos: usize, from: Ast, sign: i64) -> Res<Ast> {
         let (at, n, unit) = self.time()?;
         let n = sign * i64::from(n);
-        let (months, days) = match unit.as_str() {
-            "YEAR" | "YEARS" => (12 * n, 0),
-            "MONTH" | "MONTHS" => (n, 0),
-            "DAY" | "DAYS" => (0, n),
-            _ => return unsupported(at, format!("INTERVAL in '{}'", clip(&unit))),
+        let (months, days, micros) = match Step::parse(&unit) {
+            Some(Step::Year) => (12 * n, 0, 0),
+            Some(Step::Quarter) => (3 * n, 0, 0),
+            Some(Step::Month) => (n, 0, 0),
+            Some(Step::Week) => (0, 7 * n, 0),
+            Some(Step::Time(Unit::Day)) => (0, n, 0),
+            // At most 2^31 hours, which are fewer than 2^63 microseconds.
+            Some(Step::Time(u)) => (0, 0, n * u.micros()),
+            None => return unsupported(at, format!("INTERVAL in '{}'", clip(&unit))),
         };
-        self.node(pos, Kind::Shift { from: from.into(), months, days })
+        self.node(pos, Kind::Shift { from: from.into(), months, days, micros })
     }
 
     /// The position of the unit, how many, and the unit in capitals.
@@ -2093,6 +2526,10 @@ impl Parser<'_> {
                 ArithOp::Mul
             } else if self.sym("/") {
                 ArithOp::Div
+            } else if self.sym("%") {
+                let b = self.unary()?;
+                a = self.node(pos, Kind::Func(Function::Mod, vec![a, b]))?;
+                continue;
             } else {
                 return Ok(a);
             };
@@ -2253,6 +2690,12 @@ impl Parser<'_> {
         if let Some(v) = self.constant() {
             return self.node(pos, Kind::Literal(v));
         }
+        for (w, ty) in [("CURRENT_DATE", Type::Date), ("CURRENT_TIMESTAMP", Type::Instant), ("LOCALTIMESTAMP", Type::Timestamp)] {
+            if self.is_word(w) && !self.next_is(&Tok::Sym(".")) && !self.next_is(&Tok::Sym("(")) {
+                self.advance();
+                return self.now(pos, ty);
+            }
+        }
         if matches!(self.tok(), Tok::Word(_)) && self.next_is(&Tok::Sym("(")) {
             // Before `ident`, so that e.g. LEFT(x, 1) is reported as a function.
             let Tok::Word(w) = self.tok().clone() else { unreachable!("matched above") };
@@ -2308,6 +2751,11 @@ impl Parser<'_> {
         Some(value)
     }
 
+    fn now(&self, pos: usize, ty: Type) -> Res<Ast> {
+        let micros = crate::clock::now();
+        self.node(pos, Kind::Now(if ty == Type::Date { micros.div_euclid(MICROS_PER_DAY) } else { micros }, ty))
+    }
+
     /// After `CASE`.
     fn case(&mut self, pos: usize) -> Res<Ast> {
         let operand = if self.is_word("WHEN") { None } else { Some(self.expr()?.into()) };
@@ -2347,12 +2795,178 @@ impl Parser<'_> {
         TextFn::replace(&pattern, &with).or_else(|e| semantic(at, e.to_string()))
     }
 
-    /// A position or number of characters.
-    fn character(&mut self) -> Res<u64> {
-        if !matches!(self.tok(), Tok::Number(_)) {
-            return unsupported(self.pos(), "SUBSTRING with a position or length that is no non-negative integer literal");
+    /// The operands of `name(`, up to the closing bracket.
+    fn operands(&mut self, name: &str, pos: usize, count: std::ops::RangeInclusive<usize>) -> Res<Vec<Ast>> {
+        let mut all = Vec::new();
+        if !self.is_sym(")") {
+            all.push(self.expr()?);
+            while self.sym(",") {
+                all.push(self.expr()?);
+            }
         }
-        self.count("SUBSTRING")
+        self.need_sym(")")?;
+        if !count.contains(&all.len()) {
+            let (least, most) = (*count.start(), *count.end());
+            let wanted = match most {
+                usize::MAX => format!("at least {least}"),
+                _ if least == most => least.to_string(),
+                _ => format!("{least} to {most}"),
+            };
+            return semantic(pos, format!("{} needs {wanted} operands, found {}", clip(name), all.len()));
+        }
+        Ok(all)
+    }
+
+    /// Functions of values that need no syntax of their own, once `name(` has been read.
+    fn plain_function(&mut self, pos: usize, name: &str, lower: &str) -> Res<Option<Ast>> {
+        use CallFn::{Exp, Left, Length, Ln, Log10, Position, Power, Replace, Right, Split};
+        use Function::{Call, Calendar as Part};
+        let (function, count) = match lower {
+            "abs" => (Function::Abs, 1..=1),
+            "sign" => (Function::Sign, 1..=1),
+            "mod" => (Function::Mod, 2..=2),
+            "floor" => (Function::Floor, 1..=1),
+            "ceil" | "ceiling" => (Function::Ceil, 1..=1),
+            "trunc" => (Function::Trunc, 1..=1),
+            "exp" => (Call(Exp), 1..=1),
+            "ln" => (Call(Ln), 1..=1),
+            "log" | "log10" => (Call(Log10), 1..=1),
+            "power" | "pow" => (Call(Power), 2..=2),
+            "greatest" => (Function::Greatest, 1..=usize::MAX),
+            "least" => (Function::Least, 1..=usize::MAX),
+            "length" | "len" | "char_length" | "character_length" => (Call(Length), 1..=1),
+            "left" => (Call(Left), 2..=2),
+            "right" => (Call(Right), 2..=2),
+            "replace" => (Call(Replace), 3..=3),
+            "split_part" => (Call(Split), 3..=3),
+            "strpos" | "instr" => (Call(Position), 2..=2),
+            "contains" => (Function::Contains, 2..=2),
+            "starts_with" => (Function::StartsWith, 2..=2),
+            "ends_with" => (Function::EndsWith, 2..=2),
+            "add_months" => (Function::AddMonths, 2..=2),
+            "last_day" => (Function::LastDay, 1..=1),
+            "quarter" | "week" | "weekofyear" | "isoyear" | "isodow" | "dayofyear" => (Part(Calendar::parse(lower).expect("listed there")), 1..=1),
+            // With the operands the other way round.
+            "charindex" | "locate" => {
+                let mut both = self.operands(name, pos, 2..=2)?;
+                both.reverse();
+                return self.node(pos, Kind::Func(Call(Position), both)).map(Some);
+            }
+            "ifnull" | "nvl" | "isnull" => {
+                let both = self.operands(name, pos, 2..=2)?;
+                return self.node(pos, Kind::Coalesce(both)).map(Some);
+            }
+            "if" | "iif" => {
+                let [condition, yes, no] = self.operands(name, pos, 3..=3)?.try_into().expect("three operands");
+                return self.node(pos, Kind::Case(None, vec![(condition, yes)], Some(no.into()))).map(Some);
+            }
+            "year" | "month" | "day" | "hour" | "minute" | "second" => {
+                let x = self.expr()?;
+                self.need_sym(")")?;
+                return self.time_part(pos, pos, lower, x).map(Some);
+            }
+            "now" | "today" => {
+                self.operands(name, pos, 0..=0)?;
+                return self.now(pos, if lower == "today" { Type::Date } else { Type::Instant }).map(Some);
+            }
+            "current_date" | "current_timestamp" => {
+                self.operands(name, pos, 0..=0)?;
+                return self.now(pos, if lower == "current_date" { Type::Date } else { Type::Instant }).map(Some);
+            }
+            _ => return Ok(None),
+        };
+        let operands = self.operands(name, pos, count)?;
+        self.node(pos, Kind::Func(function, operands)).map(Some)
+    }
+
+    /// `EXTRACT(unit FROM x)`.
+    fn time_part(&mut self, pos: usize, at: usize, unit: &str, x: Ast) -> Res<Ast> {
+        let part = match unit.to_ascii_lowercase().as_str() {
+            "year" => Some(DatePart::Year),
+            "month" => Some(DatePart::Month),
+            "day" => Some(DatePart::Day),
+            _ => None,
+        };
+        if let Some(p) = part {
+            return self.node(pos, Kind::DatePart(p, x.into()));
+        }
+        if unit.eq_ignore_ascii_case("epoch") {
+            return self.node(pos, Kind::Epoch(x.into()));
+        }
+        if let Some(c) = Calendar::parse(unit) {
+            return self.node(pos, Kind::Func(Function::Calendar(c), vec![x]));
+        }
+        match Unit::parse(unit) {
+            Some(u) => self.node(pos, Kind::Extract(u, x.into())),
+            _ => unsupported(at, format!("EXTRACT of '{}'", clip(unit))),
+        }
+    }
+
+    /// After `name(`: `TRIM(s)`, `TRIM(s, 'x')` and `TRIM(LEADING 'x' FROM s)`.
+    fn trim(&mut self, pos: usize, lower: &str) -> Res<Ast> {
+        let mut function = match lower {
+            "ltrim" => CallFn::TrimLeft,
+            "rtrim" => CallFn::TrimRight,
+            _ => CallFn::Trim,
+        };
+        let mut sides = false;
+        if lower == "trim" && !matches!(self.tokens.get(self.at + 1).map(|t| &t.tok), Some(Tok::Sym(")" | "," | "." | "||"))) {
+            for (w, f) in [("BOTH", CallFn::Trim), ("LEADING", CallFn::TrimLeft), ("TRAILING", CallFn::TrimRight)] {
+                if self.word(w) {
+                    (function, sides) = (f, true);
+                    break;
+                }
+            }
+        }
+        let blank = |p: &Self| p.node(pos, Kind::Literal(Value::Utf8(" ".into())));
+        let (text, chars) = if (sides || lower == "trim") && self.word("FROM") {
+            (self.expr()?, blank(self)?)
+        } else {
+            let first = self.expr()?;
+            if lower == "trim" && self.word("FROM") {
+                (self.expr()?, first)
+            } else if !sides && self.sym(",") {
+                (first, self.expr()?)
+            } else {
+                (first, blank(self)?)
+            }
+        };
+        self.need_sym(")")?;
+        self.node(pos, Kind::Func(Function::Call(function), vec![text, chars]))
+    }
+
+    /// After `CONCAT_WS(`: the texts that are not NULL, with the separator between them.
+    fn concat_ws(&mut self, pos: usize) -> Res<Ast> {
+        let separator = match self.expr()?.kind {
+            Kind::Literal(Value::Utf8(s)) => s,
+            _ => return unsupported(pos, "CONCAT_WS with a separator that is no string literal"),
+        };
+        let mut parts = Vec::new();
+        while self.sym(",") {
+            let x = self.expr()?;
+            let before = self.node(pos, Kind::Literal(Value::Utf8(separator.clone())))?;
+            parts.push(self.node(pos, Kind::Concat(vec![before, x], true))?);
+        }
+        self.need_sym(")")?;
+        if parts.is_empty() {
+            return semantic(pos, "CONCAT_WS needs a separator and at least one text");
+        }
+        let all = self.node(pos, Kind::Concat(parts, false))?;
+        let skip = separator.chars().count() as u64;
+        self.node(pos, Kind::Text(TextFn::Substring { skip, take: u64::MAX }, all.into()))
+    }
+
+    /// The unit of time that is an operand, with or without quotes.
+    fn unit(&mut self, name: &str) -> Res<String> {
+        let at = self.pos();
+        if let (Tok::Word(w), true) = (self.tok().clone(), self.next_is(&Tok::Sym(","))) {
+            self.at += 1;
+            return Ok(w);
+        }
+        match self.expr()?.kind {
+            Kind::Literal(Value::Utf8(s)) => Ok(s),
+            _ => unsupported(at, format!("{} with a unit that is no string literal", clip(name))),
+        }
     }
 
     /// After `name(`.
@@ -2375,15 +2989,21 @@ impl Parser<'_> {
             if !words {
                 self.need_sym(",")?;
             }
-            let at = self.pos();
-            let first = self.character()?;
+            let from = self.expr()?;
             let more = if words { self.word("FOR") } else { self.sym(",") };
-            let take = if more { self.character()? } else { u64::MAX };
+            let take = if more { self.expr()? } else { self.node(pos, Kind::Literal(Value::Int64(i64::MAX)))? };
             self.need_sym(")")?;
-            if first == 0 {
-                return unsupported(at, "SUBSTRING from before the first character");
-            }
-            return self.node(pos, Kind::Text(TextFn::Substring { skip: first - 1, take }, arg.into()));
+            let number = |a: &Ast| if let Kind::Literal(Value::Int64(n)) = a.kind { Some(n) } else { None };
+            return match (number(&from), number(&take)) {
+                // Some systems count from the end then, others from before the beginning.
+                (Some(..=0), _) => unsupported(from.pos, "SUBSTRING from before the first character; RIGHT(s, 3) gives the last three"),
+                (_, Some(..0)) => semantic(take.pos, "SUBSTRING with a negative length"),
+                (Some(from), Some(take)) => {
+                    let take = if more { take.unsigned_abs() } else { u64::MAX };
+                    self.node(pos, Kind::Text(TextFn::Substring { skip: from.unsigned_abs() - 1, take }, arg.into()))
+                }
+                _ => self.node(pos, Kind::Func(Function::Call(CallFn::Part), vec![arg, from, take])),
+            };
         }
         if let "coalesce" | "concat" = lower.as_str() {
             let mut values = vec![self.expr()?];
@@ -2392,6 +3012,41 @@ impl Parser<'_> {
             }
             self.need_sym(")")?;
             return self.node(pos, if lower == "concat" { Kind::Concat(values, false) } else { Kind::Coalesce(values) });
+        }
+        if let Some(f) = self.plain_function(pos, name, &lower)? {
+            return Ok(f);
+        }
+        if let "trim" | "ltrim" | "rtrim" | "btrim" = lower.as_str() {
+            return self.trim(pos, &lower);
+        }
+        if lower == "concat_ws" {
+            return self.concat_ws(pos);
+        }
+        if lower == "position" {
+            // IN belongs to the function here.
+            let find = self.joined()?;
+            self.need_word("IN")?;
+            let text = self.expr()?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::Func(Function::Call(CallFn::Position), vec![text, find]));
+        }
+        if let "date_part" | "datepart" = lower.as_str() {
+            let at = self.pos();
+            let unit = self.unit(name)?;
+            self.need_sym(",")?;
+            let x = self.expr()?;
+            self.need_sym(")")?;
+            return self.time_part(pos, at, &unit, x);
+        }
+        if let "date_add" | "date_sub" = lower.as_str() {
+            let from = self.expr()?;
+            self.need_sym(",")?;
+            if !self.is_word("INTERVAL") {
+                return unsupported(self.pos(), format!("{} without INTERVAL; write {name}(d, INTERVAL 3 MONTH), or DATE_DIFF('day', beginning, end) for the time between", clip(name)));
+            }
+            let moved = self.interval(pos, from, if lower == "date_add" { 1 } else { -1 })?;
+            self.need_sym(")")?;
+            return Ok(moved);
         }
         if lower == "nullif" {
             let a = self.expr()?;
@@ -2425,22 +3080,7 @@ impl Parser<'_> {
             self.need_word("FROM")?;
             let x = self.expr()?;
             self.need_sym(")")?;
-            let part = match unit.to_ascii_lowercase().as_str() {
-                "year" => Some(DatePart::Year),
-                "month" => Some(DatePart::Month),
-                "day" => Some(DatePart::Day),
-                _ => None,
-            };
-            if let Some(p) = part {
-                return self.node(pos, Kind::DatePart(p, x.into()));
-            }
-            if unit.eq_ignore_ascii_case("epoch") {
-                return self.node(pos, Kind::Epoch(x.into()));
-            }
-            return match Unit::parse(&unit) {
-                Some(u) => self.node(pos, Kind::Extract(u, x.into())),
-                _ => unsupported(at, format!("EXTRACT of '{}'", clip(&unit))),
-            };
+            return self.time_part(pos, at, &unit, x);
         }
         // What `AT TIME ZONE` is called inside PostgreSQL.
         if lower == "timezone" {
@@ -2501,7 +3141,7 @@ impl Parser<'_> {
             let text = self.node(pos, Kind::Cast(arg.into(), Type::Utf8))?;
             return self.node(pos, Kind::Text(TextFn::Pad { left: lower == "lpad", to, with: with.into() }, text.into()));
         }
-        if let "julianday" | "timestampdiff" | "age" | "date_sub" | "datesub" | "to_seconds" | "time_to_sec" | "seconds_between" | "hours_between" | "days_between" | "unix_timestamp" =
+        if let "julianday" | "timestampdiff" | "age" | "datesub" | "to_seconds" | "time_to_sec" | "seconds_between" | "hours_between" | "days_between" | "unix_timestamp" =
             lower.as_str()
         {
             return unsupported(pos, format!("function '{name}'; {BETWEEN_TIMES}"));
@@ -2643,6 +3283,10 @@ impl Parser<'_> {
             "stddev_pop" => Func::Spread { sample: false, root: true },
             "variance" | "var_samp" => Func::Spread { sample: true, root: false },
             "var_pop" => Func::Spread { sample: false, root: false },
+            "grouping" | "grouping_id" => {
+                let args = self.operands(name, pos, 1..=62)?;
+                return self.node(pos, Kind::Aggregate(Func::Grouping, args));
+            }
             "string_agg" | "group_concat" | "listagg" => Func::Collect { distinct: false, order: Directions::default() },
             "median" => Func::Quantile(Share { part: 1, whole: 2, between: true }),
             "quantile_cont" | "percentile_cont" => Func::Quantile(Share { part: 0, whole: 1, between: true }),
@@ -2750,11 +3394,15 @@ impl Parser<'_> {
             let one = self.node(pos, Kind::Literal(Value::Int64(1)))?;
             args = vec![self.node(pos, Kind::Case(None, vec![(args.remove(0), one)], None))?];
         }
+        let mut when = self.only.clone();
         if self.word("FILTER") {
             self.need_sym("(")?;
             self.need_word("WHERE")?;
-            let when = self.expr()?;
+            let own = self.expr()?;
             self.need_sym(")")?;
+            when = Some(if let Some(w) = when { self.node(pos, Kind::And(vec![w, own]))? } else { own });
+        }
+        if let Some(when) = when {
             // Aggregates pass over NULL.
             let then = if args.is_empty() { self.node(pos, Kind::Literal(Value::Int64(1)))? } else { args.remove(0) };
             args.insert(0, self.node(pos, Kind::Case(None, vec![(when, then)], None))?);

@@ -13,6 +13,9 @@ Noch in Arbeit.
 
 **Neu**
 
+- **Eigene Ansichten**: Wer einen Bericht oder eine Übersicht gefiltert, aufgeteilt oder sortiert hat, speichert das unter einem Namen. Die Ansicht steht im Menü unter „Meine Ansichten“, nur für diese Person und immer mit den neuesten Zahlen.
+- **Ampeln** in Berichten, Kacheln und Excel-Dateien: `ampeln: {marge: {gruen_ab: 20, gelb_ab: 10}}` im Bericht oder `ampel` an der Zeile einer Struktur. Jede Farbe hat ihre eigene Form, und die Grenzen stehen unter der Tabelle.
+- **Von der Zahl zu den Belegen**: Mit `belege: [belegnr, datum, kunde]` im Bericht öffnet ein Klick auf eine Zahl die einzelnen Zeilen dahinter, mit Summe und als Excel- oder CSV-Datei. Die Rechte der Rollen gelten auch dort. Ohne `belege` zeigt ein Bericht keine einzelnen Zeilen.
 - **Prognose** in Planungen nach Monaten oder Quartalen: Mit `prognose: ja` im Modell schlägt JSSDB Werte aus dem bisherigen Verlauf vor, mit einer unteren und oberen Grenze. Jedes Verfahren muss an bekannten Monaten besser sein als der Vorjahreswert, sonst gilt dieser. Ein angefangener letzter Monat zählt nicht mit. Ein Klick übernimmt die Prognose in die Planung, dort lässt sie sich anpassen oder zurücknehmen.
 - Auffällige Ist-Werte stehen daneben, und ein Lauf weist darauf hin, wenn im letzten ganzen Monat neue dazukommen. Beides auch mit `jssdb app prognose`.
 - Dateien aus der Cloud: CSV, Excel und Parquet aus Amazon S3, aus Speichern mit demselben Protokoll und aus Azure Blob Storage, auch mit Mustern wie `lager/jahr=*/monat=*/*.parquet`. Jeder Lauf holt nur neue und geänderte Dateien. Ausprobiert mit Nachbauten auf dem eigenen Rechner, noch nicht mit einem echten Azure-Konto oder einem privaten Bucket bei Amazon.
@@ -28,6 +31,10 @@ Noch in Arbeit.
 - SQL: `STDDEV` und `VARIANCE` geben Standardabweichung und Varianz, `SQRT(x)` die Wurzel. `STRING_AGG(x, ', ' ORDER BY y)` schreibt alle Werte einer Gruppe in einen Text.
 - SQL: Fensterfunktionen mit Rahmen, etwa ein gleitender Durchschnitt über sieben Tage. Dazu `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `NTILE`, `PERCENT_RANK` und `CUME_DIST`, ein Ersatzwert bei `LAG` und `LEAD`, benannte Fenster mit `WINDOW` und `QUALIFY`, um danach zu filtern.
 - SQL: `UPDATE ... FROM` und `DELETE ... USING` ändern und löschen Zeilen anhand anderer Tabellen, `MERGE` ändert, löscht und ergänzt in einem Schritt. Passen mehrere Zeilen mit verschiedenen Werten zu einer, bricht die Anweisung ab, statt eine davon zu nehmen.
+- SQL: viele Funktionen für den Alltag. Für Zahlen unter anderem `ABS`, `MOD` oder `%`, `FLOOR`, `CEIL`, `GREATEST` und `LEAST`, für Texte `TRIM`, `REPLACE`, `LEFT`, `RIGHT`, `LENGTH`, `POSITION`, `SPLIT_PART` und `CONCAT_WS`, für Daten `CURRENT_DATE`, `NOW()`, `YEAR(d)`, Kalenderwoche, Quartal, `LAST_DAY` und `INTERVAL 1 MONTH` auch bei Spalten. `CURRENT_DATE` ist der Tag in UTC.
+- SQL: `JOIN ... USING (spalte)`, `SELECT` ohne `FROM` und `DISTINCT ON (kunde)`, das zu jedem Kunden nur die erste Zeile nimmt, etwa den neuesten Auftrag.
+- SQL: Zwischensummen und Gesamtsumme in einer Abfrage mit `GROUP BY ROLLUP (jahr, monat)`, `CUBE` und `GROUPING SETS`. `GROUPING(monat)` sagt, welche Zeile eine Zwischensumme ist.
+- SQL: `PIVOT` macht aus Werten Spalten, etwa je Jahr eine, `UNPIVOT` macht aus Spalten wieder Zeilen.
 - Filter „alle außer“: in Berichten mit `region: {ausser: [Nord]}`, im Browser mit „alle außer angekreuzten“. Neue Werte erscheinen damit von selbst.
 - Fünf Farbvarianten für alle Seiten, hell und dunkel: `aussehen.yaml` mit `farben: gruen`, `violett`, `orange`, `kontrast` oder `blau` wie bisher.
 - Planungen lassen sich mit `aktiv: nein` abschalten, ohne etwas zu löschen.
@@ -35,6 +42,7 @@ Noch in Arbeit.
 - `vorschau` und `ausfuehren` warnen, wenn zwei Blätter oder zwei Tabellen einer Sicht dieselben Zeilen enthalten, und nennen die Summen, die doppelt zählen.
 - `vorschlag` fragt nach Nummern, die sich nur in Groß- und Kleinschreibung unterscheiden.
 - InfluxDB als Quelle, Version 1, 2 und 3: `jssdb app quelle PROJEKT NAME influxdb:https://SERVER:8086/DATENBANK`. `vorschlag` macht aus einer Messung ein Modell, und jeder Lauf lädt nur neue Werte, auch verspätete. Was InfluxDB nach einer Frist löscht, bleibt in JSSDB erhalten.
+- **Ladesteuerung**, ähnlich wie Prozessketten: Läufe beginnen nach der Uhr, auch nur an bestimmten Wochen- oder Monatstagen, sobald eine neue Datei da ist (`bei_datei`) oder wenn andere Bereiche fertig geladen sind (`nach`). Jeder Bereich hat dafür eigene Angaben, und Gemeinsames auch. Scheitert ein Lauf, versucht JSSDB ihn auf Wunsch noch einige Male (`wiederholen`). Die Seite Ladeläufe zeigt, was als Nächstes startet und worauf ein Bereich wartet, und lädt einen Bereich auf Knopfdruck.
 - **Mehr Verwaltung im Browser** für die Rolle `alles`: Zugangsdaten der Quellen und Nachrichten bei Fehlern lassen sich einrichten, ausprobieren, ändern und löschen. Gespeicherte Passwörter zeigt die Seite nie. Jede Änderung verlangt das eigene Passwort.
 - **Was darf dieser Nutzer und warum?** In der Verwaltung zeigt ein Klick auf einen Namen, welche Berichte, Planungen und Zeilen die Person sieht und ändert, welche Kennzahlen verborgen sind und durch welche Rolle. Auch was sie nicht sieht, steht dort mit dem Grund.
 - **Updates im Browser** auf einem Server mit dem Linux-Paket, sobald `jssdb-server update-im-browser an` sie dort einmal erlaubt hat. Auf dem Server selbst holt und installiert `jssdb-server update` die neueste Version.

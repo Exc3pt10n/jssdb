@@ -397,6 +397,7 @@ pub fn check(p: &Project, mut problems: Vec<Problem>) -> Vec<Problem> {
         c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab' oder 'aenderungen_von' und aus Strömen mit 'thema' (nicht aus REST-Schnittstellen), und davon gibt es keine. Nimm 'alle_minuten'");
     }
     problems.extend(crate::area::check(p));
+    problems.extend(crate::start::check(p));
     problems.extend(crate::testdata::check(p));
     problems.sort();
     problems.dedup();
@@ -457,6 +458,11 @@ impl Checker<'_> {
             Ok(d) => d,
             Err(e) => return self.sql_problem(file, &e),
         };
+        // A table stays as it is until its data change, and the result of a run must not depend on when it was.
+        if crate::database::reads_clock(sql, &db) {
+            self.problem(file, 1, format!("die Umrechnung fragt nach der aktuellen Zeit, aber die Tabelle '{name}' wird nur neu berechnet, wenn sich Daten ändern. \
+                Lass die Zeit hier weg und grenze im Bericht ein, mit 'filter' und 'zeitraum' oder einem 'stichtag'"));
+        }
         let raw: Vec<_> = found.tables.iter().filter(|t| self.p.tables.get(*t).is_some_and(|t| t.kind == Kind::Raw)).collect();
         if raw.len() > 1 {
             let names: Vec<_> = raw.iter().map(|r| r.as_str()).collect();
@@ -620,6 +626,9 @@ impl Checker<'_> {
             Ok(found) => found,
             Err((line, m)) => return self.problem(own, line, format!("SQL: {m}")),
         };
+        if crate::database::reads_clock(&sql, &db) {
+            self.problem(own, 1, format!("die Sicht fragt nach der aktuellen Zeit. Nimm ':{DAY}', das ist heute oder der Tag, den der Leser wählt"));
+        }
         for (name, _, ty) in &wanted {
             match found.iter().find(|f| f.name == *name) {
                 None => self.problem(own, 1, format!("die Abfrage liefert '{name}' nicht, das die Sicht nennt")),
@@ -845,6 +854,19 @@ impl Checker<'_> {
         }
     }
 
+    fn lights(&mut self, file: &str, r: &Report) {
+        for (name, l) in &r.lights {
+            if !r.measures.iter().any(|m| m.0 == *name) && !r.computed.iter().any(|c| c.name == *name) {
+                let all = r.measures.iter().map(|m| m.0.as_str()).chain(r.computed.iter().map(|c| c.name.as_str()));
+                self.problem(file, l.line, format!("'{name}' steht weder in 'kennzahlen' noch in 'berechnet' und kann keine Ampel haben{}", hint(name, all)));
+            } else if r.convert.is_none() && r.has_unit(self.p, name) {
+                self.problem(file, l.line, format!("die Zeilen von '{name}' haben verschiedene Einheiten, also passt keine Grenze für alle. Rechne sie mit 'umrechnung' in eine um, oder nimm einen Anteil mit eigener 'einheit'"));
+            } else if r.rows.iter().chain(&r.column).any(|(t, _)| self.p.structures.contains_key(t)) && r.computed.iter().all(|c| c.name != *name || !matches!(c.how, How::Formula(_) | How::Share { .. })) {
+                self.problem(file, l.line, format!("mit einer Struktur im Bericht gilt für jede Zeile etwas anderes. Die Ampel gehört dort zur Zeile, als 'ampel' in der Datei der Struktur, nicht zu '{name}'"));
+            }
+        }
+    }
+
     /// Whether a report can find a rate for each row, also for planned ones.
     fn convert(&mut self, file: &str, r: &Report, columns: &Columns) {
         let (p, Some(c)) = (self.p, &r.convert) else { return };
@@ -1044,7 +1066,7 @@ impl Checker<'_> {
                 self.problem(&p.tables[n].sql.0, 1, format!("diese Tabellen lesen sich im Kreis: {}", names.join(", ")));
             }
         }
-        for own in [STATE, ERRORS, crate::build::stream::POSITIONS, crate::runs::RUNS, crate::steps::STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS] {
+        for own in [STATE, ERRORS, crate::build::stream::POSITIONS, crate::runs::RUNS, crate::steps::STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS, crate::saved::VIEWS] {
             if let Some(t) = p.tables.get(own) {
                 self.problem(format!("tabellen/{own}.yaml"), t.line, format!("den Namen '{own}' braucht die Plattform selbst"));
             }
@@ -1156,6 +1178,13 @@ impl Checker<'_> {
                 self.limit(&file, t, *line, limit);
             }
             self.convert(&file, r, &c);
+            self.lights(&file, r);
+            r.documents.iter().for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
+            for (i, (t, line)) in r.documents.iter().enumerate() {
+                if r.documents[..i].iter().any(|(n, _)| n == t) {
+                    self.problem(&file, *line, format!("'{t}' steht schon in 'belege'"));
+                }
+            }
             for (plan, line, versions) in &r.plans {
                 let Some(found) = p.plannings.get(plan) else {
                     let hint = hint(plan, p.plannings.keys().map(String::as_str));

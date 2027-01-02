@@ -226,7 +226,7 @@ pub fn changed_raw(names: &[String], db: &mut Database) -> Result<(), String> {
 /// Load the tables of the platform itself. Reading them cannot fail from then on. They are small, and
 /// asking again costs nothing.
 pub fn load_own(db: &Database) -> Result<(), String> {
-    let own = [STATE, ERRORS, testdata::TESTS, POSITIONS, crate::runs::RUNS, STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
+    let own = [STATE, ERRORS, testdata::TESTS, POSITIONS, crate::runs::RUNS, STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS, crate::saved::VIEWS];
     own.iter().filter_map(|n| db.table(n)).try_for_each(|t| t.load().map_err(storage))
 }
 

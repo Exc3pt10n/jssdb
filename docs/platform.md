@@ -106,7 +106,7 @@ bereich: logistik
 bezeichnung: Logistik
 beschreibung: Transporte und Lager   # optional
 freigabe: [bestaende]                # what other areas may use, nothing without it
-alle_minuten: 15                     # optional, or taeglich: ["05:00"]: loads only this area
+alle_minuten: 15                     # optional: loads only this area, see "Schedule"
 ```
 
 Every other file of the model can say `bereich: logistik`. Without it a part is shared: everybody may use it. A project without areas stays as it is.
@@ -569,6 +569,43 @@ sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 - `bezeichnung` of a `Merkmal` or `Kennzahl` and `einheit` are the headings on the page and in the files. `jssdb app bericht` prints the names of the model.
 
 YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
+
+### Lights
+
+```yaml
+ampeln:                      # in a report: what is good, what needs a look
+  marge: {gruen_ab: 20, gelb_ab: 10}                # green from 20 on, yellow from 10 on, otherwise red
+  ausschuss: {gruen_bis: 2, gelb_bis: 5}            # the other way round
+  temperatur: {gruen_ab: 18, gruen_bis: 22, gelb_ab: 15, gelb_bis: 25}
+  umsatz: {gruen_ab: 50000, summen: ja}             # no yellow; also on sums
+```
+
+- A light stands beside each number of that figure, in tables, in tiles with `als: zahl`, in `jssdb app bericht` and as the colour of the cell in Excel files. Each colour has a shape of its own, and the limits stand below the table, so nobody has to tell colours apart or guess.
+- The number counts as it is shown. What is rounded to 20,0 is green from 20 on.
+- What is much for one shop is little for all of them together. So sums, nodes of hierarchies and `Übrige` have a light only for figures in `berechnet`, such as a margin. `summen: ja` or `nein` says otherwise.
+- There is no light for plan values and deviations, for `*`, or when a reader converts to another unit than the model does. `pruefen` refuses limits for a figure whose rows have different units, unless `umrechnung` turns them into one.
+- With a [structure](#lines-of-your-own) in the report each line means something else, so there the limits belong to the line: `marge: {formel: ..., ampel: {gruen_ab: 20, gelb_ab: 10}}`. They do not count for the single values of `einzeln`.
+- Limits are part of the model. Readers cannot change them, so everybody talks about the same red.
+
+### From a number to its rows
+
+```yaml
+belege: [belegnr, datum, kunde]   # in a report: what people see of the rows behind a number
+```
+
+A click on a number of the report, or Enter on it, then opens the single rows of the `sicht` that it is made of: these `Merkmale`, the figures of the report and those that its formulas need, and their sums to compare with the number. The page shows the first 500 and says how many there are. As an Excel or CSV file people get up to 100,000.
+
+- **Without `belege` a report does not show single rows.** Name only what every reader of the report may see: the limits of their roles hold for the rows, and hidden figures stay hidden, but a customer named here is seen by everybody who may open the report.
+- The rows are those of the `sicht`. If it reads a `bestand` with one row per product and month, there is nothing finer to see. Any `Merkmal` of the `sicht` can be named, also one from `Stammdaten`.
+- Plan values, deviations, running sums and lines or columns with a `formel` have no rows of their own. A figure in `berechnet` shows the rows of the figures that it uses.
+- Where the report turns the sign or converts a currency, the rows show what was booked, and a note says so.
+- Files with rows are written to the access log, like every other file.
+
+### Views of one's own
+
+Whoever has chosen filters, columns or an order for a report or an overview can keep them under a name with `Ansicht speichern`. It then stands in the menu under `Meine Ansichten`, for this person only. To show it to somebody else, send the address.
+
+A view keeps the choice, not the numbers: whoever opens it gets today's data with today's rights. If the model no longer has what was chosen, the page says so and offers the report as it is in the model. Views without rights for their report are not shown. Somebody can keep 200. They stand in the table `plattform_ansichten`, and go when the user is deleted with [`person`](#the-data-of-one-person), as do views whose filter or order names a deleted person. Whoever reads the database with SQL sees them; the read access for assistants leaves them out.
 
 ### Charts and overviews
 
@@ -1064,8 +1101,8 @@ jssdb app nachricht verkauf it --loeschen                  no more messages
 
 A message goes out while `starten` runs, when
 
-- **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, one of an area is told with the name of the area, and a source that is asked every few seconds only after five minutes.
-- **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. This looks at `zeitplan.yaml`, not at the times of areas. If the platform was not running then, the message comes with its next start, which makes up for the run.
+- **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, one of an area is told with the name of the area, and a source that is asked every few seconds only after five minutes. With `wiederholen` nobody is told as long as another try follows, for an hour at most.
+- **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. For an area with times of its own the same holds, and the message names the areas that it waits for, two hours after its time. If the platform was not running then, the message comes with its next start, which makes up for the run.
 - **the platform itself is in trouble:** a backup failed or there is none for 27 hours, a table is damaged, a disk is almost full, the certificate ends soon, or a renewed one does not work. See [watching the platform](#watching-the-platform).
 - **data are too old.** `hoechstens_alt` in a table of `rohdaten` says how long it may stay without a change: `30 Minuten`, `26 Stunden` or `7 Tage`, at least 5 minutes and at most 365 days. The page and `jssdb app laeufe` show it, too.
 
@@ -1093,7 +1130,42 @@ alle_minuten: 15               # counted from the beginning of the last run
 alle_sekunden: 10              # only new rows from databases and streams, 5 to 3600
 ```
 
-One of them is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
+One of them, or `bei_datei` below, is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
+
+**Areas have schedules of their own.** The same lines in `bereiche/NAME.yaml` start runs that load only this area, and there are more of them:
+
+```yaml
+bereich: logistik
+taeglich: ["05:00", "13:00"]
+wochentage: [mo, di, mi, do, fr]   # or monatstage: [1, letzter]
+bei_datei: ja                      # also as soon as a new file is there
+nach: [vertrieb, gemeinsam]        # but only after these were loaded anew
+wiederholen: {hoechstens: 3, nach_minuten: 5}
+```
+
+| | |
+| --- | --- |
+| `taeglich`, `alle_minuten` | the clock, as above |
+| `wochentage`, `monatstage` | on which days `taeglich` holds: `mo` to `so`, or 1 to 28 and `letzter`, the last day of the month |
+| `bei_datei: ja` | a file of a table with `datei` is new or has changed |
+| `bei_datei: daten/fertig.txt` | this file is new or has changed, whatever happens to others. For deliveries of several files: whoever sends them writes this one last |
+| `nach` | areas that must have been loaded, without a failure since, after the last run of this one. Not for the whole project |
+| `wiederholen` | a run that started by itself and failed is tried again, at most 10 times and after at most 60 minutes each. Whatever else starts a run begins a new count |
+
+`zeitplan.yaml` takes all of them but `nach`, for the whole project. What belongs to no area gets its own times there, below `gemeinsam:`, for example master data before everything else:
+
+```yaml
+gemeinsam:
+  taeglich: ["04:00"]
+```
+
+- **Triggers and a condition.** The clock and files are triggers, each of them is enough. `nach` is a condition that always holds: at 5:00 logistics waits until sales is done, also if that takes until 7:00. An area with `nach` alone starts as soon as all that it names are done, whoever started those. If one of them fails, it waits until that has worked. `pruefen` refuses circles, and areas to wait for that never start by themselves.
+- **Order is only for sources.** Tables computed from others follow in the same run, across areas, without `nach`.
+- **A run of the whole project counts for every area** if it worked. Runs of one table, files that somebody uploads and `alle_sekunden` count for none; an upload into an area with `bei_datei` is followed by a run of it, so that others can wait for that.
+- **New files** are looked for every 5 seconds and have to stay as they are for 30 seconds, and on Windows nobody may be writing them. The clock, `nach` and `wiederholen` wait for that too, for an hour at most while the same file grows, and for 5 minutes if there are always others. Whoever starts a run by hand does not wait. If a sender pauses for longer in the middle of a file, its first part is loaded, and with the whole file once more; the run warns about that. Such a sender should write it under another name and rename it, or send a file that says it is done: `bei_datei: daten/fertig.txt` starts within seconds. What came while the platform was not running is noticed at its start. A file that was there when a run began starts no other one, also if that run failed: then `wiederholen` or a corrected file does. Files that are taken away start nothing. Sources in the cloud are not watched, use `alle_minuten`.
+- **One run at a time.** If several are due, that of the whole project goes first, then the one whose time came first.
+
+The page **Ladeläufe** lists under *Ladesteuerung* what starts each run, how the last one ended and what comes next, such as `wartet seit 05:00 auf Vertrieb`, with a button that loads one area now. `jssdb app laeufe` shows the same at its end. In the log the `anlass` is `Zeitplan`, `Neue Datei`, `Nach vertrieb` or `Wiederholung 1 von 3`.
 
 **New rows within seconds.** `alle_sekunden` asks only [streams](streams.md), tables that follow [the log of a database](database-log.md) and the databases of tables with [`neu_ab`](#databases-as-sources), and only for new rows, then computes what follows from them. So it needs at least one such table. Everything else waits for the next whole run: files, [REST services](rest.md), copies of tables without `neu_ab`, and changes of the model. Give the project a whole run too, for example `taeglich`. The seconds count from the end of one look to the beginning of the next, so a slow source is not asked without a pause. The database needs an index on the column in `neu_ab`; otherwise it reads the whole table each time.
 
@@ -1191,7 +1263,7 @@ Everybody waits only while a run is stored, and that does not take longer with m
 
 ## Users and roles
 
-Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. What they planned stays, also a draft that they never published: whoever gets the same name later finds it, so give a name to one person only. All of this works while the platform runs and holds from the next request on.
+Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. What they planned stays, also a draft that they never published and the views that they saved: whoever gets the same name later finds it, so give a name to one person only. All of this works while the platform runs and holds from the next request on.
 
 Roles belong to the model and into Git, users to one computer and not into Git:
 
@@ -1346,7 +1418,7 @@ This says what the program does. Whether that is enough for a law is not for a p
 
 **Who is meant.** `merkmal=WERT` covers every column that holds this `merkmal`, also under other names in `Rohdaten` if the model takes it from there unchanged. `tabelle.spalte=WERT` is one column, `nutzer=NAME` somebody with access. Everything else is looked for as whole words in all texts, without regard to case, order of first and last name, and `ä`/`ae`. A number is found in texts only next to the name of its `merkmal`.
 
-**Where it looks.** All tables, also journals, drafts, comments, rows set aside, messages of runs and tables that left the model; both files of the protocol; users and people of the company sign-in; every file of the project.
+**Where it looks.** All tables, also journals, drafts, comments, saved views, rows set aside, messages of runs and tables that left the model; both files of the protocol; users and people of the company sign-in; every file of the project.
 
 **Deleting** computes everything in memory first and stores it in one step:
 

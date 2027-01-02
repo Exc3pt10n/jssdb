@@ -362,6 +362,13 @@ impl Checker<'_> {
                 }
                 (f.output(), found.iter().any(|(_, n)| *n))
             }
+            Expr::Call(f, args) => {
+                let found = args.iter().map(&mut sub).collect::<Result<Vec<_>>>()?;
+                if !found.iter().map(|(t, _)| t).eq(f.inputs()) {
+                    return bad(format!("{} needs other operands", f.name()));
+                }
+                (f.output(), found.iter().any(|(_, n)| *n))
+            }
             Expr::Zone(_, a) => match sub(a)? {
                 (DataType::Int64, n) => (DataType::Int64, n),
                 (t, _) => return bad(format!("a time zone needs i64, found {t}")),

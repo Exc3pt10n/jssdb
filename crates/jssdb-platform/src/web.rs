@@ -8,8 +8,10 @@ use crate::answers::Answers;
 use crate::functions;
 use crate::outlook::{self, Source as Foreseen, Wanted};
 use crate::http::{self, Hurried, attachment, Request, Response, list, text};
+use crate::lights::Colour;
 use crate::locks::{LOCKS, Locks, lock};
-use crate::export::{self, filters_text, measure_label, trait_label};
+use crate::documents::{self, Documents, MOST_IN_FILE, documents};
+use crate::export::{self, filters_text, lights_text, measure_label, trait_label};
 use crate::model::{COLOURS, Chart, Input, Journal, Limit, Overview, Project, Report, Show, Sort};
 use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread_by, take_back, trait_value as typed};
 use crate::spread::Basis;
@@ -17,13 +19,15 @@ use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, failed_store, forget_old, made};
 use crate::points::Target;
 use crate::build::{Change, Load, MAX_LOG, checksum, compute, is_log_long, load_own, preview};
-use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_of, last_quick, last_whole, next_due, now, past, reason, show_time, user, whole};
+use crate::start::{Arrivals, Held, Moment, with_unwritten};
+use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_quick, last_whole, next_due, now, past, reason, show_time, user, whole};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
 use crate::metrics;
 use crate::notify::{Sender, Situation, Ways, missed, troubles};
 use crate::ship;
 use crate::transport::{Entrance, Transport};
+use crate::saved::{self, VIEWS};
 use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_aside, show_millis, steps};
 use crate::structure::Look;
 use crate::mqtt::Listeners;
@@ -242,6 +246,8 @@ struct Web {
     summing: Mutex<()>,
     /// Held during a run, so that there is one at a time.
     running: Mutex<()>,
+    /// The files that start runs.
+    arrivals: Arrivals,
     /// Held while test data are put together.
     fetching: Mutex<()>,
     /// Files that people have sent and not yet agreed to.
@@ -326,7 +332,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     watch::expect_rooms(&watch, &folders);
     watch.expect(DELETION, ANY_TIME);
     tell_deletion(&watch, deleted);
-    let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), updates, cache });
+    let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, second_backup: second_backup.clone(), backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), arrivals: Arrivals::default(), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), updates, cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -336,6 +342,8 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     std::thread::Builder::new().spawn(move || teller.keep_telling(before))?;
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
+    let watcher = web.clone();
+    std::thread::Builder::new().spawn(move || watcher.keep_looking_for_files())?;
     let folder = web.clone();
     std::thread::Builder::new().spawn(move || folder.keep_folding())?;
     let keeper = web.clone();
@@ -399,6 +407,9 @@ impl Drop for Shown<'_> {
 const MAX_RUNS: usize = 1000;
 /// How many set-aside rows the page shows. The file has all that Excel can hold.
 const ASIDE_SHOWN: usize = 200;
+
+/// How many single rows the page shows. A file has more.
+const DOCUMENTS_SHOWN: usize = 500;
 
 const SPREADSHEET: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
@@ -873,6 +884,7 @@ impl Web {
 
     /// Everything that is wrong with the data, as the log tells. `None` if it cannot be read.
     fn data_troubles(&self, missed: Option<i64>) -> Option<Vec<crate::notify::Trouble>> {
+        let busy = self.current().as_ref().map(|c| c.begin);
         let current = self.current().as_ref().filter(|c| is_whole(&c.reason)).map(|c| c.begin);
         let (p, db, unwritten) = {
             let app = self.app();
@@ -882,7 +894,7 @@ impl Web {
             }
             (app.project.clone(), app.store.database().clone(), app.unwritten.clone())
         };
-        Some(troubles(&p, &db, &Situation { now: now(), start: self.start, running: current, missed, unwritten }, &TimeZone::system()))
+        Some(troubles(&p, &db, &Situation { now: now(), start: self.start, running: current, busy, missed, unwritten }, &TimeZone::system()))
     }
 
     /// Tell people when something is wrong.
@@ -918,40 +930,53 @@ impl Web {
         self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// On a thread of its own, because a network drive that hangs must not keep other runs from starting.
+    fn keep_looking_for_files(&self) {
+        loop {
+            let p = self.app().project.clone();
+            if p.schedules().any(|(_, s)| s.file.is_some()) {
+                self.arrivals.look(&p, now);
+            }
+            std::thread::sleep(TICK);
+        }
+    }
+
     /// Runs that were due while the platform was not running start right away.
     fn keep_schedule(&self) {
-        // The last time at which nothing was missed.
-        let start = now();
-        // If a run could not even be written down, the log does not know that it was tried.
-        let mut tried = 0;
-        let mut tried_area: HashMap<String, i64> = HashMap::new();
+        // Runs that could not be written down. The log does not know that they were tried, and after the next one nobody else does.
+        let mut lost: HashMap<String, Past> = HashMap::new();
+        let mut held = Held::default();
+        // Read again only after runs.
+        let mut log: (Vec<u64>, Vec<Past>) = Default::default();
         // When the last look for new rows ended.
         let mut looked = 0;
         let mut listeners = Listeners::default();
         loop {
-            let (due, every, areas, streams, root) = {
+            let (p, db, unwritten) = {
                 let app = self.app();
-                // Without the log nobody knows what was missed.
-                let db = app.store.database();
-                let known = load_own(db).is_ok();
-                let own = app.project.areas.iter().filter_map(|(name, a)| {
-                    let last = last_of(db, name).filter(|_| known).map_or(start, |l| l.begin).max(tried_area.get(name).copied().unwrap_or(0));
-                    next_due(a.schedule.as_ref()?, last, &TimeZone::system()).filter(|d| *d <= now()).map(|_| name.clone())
-                });
-                let areas: Vec<String> = own.collect();
-                let last = last_whole(db).filter(|_| known);
-                let last = last.map_or(start, |l| l.begin).max(tried);
-                let s = app.project.schedule.as_ref();
-                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick), areas, app.project.streams(), app.project.root.clone())
+                (app.project.clone(), app.store.database().clone(), app.unwritten.clone())
             };
-            listeners.follow(&root, &streams);
+            // One of each area and of everything is enough, because the last one counts.
+            lost.extend(unwritten.filter(|l| is_whole(&l.reason) || crate::runs::area(&l.reason).is_some()).map(|l| (crate::runs::area(&l.reason).unwrap_or("").to_string(), l)));
+            // Without the log nobody knows what was missed.
+            let state = db.table(RUNS).filter(|_| load_own(&db).is_ok()).map_or(Vec::new(), |t| t.columns().iter().map(|c| **c.identity()).collect());
+            if state.is_empty() || state != log.0 {
+                log = (state.clone(), if state.is_empty() { Vec::new() } else { past(&db).collect() });
+            }
+            drop(db);
+            let every = p.schedule.as_ref().and_then(|s| s.quick);
+            listeners.follow(&p.root, &p.streams());
+            let all;
+            let runs = if lost.is_empty() {
+                &log.1
+            } else {
+                all = with_unwritten(log.1.iter().cloned(), lost.values().cloned());
+                &all
+            };
+            let due = held.next(&Moment { p: &p, log: runs, now: now(), start: self.start, files: &self.arrivals, zone: &TimeZone::system() });
             // Errors are in the log and on the page.
-            if due.is_some_and(|d| d <= now()) {
-                tried = now();
-                let _ = self.run("Zeitplan", &self.user, Load::All);
-            } else if let Some(area) = areas.first() {
-                tried_area.insert(area.clone(), now());
-                let _ = self.run("Zeitplan", &self.user, Load::Area(area));
+            if let Some(due) = due {
+                let _ = self.run(&due.reason, &self.user, due.load());
             } else if every.is_some_and(|(s, _)| looked + i64::from(s) * 1_000_000 <= now()) {
                 let _ = self.look_for_rows();
                 looked = now();
@@ -1010,6 +1035,7 @@ impl Web {
     fn run_model(&self, run: &Run, load: Load, model: impl FnOnce() -> Result<(Project, ship::Files), String>) -> Result<Vec<String>, String> {
         let done = (|| {
             let (project, files) = model()?;
+            self.arrivals.look(&project, || run.begin);
             loop {
                 let db = self.app().store.database().clone();
                 let changes = compute(&project, &db, load, run.progress)?;
@@ -1525,6 +1551,7 @@ impl Web {
             ("GET", "/") => ("text/html", include_str!("web/index.html").replacen("<html ", &format!("<html data-farben=\"{}\" ", colours(&self.app().project)), 1)),
             ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
             ("GET", "/forecast.js") => ("text/javascript", include_str!("web/forecast.js").into()),
+            ("GET", "/documents.js") => ("text/javascript", include_str!("web/documents.js").into()),
             ("GET", "/admin.js") => ("text/javascript", include_str!("web/admin.js").into()),
             ("GET", "/chart.js") => ("text/javascript", include_str!("web/chart.js").into()),
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
@@ -1579,6 +1606,12 @@ impl Web {
                 self.taken(r, &person, &format!("Bericht {} gespeichert als {}", value("name")?, value("format")?))?;
                 let headers = attachment(&format!("{}.{}", value("name")?, value("format")?));
                 return Ok(Response { status: "200 OK", kind, body, cookie, headers });
+            }
+            ("GET", "/api/belege_datei") => {
+                let person = self.person(r)?;
+                let (kind, body, about) = self.may_be_refused(r, &person, self.documents_file(r, &person))?;
+                self.taken(r, &person, &format!("Belege aus dem Bericht {} gespeichert als {}\n{about}", value("name")?, value("format")?))?;
+                return Ok(Response { status: "200 OK", kind, body, cookie, headers: attachment(&format!("{}-belege.{}", value("name")?, value("format")?)) });
             }
             ("GET", "/api/aussortiert.xlsx") => {
                 let person = self.person(r)?;
@@ -1635,7 +1668,7 @@ impl Web {
     /// Write down what somebody takes along. Without that line they do not get it.
     fn taken(&self, r: &Request, person: &Person, what: &str) -> Result<(), Failure> {
         let mut text = what.to_string();
-        for (n, v) in r.values.iter().filter(|(n, v)| !v.is_empty() && !["name", "format", "tabelle"].contains(&n.as_str())) {
+        for (n, v) in r.values.iter().filter(|(n, v)| !v.is_empty() && !["name", "format", "tabelle"].contains(&n.as_str()) && !n.starts_with("beleg_")) {
             text.push_str(&format!("\n{n}: {v}"));
         }
         self.visits.note(&person.name, &text).map_err(|e| ("500 Internal Server Error", format!("das Protokoll lässt sich nicht schreiben, und ohne das geht kein Export: {e}")))
@@ -1777,6 +1810,8 @@ impl Web {
             format!("{{\"lauf\":\"{}\",\"beginn\":{},\"dauer\":{},\"anlass\":{},\"nutzer\":{},\"ergebnis\":{},\"meldung\":{},\"schritte\":{}}}",
                 l.begin, text(&show_time(l.begin)), text(&took), text(&l.reason), text(&l.user), text(&l.result), text(&l.message), list(own.iter().map(step_json)))
         };
+        let unwritten = self.app().unwritten.clone();
+        let control = self.control(&p, &db, unwritten);
         let fresh = fresh(&p, &db).map_err(wrong)?;
         let table = |f: &Fresh| {
             let time = |s: &Option<Loaded>| s.as_ref().map_or("null".into(), |s| text(&show_time(s.end())));
@@ -1792,9 +1827,21 @@ impl Web {
                 now_at.table.map_or("null".into(), |(t, w)| list([text(&t), text(&w.from), took(w.begin)])))
         });
         let (aside, all) = only.map_or((Vec::new(), 0), |t| set_aside(t, ASIDE_SHOWN, &db));
-        Ok(format!("{{\"zustand\":\"{state}\",\"laufend\":{current},\"laeufe\":{},\"mehr\":{more},\"nachrichten\":{},\"tabellen\":{},\"aussortiert\":{},\"aussortiert_alle\":{all}}}",
-            list(found.iter().map(line)), list(self.told().iter().map(|(name, way, failed)| list([text(name), text(way), text(failed)]))), list(fresh.iter().filter(|f| only.is_none_or(|t| t == f.table)).map(table)),
+        Ok(format!("{{\"zustand\":\"{state}\",\"laufend\":{current},\"laeufe\":{},\"mehr\":{more},\"steuerung\":{},\"nachrichten\":{},\"tabellen\":{},\"aussortiert\":{},\"aussortiert_alle\":{all}}}",
+            list(found.iter().map(line)), list(control.iter().map(|l| {
+                let last = l.last.as_ref().map_or("null".into(), |(at, result)| list([text(at), text(result)]));
+                list([l.of.as_ref().map_or("null".into(), |n| text(n)), text(&l.title), text(&l.rule), last, text(&l.next)])
+            })), list(self.told().iter().map(|(name, way, failed)| list([text(name), text(way), text(failed)]))), list(fresh.iter().filter(|f| only.is_none_or(|t| t == f.table)).map(table)),
             list(aside.iter().map(|r| list(r.iter().map(|v| text(v)))))))
+    }
+
+    /// What starts runs, and how it is with each of them.
+    fn control(&self, p: &Project, db: &Database, unwritten: Option<Past>) -> Vec<crate::start::Line> {
+        if p.schedules().next().is_none() {
+            return Vec::new();
+        }
+        let log = with_unwritten(past(db), unwritten.into_iter());
+        Moment { p, log: &log, now: now(), start: self.start, files: &self.arrivals, zone: &TimeZone::system() }.lines()
     }
 
     /// Differs whenever `runs` has something new to say.
@@ -1804,17 +1851,48 @@ impl Web {
             // While a table takes long, its time goes on.
             (c.begin, at.done.len(), at.table.map(|(t, w)| (t, (now() - w.begin) / 1_000_000)))
         });
-        checksum(format!("{} {current:?} {:?} {:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t)), self.told(), app.unwritten).as_bytes())
+        // What is due changes with the clock and with files.
+        let control: Vec<String> = self.control(&app.project, app.store.database(), app.unwritten.clone()).into_iter().map(|l| l.next).collect();
+        checksum(format!("{} {current:?} {control:?} {:?} {:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t)), self.told(), app.unwritten).as_bytes())
     }
 
     fn export(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>), Failure> {
         let (p, shown, found, _) = self.report(r, person)?;
+        let lights = lights_text(&p, &shown).into_iter().map(|(of, text)| format!("Ampel {of}: {text}"));
+        let about: Vec<String> = filters_text(&p, &shown, false).into_iter().chain(lights).collect();
         let failed = |e: String| ("500 Internal Server Error", e);
         match r.value("format") {
             Some("csv") => Ok(("text/csv", export::csv(&p, &shown, &found).into_bytes())),
-            Some("xlsx") => Ok((SPREADSHEET, export::xlsx(&p, &shown, &found).map_err(failed)?)),
+            Some("xlsx") => Ok((SPREADSHEET, export::xlsx(&p, &shown, &found, &about).map_err(failed)?)),
             _ => Err(wrong("'format' ist csv oder xlsx".into())),
         }
+    }
+
+    /// The rows behind the cell that `beleg_zeile` and `beleg_spalte` name, counted from 0, of the report as it was in `beleg_stand`.
+    fn documents(&self, r: &Request, name: &str, (p, db, state, reach): Now, most: usize) -> Result<(Project, Documents), Failure> {
+        // The places are only right while nothing has changed.
+        if needed(r, "beleg_stand")? != state {
+            return Err(("409 Conflict", "der Bericht hat sich gerade geändert. Wähle die Zahl noch einmal".into()));
+        }
+        let place = |n: &str| needed(r, n)?.parse().map_err(|_| wrong(format!("'{n}' ist eine Zahl ab 0")));
+        let at = (place("beleg_zeile")?, place("beleg_spalte")?);
+        let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?;
+        let _turn = self.turn()?;
+        let found = documents(&p, &shown, at, most, &reach, &db).map_err(wrong)?;
+        Ok((p, found))
+    }
+
+    /// The same as a file, and what it is about.
+    fn documents_file(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>, String), Failure> {
+        let name = needed(r, "name")?;
+        let (p, found) = self.documents(r, name, self.report_now(name, person)?, MOST_IN_FILE)?;
+        let about = found.told(&p);
+        let (kind, body) = match r.value("format") {
+            Some("csv") => ("text/csv", export::csv(&p, &found.report, &found.rows).into_bytes()),
+            Some("xlsx") => (SPREADSHEET, export::xlsx(&p, &found.report, &found.rows, &about).map_err(|e| ("500 Internal Server Error", e))?),
+            _ => return Err(wrong("'format' ist csv oder xlsx".into())),
+        };
+        Ok((kind, body, found.about.join("\n")))
     }
 
     /// A planning form as an Excel file.
@@ -1870,9 +1948,14 @@ impl Web {
                 let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
                 let last = found.lines.len().checked_sub(1);
                 let labels = found.headings(|f| measure_label(&p, &shown.view.0, &shown.computed, &f.name)).split_off(found.rows.len());
-                let one = |(i, label): (usize, &String)| last.map(|l| list([text(label), text(&found.cell(l, i)), found.is_exact(l, i).to_string()]));
-                Ok(format!("{{\"zustand\":\"{state}\",\"titel\":{},{},\"summen\":{}}}", text(&shown.title),
-                    filters_json(&p, &shown), list(labels.iter().enumerate().filter_map(one))))
+                let one = |(i, label): (usize, &String)| last.map(|l| list([text(label), text(&found.cell(l, i)), found.is_exact(l, i).to_string(), found.light(l, i).map_or("null".into(), |c| text(c.name()))]));
+                Ok(format!("{{\"zustand\":\"{state}\",\"titel\":{},{},\"ampeln\":{},\"summen\":{}}}", text(&shown.title),
+                    filters_json(&p, &shown), lights_json(&p, &shown, &found), list(labels.iter().enumerate().filter_map(one))))
+            })?),
+            // The single rows behind a number of a report that somebody looks at.
+            ("GET", "/api/belege") => (JSON, self.same_for_all(r, person, |name, now| {
+                let (p, found) = self.documents(r, name, now, DOCUMENTS_SHOWN)?;
+                Ok(documents_json(&p, &found))
             })?),
             ("GET", "/api/werte") => (JSON, self.same_for_all(r, person, |name, (p, db, _, reach)| {
                 let _turn = self.turn()?;
@@ -2122,7 +2205,12 @@ impl Web {
                 if !self.may(person, |r| r.load()) {
                     return Err(forbidden("du hast keine Rechte, Daten zu laden"));
                 }
-                let load = r.value("tabelle").map_or(Load::All, Load::Table);
+                let load = match (r.value("tabelle"), r.value("bereich")) {
+                    (Some(t), _) => Load::Table(t),
+                    (_, Some(a)) if a == crate::area::SHARED || self.app().project.areas.contains_key(a) => Load::Area(a),
+                    (_, Some(a)) => return Err(wrong(format!("den Bereich '{a}' gibt es nicht"))),
+                    _ => Load::All,
+                };
                 let warnings = self.run("Seite", &person.name, load).map_err(wrong)?;
                 (JSON, format!("{{\"hinweise\":{}}}", list(warnings.iter().map(|w| text(w)))))
             }
@@ -2148,6 +2236,29 @@ impl Web {
                     return Err(forbidden("nach Personen suchen und sie löschen darf nur, wer sich anmeldet und die Rolle 'alles' hat"));
                 }
                 ("text/plain", self.someone(r, person).map_err(wrong)?)
+            }
+            // What somebody chose for a page, kept for them alone.
+            ("POST", "/api/ansicht") => {
+                let (kind, page, name) = (value("art")?, value("seite")?, value("ansicht")?);
+                let sent = saved::choice_in(&r.values);
+                let mut app = self.app();
+                let App { project, store, .. } = &mut *app;
+                if !has_page(project, &Rights::of(project, &person.roles, &person.name, store.database()), kind, page) {
+                    return Err(hidden("die Seite", page));
+                }
+                let wish = choice(&sent)?;
+                if kind == "bericht" {
+                    // What the page cannot show is not kept either.
+                    let mut own = project.clone();
+                    report_reach(&mut own, page, person, store.database())?;
+                    chosen(&own, page, &wish).map_err(wrong)?;
+                }
+                saved::save(&person.name, kind, page, name, &sent, store).map_err(wrong)?;
+                (JSON, "{}".into())
+            }
+            ("POST", "/api/ansicht_loeschen") => {
+                saved::delete(&person.name, value("art")?, value("seite")?, value("ansicht")?, &mut self.app().store).map_err(wrong)?;
+                (JSON, "{}".into())
             }
             ("POST", "/api/passwort") => {
                 if person.token.is_empty() {
@@ -2323,7 +2434,7 @@ fn planning_state(app: &App, name: &str, person: &Person) -> String {
 
 /// What stands beside every page: the last run, the last backup and what there is to see.
 fn app_state(app: &App, person: &Person, backup: &str) -> String {
-    checksum(format!("{} {backup} {:?}", state(app, person, |t| t == RUNS), app.unwritten).as_bytes())
+    checksum(format!("{} {backup} {:?}", state(app, person, |t| t == RUNS || t == VIEWS), app.unwritten).as_bytes())
 }
 
 /// The part of a planning that this person may change.
@@ -2396,7 +2507,7 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"farben\":\"{}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"paket\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        "{{\"zustand\":\"{state}\",\"farben\":\"{}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"paket\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"ansichten\":{},\"bereiche\":{{{}}}}}",
         colours(p),
         text(&name),
         person.company,
@@ -2413,11 +2524,24 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         list(p.overviews.iter().filter_map(tiles)),
         list(p.reports.iter().filter(|(n, _)| rights.report(p, n) != Reach::Nothing).map(|(n, r)| list([text(n), text(&r.title)]))),
         list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)),
+        list(saved::of(&person.name, db).iter().filter(|s| has_page(p, &rights, &s.kind, &s.page)).map(|s| {
+            let choice = saved::pairs(&s.choice);
+            list([text(&s.kind), text(&s.page), text(&s.name), list(choice.iter().map(|(n, v)| list([text(n), text(v)])))])
+        })),
         [
             areas("uebersichten", "uebersicht", p.overviews.iter().filter(|(_, o)| o.tiles.iter().any(|t| rights.report(p, &t.report.0) != Reach::Nothing)).map(|o| o.0).collect()),
             areas("berichte", "bericht", p.reports.keys().filter(|n| rights.report(p, n) != Reach::Nothing).collect()),
             areas("planungen", "planung", p.plannings.keys().filter(|n| rights.planning(p, n) != Reach::Nothing).collect()),
         ].concat().join(","))
+}
+
+/// Whether somebody may open a report or an overview.
+fn has_page(p: &Project, rights: &Rights, kind: &str, page: &str) -> bool {
+    match kind {
+        "bericht" => rights.report(p, page) != Reach::Nothing,
+        "uebersicht" => p.overviews.get(page).is_some_and(|o| o.tiles.iter().any(|t| rights.report(p, &t.report.0) != Reach::Nothing)),
+        _ => false,
+    }
 }
 
 /// Whether `host` from a request names this computer itself, with a port or without.
@@ -2516,6 +2640,49 @@ fn filters_json(p: &Project, r: &Report) -> String {
     format!("\"filter_ganz\":{more},\"filter\":{}", list(short.iter().map(|f| text(f))))
 }
 
+/// The limits of all lights, each with what they are for. Nothing if no cell can have one.
+fn lights_json(p: &Project, shown: &Report, r: &Pivot) -> String {
+    let all = if r.has_lights() { lights_text(p, shown) } else { Vec::new() };
+    list(all.iter().map(|(of, limits)| list([text(of), text(limits)])))
+}
+
+/// For each line with lights one letter for each of its cells: `g`reen, `y`ellow, `r`ed, or `-`.
+fn lit_json(r: &Pivot) -> String {
+    if !r.has_lights() {
+        return "{}".into();
+    }
+    let letter = |l: Option<Colour>| match l {
+        Some(Colour::Green) => 'g',
+        Some(Colour::Yellow) => 'y',
+        Some(Colour::Red) => 'r',
+        None => '-',
+    };
+    let line = |(n, (_, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
+        let all: String = (0..cells.len()).map(|c| letter(r.light(n, c))).collect();
+        all.contains(|c| c != '-').then(|| format!("\"{n}\":\"{all}\""))
+    };
+    format!("{{{}}}", r.lines.iter().enumerate().filter_map(line).collect::<Vec<_>>().join(","))
+}
+
+/// Which cells lead to single rows: for each of a line, and the lines that have none.
+fn open_json(p: &Project, shown: &Report, r: &Pivot) -> String {
+    documents::open(p, shown, r).map_or("null".into(), |(cells, without)| {
+        format!("{{\"zellen\":{},\"ohne\":{}}}", list(cells.iter().map(bool::to_string)), list(without.iter().map(usize::to_string)))
+    })
+}
+
+fn documents_json(p: &Project, d: &Documents) -> String {
+    let r = &d.rows;
+    let line = |(n, (keys, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
+        format!("[{},{}]", list(r.head(keys).iter().map(|k| text(k))), list((0..cells.len()).map(|c| text(&r.cell(n, c)))))
+    };
+    let texts = |all: &[String]| list(all.iter().map(|t| text(t)));
+    format!("{{\"zu\":{},\"hinweise\":{},\"merkmale\":{},\"kennzahlen\":{},\"anzahl\":{},\"summen\":{},\"daten\":{}}}",
+        texts(&d.about), texts(&d.notes), list(r.rows.iter().map(|f| label(p, f))),
+        list(r.measures.iter().map(|f| text(&measure_label(p, &d.report.view.0, &[], &f.name)))),
+        d.count, texts(&d.sums), list(r.lines.iter().enumerate().map(line)))
+}
+
 fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) -> String {
     let view = &shown.view.0;
     let line = |(i, (keys, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
@@ -2526,7 +2693,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"struktur\":{},\"uebrige\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{}}}",
+        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"struktur\":{},\"uebrige\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{},\"ampeln\":{},\"lichter\":{},\"belege\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         filters_json(p, shown),
@@ -2550,6 +2717,9 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         }),
         // Only if one can choose another one.
         if shown.any_day { text(&jssdb_types::time::format_date(shown.day.unwrap_or_else(today))) } else { "null".into() },
+        lights_json(p, shown, r),
+        lit_json(r),
+        open_json(p, shown, r),
     )
 }
 

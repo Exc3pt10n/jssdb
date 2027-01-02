@@ -36,6 +36,7 @@ fn sample() -> Plan {
             ("j", from_text(Reading { ty: Int64, meaning: Meaning::Timestamp, strict: true }, col(2))),
             ("k", from_text(Reading { ty: Int64, meaning: Meaning::Plain, strict: false }, col(2))),
             ("y", zone(ZoneFn { zone: Zone::find("Europe/Berlin").unwrap(), to_utc: true }, from_text(Reading { ty: Int64, meaning: Meaning::Instant, strict: true }, to_text(Meaning::Instant, col(0))))),
+            ("c1", call(CallFn::Split, vec![text("a-b"), text("-"), int(2)])),
             ("l1", long(LongFn::Add, vec![long(LongFn::Of, vec![col(0)]), long(LongFn::Up(3), vec![from_text(Reading { ty: Utf8, meaning: Meaning::Long(2), strict: false }, text("1.5"))])])),
             ("l2", to_text(Meaning::Long(2), long(LongFn::Down(1), vec![long(LongFn::Join, (0..4).map(|i| long(LongFn::Part(i), vec![text("V")])).collect())]))),
             ("l3", long(LongFn::ToF64(4), vec![long(LongFn::FromF64(1), vec![float(0.5)])])),

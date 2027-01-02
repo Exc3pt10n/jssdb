@@ -232,6 +232,10 @@ impl Writer {
                 self.0.extend(f.number());
                 args.iter().for_each(|a| self.expr(a));
             }
+            Expr::Call(f, args) => {
+                self.0.extend([39, *f as u8]);
+                args.iter().for_each(|a| self.expr(a));
+            }
             Expr::Round(r, a) => {
                 self.0.push(30);
                 match r {
@@ -533,6 +537,11 @@ impl Reader<'_> {
             let Some(f) = LongFn::of(kind, number) else { return err("unknown function of a long decimal") };
             let args = f.inputs().iter().map(|_| self.expr(depth + 1)).collect::<Result<_>>()?;
             return Ok(Expr::Long(f, args));
+        }
+        if tag == 39 {
+            let Some(f) = CallFn::ALL.get(usize::from(self.byte()?)) else { return err("unknown function") };
+            let args = f.inputs().iter().map(|_| self.expr(depth + 1)).collect::<Result<_>>()?;
+            return Ok(Expr::Call(*f, args));
         }
         if tag == 31 {
             let to_utc = self.flag()?;

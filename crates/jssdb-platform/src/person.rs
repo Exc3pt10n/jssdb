@@ -11,6 +11,7 @@ use crate::locks::LOCKS;
 use crate::model::{Journal, Kind, Project, Type};
 use crate::review::{COMMENTS, STEPS};
 use crate::runs::{RUNS, now, show_time};
+use crate::saved::{self, VIEWS};
 use crate::steps::Progress;
 use crate::testdata::Same;
 use crate::users::{Users, guarded, random_text, write_private};
@@ -418,6 +419,13 @@ impl Gone {
             row[i] = Value::Utf8(format!("gelöscht {}", e.number));
             fate = Fate::Changed;
         }
+        if table == VIEWS
+            && let (Value::Utf8(user), Value::Utf8(page), Value::Utf8(choice)) = (&row[0], &row[2], &row[4])
+            && (self.find(USER, user).is_some() || self.chosen(page, choice))
+        {
+            // Nobody else has any use for it, and a filter for somebody who is gone finds nothing.
+            return Fate::Gone;
+        }
         if table == LOCKS
             && let (Value::Utf8(of), Value::Utf8(v)) = (&row[2], &row[3])
             && let Some(e) = self.find(&self.same.meaning(&self.project, of), v)
@@ -453,6 +461,26 @@ impl Gone {
         self.project.traits.get(self.project.base(of)).map_or(Type::TEXT, |t| t.ty).field(of, true)
     }
 
+    /// Whether a choice that somebody kept for a page filters by a person who is gone, or sorts by their column.
+    fn chosen(&self, page: &str, choice: &str) -> bool {
+        let named = |of: &str, v: &str| self.find(&self.same.meaning(&self.project, self.project.base(of)), v).is_some();
+        // The columns are those of the choice, or else of the report.
+        let own = self.project.reports.get(page).and_then(|r| r.column.as_ref()).map(|c| c.0.clone());
+        let across = saved::pairs(choice).into_iter().find(|(n, _)| n == "spalte").map(|(_, v)| v).or(own);
+        let mut of = String::new();
+        saved::pairs(choice).into_iter().any(|(n, v)| {
+            if n == "filter" {
+                of = v;
+                return false;
+            }
+            match n.as_str() {
+                "wert" | "ausser" | "von" | "bis" => named(&of, &v),
+                "sortspalte" => across.as_ref().is_some_and(|a| named(a, &v)),
+                _ => false,
+            }
+        })
+    }
+
     /// Of the place of a comment: nothing to do, or that it has to go, or a new one.
     fn place(&self, planning: &Value, place: &Value) -> Option<Option<String>> {
         let (Value::Utf8(planning), Value::Utf8(place)) = (planning, place) else { return None };
@@ -486,7 +514,7 @@ impl Gone {
         let fields = t.schema().fields.clone();
         let columns = self.columns(name, &fields);
         let mut needed: BTreeSet<usize> = columns.keys.iter().map(|k| k.0).chain(columns.texts.iter().copied()).chain(columns.user).chain(columns.version).collect();
-        if name == LOCKS || name == COMMENTS {
+        if [LOCKS, COMMENTS, VIEWS].contains(&name) {
             needed.extend(0..fields.len());
         }
         let (needed, all): (Vec<usize>, Vec<usize>) = (needed.into_iter().collect(), (0..fields.len()).collect());
@@ -561,6 +589,7 @@ fn kind(p: &Project, name: &str, fields: &[Field]) -> &'static str {
         None if name == COMMENTS => "Kommentare",
         None if name == LOCKS => "Sperren",
         None if name == STEPS => "Freigaben",
+        None if name == VIEWS => "Ansichten",
         None if name == ERRORS => "aussortierte Zeilen",
         None if name.starts_with("plattform_") => "Ladeläufe",
         None => "nicht im Modell",

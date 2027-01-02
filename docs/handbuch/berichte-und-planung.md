@@ -44,6 +44,22 @@ Unter **Aufteilen, filtern und sortieren** änderst du nur deine Ansicht, nie de
 
 Deine Auswahl steht in der Adresse. Du kannst sie als Lesezeichen speichern oder verschicken. Wer sie öffnet, sieht dieselbe Ansicht mit den eigenen Rechten. **Zurück zum Bericht wie im Modell** nimmt alles zurück.
 
+### Eigene Ansichten
+
+Brauchst du dieselbe Auswahl öfter, gib ihr oben einen Namen und klicke auf **Ansicht speichern**. Sie steht dann links im Menü unter **Meine Ansichten**, und nur du siehst sie. Das geht bei Berichten und bei Übersichten.
+
+Gespeichert wird die Auswahl, nicht die Zahlen: Beim Öffnen siehst du immer die neuesten. Änderst du danach etwas, kannst du die Ansicht unter demselben Namen überschreiben oder unter einem anderen eine zweite anlegen. **Ansicht löschen** entfernt sie aus dem Menü, am Bericht ändert das nichts.
+
+### Ampeln
+
+In manchen Berichten steht vor einer Zahl ein Zeichen: ein grüner Kreis, ein gelbes Dreieck oder eine rote Raute. Welche Grenzen gelten, steht unter der Tabelle. Sie sind im Modell festgelegt und für alle gleich.
+
+### Belege zu einer Zahl
+
+Steht unter der Tabelle „Ein Klick auf eine Zahl zeigt ihre Belege“, dann öffnet ein Klick die einzelnen Zeilen, aus denen die Zahl entstanden ist, mit ihrer Summe zum Vergleich. Mit der Tastatur gehst du mit den Pfeiltasten zur Zahl und drückst Enter. Die Seite zeigt die ersten 500 Belege, die Dateien enthalten bis zu 100.000. Planwerte, Abweichungen und laufende Summen haben keine Belege.
+
+### Dateien, Stichtag und Zeichen
+
 **Als Excel-Datei** und **Als CSV-Datei** speichern, was du siehst. Die Dateien enthalten die genauen Werte, die Seite rundet.
 
 Manche Berichte lassen dich oben einen **Stichtag** wählen und zeigen dann den Stand dieses Tages.
@@ -110,6 +126,7 @@ Ist für eine Planung eine Freigabe vorgesehen, reichst du sie mit **Zur Freigab
 | Problem | Lösung |
 |---|---|
 | Ein Bericht fehlt im Menü | Deine Rolle erlaubt ihn nicht. Frag die Person, die JSSDB betreibt |
+| Eine gespeicherte Ansicht meldet einen Fehler | Der Bericht wurde geändert und kennt etwas aus deiner Auswahl nicht mehr. Öffne den Bericht wie im Modell, wähle neu und lösche die alte Ansicht |
 | Ein Feld lässt sich nicht ändern | Der Monat ist gesperrt oder liegt außerhalb des Zeitraums, für den geplant wird, oder du darfst ihn nur ansehen |
 | Die Zahlen sind alt | Links steht, wann zuletzt geladen wurde und ob es geklappt hat |
 | Die Seite meldet, dass sie nicht erreichbar ist | Eingaben mit Bestätigung sind gespeichert. Lade die Seite neu, sobald JSSDB wieder läuft |

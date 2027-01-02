@@ -2,10 +2,10 @@
 //! through here, so that another database could take its place.
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute_with};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CmpOp, Expr, FrameFunc, JoinKind, LongFn, Node, TextFn, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CallFn, CmpOp, Expr, FrameFunc, JoinKind, LongFn, Node, TextFn, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
 use jssdb_optimizer::Planner;
 use jssdb_sql::{Content, SqlError, Statement};
-use jssdb_storage::{Database, Room, Table};
+use jssdb_storage::{Database, ONE_ROW, Room, Table};
 use jssdb_types::{Cancel, DataType, Error, Field, Meaning, Value};
 use std::collections::{BTreeSet, HashMap};
 
@@ -62,13 +62,18 @@ pub struct Described {
 
 pub fn describe(sql: &str, db: &Database) -> Result<Described, SqlError> {
     let q = jssdb_sql::compile(sql, db)?;
-    let tables = q.plan.tables.iter().map(|t| t.0.clone()).collect();
+    let tables = q.plan.tables.iter().map(|t| t.0.clone()).filter(|t| t != ONE_ROW).collect();
     let mut columns = Vec::new();
     if let Ok(plan) = validate(q.plan.clone(), db) {
         columns = plan.output_schema().fields.iter().map(|f| f.name.clone()).collect();
         columns.truncate(columns.len() - q.hidden);
     }
     Ok(Described { columns, tables })
+}
+
+/// Whether a query yields something else at another time, although the data are the same.
+pub fn reads_clock(sql: &str, db: &Database) -> bool {
+    jssdb_sql::compile(sql, db).is_ok_and(|q| q.clock)
 }
 
 /// The plan of a query. Behind its columns there can be others that only its order needs.
@@ -126,7 +131,7 @@ fn trace(sql: &str, db: &Database) -> Option<(Origins, Looks)> {
     let mut found = t.node(&q.plan.root);
     found.truncate(found.len() - q.hidden);
     let names = plan.output_schema().fields.iter().map(|f| f.name.clone());
-    let tables = q.plan.tables.iter().map(|t| t.0.clone()).filter(|t| !t.is_empty()).collect();
+    let tables = q.plan.tables.iter().map(|t| t.0.clone()).filter(|t| t != ONE_ROW).collect();
     Some((Origins { columns: names.zip(found).collect(), rows: t.rows, tables }, Looks { inside: &t.looks.inside - &t.beside, ..t.looks }))
 }
 
@@ -219,7 +224,8 @@ impl<'a> Sharer<'a> {
                 }
                 if sum || a == Made::default() || b == Made::default() { a.with(b) } else { a.with(b).changed() }
             }
-            Expr::Long(_, args) => args.iter().map(|a| self.of(a, from)).reduce(Made::with).unwrap_or_default(),
+            Expr::Long(_, args) | Expr::Call(CallFn::Floor | CallFn::Ceil | CallFn::Trunc, args) => args.iter().map(|a| self.of(a, from)).reduce(Made::with).unwrap_or_default(),
+            Expr::Call(_, args) => args.iter().map(|a| self.of(a, from)).reduce(Made::with).unwrap_or_default().changed(),
             Expr::Compare(_, a, b) => {
                 let (a, b) = (self.of(a, from), self.of(b, from));
                 self.meet(&a, &b);
@@ -365,6 +371,10 @@ impl<'a> Tracer<'a> {
                     self.looks.inside.extend(all.into_iter().flatten());
                 }
             }
+            Expr::Call(_, args) => {
+                let all: Vec<Places> = args.iter().map(|a| self.of(a, from)).collect();
+                self.looks.inside.extend(all.into_iter().flatten());
+            }
             // Zeros in front and digits that become a number do not depend on which digits these are.
             Expr::Text(TextFn::Pad { .. }, a) => drop(self.of(a, from)),
             Expr::FromText(r, a) if r.ty == DataType::Int64 && r.meaning == Meaning::Plain => drop(self.of(a, from)),
@@ -459,7 +469,7 @@ fn of(e: &Expr, from: &[Places]) -> Places {
         Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::Zone(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => of(a, from),
         Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => &of(a, from) | &of(b, from),
         Expr::If(a, b, c) => &(&of(a, from) | &of(b, from)) | &of(c, from),
-        Expr::Long(_, args) => args.iter().flat_map(|a| of(a, from)).collect(),
+        Expr::Long(_, args) | Expr::Call(_, args) => args.iter().flat_map(|a| of(a, from)).collect(),
     }
 }
 

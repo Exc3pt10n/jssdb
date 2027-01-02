@@ -97,6 +97,27 @@ fn dates_survive_import_and_are_shown() {
     assert!(jssdb(&["append", "e", file.to_str().unwrap(), "--data", data]).unwrap_err().contains("schema"));
 }
 
+/// Nobody can read it with SQL, but it must not get in the way of a SELECT without FROM.
+#[test]
+fn a_table_without_a_name_is_one_like_others() {
+    let dir = fresh("nameless");
+    let file = dir.join("t.csv");
+    std::fs::write(&file, "x:i64\n1\n2\n").unwrap();
+    let (file, data) = (file.to_str().unwrap(), dir.join("db"));
+    let data = data.to_str().unwrap();
+    jssdb(&["import", "t", file, "--data", data]).unwrap();
+    assert!(jssdb(&["append", "", file, "--data", data]).unwrap_err().contains("no table ''"));
+    jssdb(&["import", "", file, "--data", data]).unwrap();
+    jssdb(&["append", "", file, "--data", data]).unwrap();
+    assert_eq!(jssdb(&["sql", "SELECT 3 AS a", "--data", data]).unwrap(), "a:i64\n3\n");
+    jssdb(&["drop", "", "--data", data]).unwrap();
+    assert_eq!(jssdb(&["sql", "SELECT 3 AS a", "--data", data]).unwrap(), "a:i64\n3\n");
+    // A plan can be written down and read again.
+    let plan = dir.join("plan");
+    std::fs::write(&plan, jssdb(&["plan", "SELECT 3 AS a", "--data", data]).unwrap()).unwrap();
+    assert_eq!(jssdb(&["run", plan.to_str().unwrap(), "--data", data]).unwrap(), "a:i64\n3\n");
+}
+
 #[test]
 fn a_time_limit_stops_a_query() {
     let dir = fresh("timeout");

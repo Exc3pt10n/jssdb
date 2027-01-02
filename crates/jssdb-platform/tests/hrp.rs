@@ -250,8 +250,11 @@ fn a_fixed_day_stays_and_mistakes_are_named() {
     f.change("rollen/leitung.yaml", "aus: zustaendig", "aus: personen");
     f.write("sichten/roh.sql", "SELECT person FROM pa0002_roh");
     f.write("sichten/roh.yaml", "sicht: roh\naus: sichten/roh.sql\nmerkmale: [person]\n");
+    f.write("sichten/jetzt.sql", "SELECT person FROM personen WHERE gueltig_ab <= CURRENT_DATE");
+    f.write("sichten/jetzt.yaml", "sicht: jetzt\naus: sichten/jetzt.sql\nmerkmale: [person]\n");
     let e = f.app(&["pruefen"]).unwrap_err();
     for want in [
+        "sichten/jetzt.sql:1: die Sicht fragt nach der aktuellen Zeit. Nimm ':stichtag'",
         "uebersichten/qualifikation.yaml:9: der Bericht 'luecken' braucht auch 'stichtag: waehlbar'",
         "tabellen/beziehungen.yaml:8: 'gilt' braucht Merkmale vom Typ datum, 'ziel' ist es nicht",
         "sichten/abgleich.sql:1: 'verlangt' muss vom Typ ganzzahl sein, nicht gleitkomma",
