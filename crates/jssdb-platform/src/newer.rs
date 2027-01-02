@@ -64,7 +64,7 @@ fn newest(all: &Value, own: &str) -> Option<Option<String>> {
     let own = version(own)?;
     let found = all.as_array()?.iter()
         .filter(|r| r["draft"] != true && (own[0] == 0 || r["prerelease"] != true))
-        .filter(|r| r["assets"].as_array().is_some_and(|a| a.iter().any(|f| f["name"] == "SHA256SUMS")))
+        .filter(|r| r["assets"].as_array().is_some_and(|a| a.iter().any(|f| f["name"] == "SHA256SUMS" && f["state"] == "uploaded")))
         .filter_map(|r| version(r["tag_name"].as_str()?.strip_prefix('v')?))
         .max();
     Some(found.filter(|v| *v > own).map(|[a, b, c]| format!("{a}.{b}.{c}")))
@@ -82,13 +82,13 @@ mod tests {
 
     #[test]
     fn only_a_newer_version_is_news() {
-        let out = |tag: &str, prerelease: bool| json!({"tag_name": tag, "draft": false, "prerelease": prerelease, "assets": [{"name": "x.zip"}, {"name": "SHA256SUMS"}]});
+        let out = |tag: &str, prerelease: bool| json!({"tag_name": tag, "draft": false, "prerelease": prerelease, "assets": [{"name": "x.zip", "state": "uploaded"}, {"name": "SHA256SUMS", "state": "uploaded"}]});
         let all = json!([out("v0.9.0", true), out("v0.10.1", true), out("v0.10.0", true), out("nightly", true), out("v7", true), out("v1.0.0-rc.1", true)]);
         assert_eq!(newest(&all, "0.9.0"), Some(Some("0.10.1".into())));
         assert_eq!(newest(&all, "0.10.1"), Some(None));
         assert_eq!(newest(&all, "0.11.0"), Some(None));
         // Published, but its files are still being built.
-        let all = json!([{"tag_name": "v0.11.0", "draft": false, "prerelease": true, "assets": [{"name": "x.zip"}]}, out("v0.10.1", true)]);
+        let all = json!([{"tag_name": "v0.11.0", "draft": false, "prerelease": true, "assets": [{"name": "x.zip", "state": "uploaded"}, {"name": "SHA256SUMS", "state": "starter"}]}, out("v0.10.1", true)]);
         assert_eq!(newest(&all, "0.9.0"), Some(Some("0.10.1".into())));
         // Who runs a finished version is not led to a preview.
         let all = json!([out("v1.1.0", true), out("v1.0.1", false), {"tag_name": "v3.0.0", "draft": true}]);

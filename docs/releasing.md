@@ -20,7 +20,7 @@ The workflow "Release" (`.github/workflows/release.yml`) does the rest, from the
 - refuses a tag that does not match `Cargo.toml` and the change log, and a commit that is not in the history of `main`,
 - runs "Checks", unless they have passed for this commit on `main`,
 - builds and tries both packages with the same steps as for a pull request, so what is handed out is exactly what was tried,
-- adds the files only if all of that has passed and each still has the checksum from where it was built. `SHA256SUMS` comes last, and JSSDB tells nobody about a version without it.
+- adds the files only if all of that has passed and each still has the checksum from where it was built. `SHA256SUMS` comes last, and JSSDB tells nobody about a version without it. Only the program 0.2.0 does not know that yet: it names a newer version as soon as that is published, also while its files are being built.
 
 **A release that has its files already is left alone.** So the finished draft of 0.2.0, which was made before this workflow, keeps the files that were tried when it is published.
 
