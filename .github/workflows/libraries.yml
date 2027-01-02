@@ -1,5 +1,6 @@
 # Compares the libraries in Cargo.lock with the known vulnerabilities of https://rustsec.org, every day, because new ones
-# are found in libraries that have not changed. What happens then is in SECURITY.md.
+# are found in libraries that have not changed. What happens then is in SECURITY.md. Also checks that the license of each
+# library allows to sell JSSDB; see deny.toml.
 name: Libraries
 
 on:
@@ -15,6 +16,7 @@ on:
       - .github/workflows/libraries.yml
       - Cargo.lock
       - .cargo/audit.toml
+      - deny.toml
       - crates/jssdb-platform/browser/package-lock.json
   push:
     branches: [main]
@@ -29,6 +31,7 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: "1.101.0"
   CARGO_AUDIT: "0.23.0"
+  CARGO_DENY: "0.22.3"
 
 defaults:
   run:
@@ -52,15 +55,31 @@ jobs:
           path: audit
           key: cargo-audit-${{ env.CARGO_AUDIT }}-${{ runner.os }}
 
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: deny
+        with:
+          path: deny
+          key: cargo-deny-${{ env.CARGO_DENY }}-${{ runner.os }}
+
       - name: Install cargo-audit
         if: steps.tool.outputs.cache-hit != 'true'
         run: cargo install cargo-audit --version "$CARGO_AUDIT" --locked --root audit
+
+      - name: Install cargo-deny
+        if: steps.deny.outputs.cache-hit != 'true'
+        run: cargo install cargo-deny --version "$CARGO_DENY" --locked --root deny
 
       # Also refuses libraries that were withdrawn, or that can break the safety of memory.
       - name: Libraries of the program
         run: |
           set -o pipefail
           audit/bin/cargo-audit audit --deny unsound --deny yanked 2>&1 | tee found.txt
+
+      - name: Licenses of the libraries
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          deny/bin/cargo-deny --color never check licenses 2>&1 | tee found-licenses.txt
 
       # They only run in the checks, and are in nothing that is handed out.
       - name: Libraries of the browser tests
@@ -101,14 +120,14 @@ jobs:
           TITLE: The daily check of the libraries fails
         run: |
           # Without what differs in every run, such as the number of known vulnerabilities.
-          touch found.txt found-browser.txt
-          grep -hE '^(Crate|Version|ID|Title|Severity|Solution|error):?|severity|GHSA-' found.txt found-browser.txt | sort -u > same.txt || true
+          touch found.txt found-licenses.txt found-browser.txt
+          grep -hE '^(Crate|Version|ID|Title|Severity|Solution|error):?|severity|GHSA-' found.txt found-licenses.txt found-browser.txt | sort -u > same.txt || true
           mark="<!-- findings $(sha256sum < same.txt | cut -d' ' -f1) -->"
           {
             echo "$mark"
             echo "@$GITHUB_REPOSITORY_OWNER [This run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) failed. What to do is in [SECURITY.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main/SECURITY.md#vulnerabilities-in-libraries). Close this issue when the check passes again."
             echo '```'
-            { cat found.txt found-browser.txt | head -c 50000; } || true # cat fails if head stops reading
+            { cat found.txt found-licenses.txt found-browser.txt | head -c 50000; } || true # cat fails if head stops reading
             echo
             echo '```'
           } > issue.md

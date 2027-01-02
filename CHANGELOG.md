@@ -64,6 +64,7 @@ Noch in Arbeit.
 - `ARG_MAX` und `ARG_MIN` in SQL sind je nach Zahl der Gruppen 2- bis 60-mal so schnell.
 - Gesamtsummen, kleinste und größte Werte über ganze Tabellen im Speicher brauchen in SQL weniger als die Hälfte der Zeit.
 - Ist eine Tabelle in MySQL oder MariaDB gesperrt, endet ein Lauf nach einer Minute mit einer Meldung, statt zu warten.
+- `Lizenzen-Dritter.txt` in beiden Paketen nennt jetzt auch die Lizenzen der Passwortliste und der Systemtabellen, die JSSDB mitbringt.
 
 ## 0.2.0
 

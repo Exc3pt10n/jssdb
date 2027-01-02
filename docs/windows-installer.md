@@ -20,7 +20,7 @@ Needed: Rust with the target `x86_64-pc-windows-gnu`, the packages `clang lld ll
 - **Linked with lld, not with GNU ld.** The version of Ubuntu 24.04 (2.41) writes 32-bit relocations for the offsets of thread-local variables.
   Windows loads a program to another address on every start and shifts them, so the first installer crashed at once. Wine does not move programs and hid it. `verschieben.py` refuses such
   relocations and moves the program as Windows does; `build.sh` then runs the moved one with the example.
-- **License notices** of all crates in the program are collected by `lizenzen.py`, which fails if a crate has none.
+- **License notices** of all crates in the program are collected by `lizenzen.py`, which fails if a crate has none. Data of others that are compiled into the program have theirs in `packaging/lizenzen`.
 
 ## Trying it on a real Windows
 

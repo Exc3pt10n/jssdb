@@ -105,7 +105,7 @@ Windows, including the comparison with DuckDB and loading from PostgreSQL. The c
 If the platform or the command line changes, a second workflow uses its pages in a real browser. How to run
 these tests is in [platform.md](docs/platform.md#testing-the-pages). They cover Chromium only.
 
-Every day, and when a library changes, a third one looks for [known vulnerabilities](SECURITY.md#vulnerabilities-in-libraries) in the libraries.
+Every day, and when a library changes, a third one looks for [known vulnerabilities](SECURITY.md#vulnerabilities-in-libraries) in the libraries. It also refuses libraries whose license does not allow a commercial license of JSSDB ([deny.toml](deny.toml)).
 
 ## Documentation
 
@@ -154,5 +154,6 @@ JSSDB is dual-licensed:
 - **Commercial**: a separate license for uses that do not fit the AGPL. Contact:
   [kontakt@jansesoft.de](mailto:kontakt@jansesoft.de).
 
-The third-party crates listed in `Cargo.lock` keep their own licenses. For contributions see
+The third-party crates listed in `Cargo.lock` keep their own licenses. All of them allow use in
+commercial products and ask for their notices, which every package has in `Lizenzen-Dritter.txt`. For contributions see
 [CONTRIBUTING.md](CONTRIBUTING.md).
