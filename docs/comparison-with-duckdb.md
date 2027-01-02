@@ -12,6 +12,22 @@ A fixed set of 72 queries stands for the work of JSSDB. It answers one question:
 
 A query that fails or gives another result than DuckDB has no ratio. It is listed, and the goal is not reached while there is one.
 
+## State
+
+2 January 2027, a cloud machine with 4 threads, DuckDB 2.0.1, JSSDB at 0546add, before the work on speed (`benchmarks/results/duckdb-2027-01-02-cloud.tsv`, one run of the whole set).
+Below 1, JSSDB is faster.
+
+| Area | Mean ratio | JSSDB faster | More than twice as long |
+|---|--:|--:|---|
+| `reports` | 1.47 | 10 of 20 | `statistics` 99, `medians` 26, `one_document` 7.2, `large_documents` 2.7, `totals` 2.4, `top_customers` 2.3 |
+| `planning` | 0.99 | 5 of 9 | `drop_a_version` 2.5, `plan_and_actual` 2.1 |
+| `joins` | 1.09 | 7 of 22 | `q1` 2.2 |
+| `large` | 1.32 | 2 of 10 | `since_a_day` 4.6, `largest_rows` 2.3, `two_regions` 2.1 |
+| `changes` | 4.26 | 2 of 11 | `update_a_month` 20, `delete_a_month` 20, `merge_small` 9.7, `transform` 7.2, `merge_large` 6.7, `delete_scattered` 5.8, `update_from_table` 4.0, `totals_as_table` 4.0 |
+| **Average** | **1.55** | 26 of 72 | 20 |
+
+So the goal is not reached. All 72 results agree with DuckDB's.
+
 ## The areas
 
 | Area | Queries | Data | Memory for each of the two |

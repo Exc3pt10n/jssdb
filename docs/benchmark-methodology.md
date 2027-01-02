@@ -1,5 +1,7 @@
 # Benchmark methodology
 
+This is about `jssdb-bench`. The fixed set of queries that decides how JSSDB compares with DuckDB is [described on its own](comparison-with-duckdb.md).
+
 `--plain` switches dictionary encoding off and `--only` selects queries.
 
 `benchmarks/run.ps1` runs three configurations, one after the other: one thread pinned to a

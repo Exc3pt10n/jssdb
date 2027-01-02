@@ -3,7 +3,7 @@
 //!
 //! docs/comparison-with-duckdb.md says what is measured and how to read it. Both programs run as they do for users: JSSDB as a
 //! server with PostgreSQL's protocol, DuckDB as its command line. The time goes from sending the text of a query to its last row.
-//! `DIR` keeps the data, about 12 GB, for the next run. `--small` takes a hundredth of the rows, to try the queries.
+//! `DIR` keeps the data, about 15 GB, for the next run. `--small` takes a hundredth of the rows, to try the queries.
 
 use postgres::{Client, NoTls, SimpleQueryMessage};
 use std::fmt::Write as _;
@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 type Failure = Box<dyn std::error::Error>;
 type Rows = Vec<Vec<String>>;
+/// The times in ms of JSSDB and of DuckDB for a query, or what went wrong.
+type Measured = Result<[Vec<f64>; 2], String>;
 
 /// An area with its tables, each from the Parquet file of that name, and the memory in MiB for each of the two.
 /// JSSDB gets half of it for the columns that it keeps and half for a query, DuckDB all of it as one limit.
@@ -257,12 +259,12 @@ impl Setup {
         Ok(())
     }
 
-    /// Times in ms of JSSDB and DuckDB for each query, or what went wrong.
-    fn measure(&self, area: &str, memory: usize, queries: &[&Query]) -> Result<Vec<Result<[Vec<f64>; 2], String>>, Failure> {
+    /// Runs the queries of an area in rounds.
+    fn measure(&self, area: &str, memory: usize, queries: &[&Query]) -> Result<Vec<Measured>, Failure> {
         let (mut j, mut d) = (self.server(area, memory)?, self.duck(area, memory)?);
         let here = slashes(&self.dir) + "/";
         let fill = |sql: &str, files: &str| sql.replace("$FILES/", files).replace("$HALF", &(self.rows / 2).to_string());
-        let mut all: Vec<Result<[Vec<f64>; 2], String>> = queries.iter().map(|_| Ok([vec![], vec![]])).collect();
+        let mut all: Vec<Measured> = queries.iter().map(|_| Ok([vec![], vec![]])).collect();
         // The first round warms up and compares the results.
         for round in 0..=self.reps {
             for (q, out) in queries.iter().zip(&mut all) {
