@@ -78,7 +78,12 @@ impl Address {
         let (rest, options) = rest.split_once('?').unwrap_or((rest, ""));
         let (server, path) = rest.split_once('/').unwrap_or((rest, ""));
         let host = server.rsplit_once('@').map_or(server, |s| s.1);
-        let port = if host.rsplit_once(':').is_some_and(|p| p.1.parse::<u16>().is_ok()) { "" } else if scheme == "https" { ":443" } else { ":80" };
+        // Only an address of version 6 has colons of its own, and stands in brackets.
+        let port = match host.rsplit_once(':').filter(|p| !p.1.contains(']')) {
+            Some(_) => "",
+            None if scheme == "https" => ":443",
+            None => ":80",
+        };
         // The same rules as for brokers.
         let shown = format!("{scheme}://{server}{port}");
         let parts = Parts::read(&shown, &format!("{scheme}://"), example)?;
@@ -90,6 +95,9 @@ impl Address {
         }
         if scheme == "https" && *trust == Trust::Unencrypted {
             return Err(format!("'--unverschluesselt' geht nur mit einer Adresse, die mit {prefix}http:// beginnt"));
+        }
+        if let Some(o) = options.split('&').find(|o| is_secret(o)) {
+            return Err(format!("'{}' sieht aus wie ein Geheimnis. Es gehört nicht in die Adresse, sonst ist es überall zu lesen", o.split('=').next().unwrap_or("")));
         }
         let options = options.split('&').filter_map(|o| o.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect();
         let url = format!("{scheme}://{host}/{path}").trim_end_matches('/').to_string();
@@ -106,6 +114,32 @@ impl Address {
 /// Whether text can be a part of an address as it is.
 pub fn is_plain(s: &str) -> bool {
     s.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '<' | '>' | '\\' | '#'))
+}
+
+/// Whether a parameter such as `api_key=...` is one that nobody else may read.
+pub fn is_secret(option: &str) -> bool {
+    let name: String = option.split('=').next().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    ["token", "secret", "password", "passwort", "passwd", "apikey", "accesskey", "signature"].iter().any(|w| name.contains(w)) || ["key", "sig", "auth", "pwd"].contains(&name.as_str())
+}
+
+/// As a part of an address or a form.
+pub fn encoded(s: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+    s.bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// What a service says, without the secrets that it may repeat and in one line.
+pub fn harmless(text: &str, secrets: &[&str]) -> String {
+    let mut text: String = text.to_string();
+    for s in secrets.iter().filter(|s| !s.is_empty()) {
+        let url = encoded(s);
+        let inside = Json::String(s.to_string()).to_string();
+        let code = BASE64_STANDARD.encode(s);
+        for form in [*s, &url, &url.replace("%20", "+"), &url.to_lowercase(), &inside[1..inside.len() - 1], &code] {
+            text = text.replace(form, "...");
+        }
+    }
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 /// The header `Authorization` for a user with a password.
@@ -134,7 +168,7 @@ pub fn token(agent: &Agent, url: &str, (id, secret): (&str, &str), scope: Option
     let mut answer = patiently(|| agent.post(url).send_form(in_body.iter().copied())).map_err(failed)?;
     if [400, 401].contains(&answer.status().as_u16()) {
         // Some want both only in the header.
-        let other = agent.post(url).header("Authorization", basic(id, Some(secret))).send_form(form.iter().copied()).map_err(failed)?;
+        let other = agent.post(url).header("Authorization", basic(&encoded(id), Some(&encoded(secret)))).send_form(form.iter().copied()).map_err(failed)?;
         if other.status() == 200 {
             answer = other;
         }
@@ -142,8 +176,8 @@ pub fn token(agent: &Agent, url: &str, (id, secret): (&str, &str), scope: Option
     let status = answer.status().as_u16();
     let text = answer.body_mut().with_config().limit(TOKEN).read_to_string().map_err(failed)?;
     let v: Json = serde_json::from_str(&text).unwrap_or_default();
-    let Some(token) = v["access_token"].as_str().filter(|t| (200..300).contains(&status) && is_plain(t)) else {
-        let why = v["error_description"].as_str().or(v["error"].as_str()).map_or(String::new(), |w| format!(": {}", w.chars().take(300).collect::<String>()));
+    let Some(token) = v["access_token"].as_str().filter(|t| (200..300).contains(&status) && !t.is_empty() && is_plain(t)) else {
+        let why = v["error_description"].as_str().or(v["error"].as_str()).map_or(String::new(), |w| format!(": {}", harmless(w, &[secret]).chars().take(300).collect::<String>()));
         return Err(format!("die Anmeldung bei {url} ist abgelehnt (Status {status}){why}"));
     };
     let seconds = v["expires_in"].as_u64().or_else(|| v["expires_in"].as_str()?.parse().ok()).unwrap_or(300).min(86_400);
@@ -155,7 +189,7 @@ pub fn token(agent: &Agent, url: &str, (id, secret): (&str, &str), scope: Option
 const WAITS: [u64; 5] = [1, 3, 8, 20, 45];
 /// So often a connection is tried again that did not come about.
 const CONNECTS: usize = 2;
-/// A service that wants a longer pause has to wait for the next run.
+/// A service that wants longer pauses than these together has to wait for the next run.
 const LONGEST: u64 = 5 * 60;
 
 /// How many seconds the service asks to wait: a number or a point in time.
@@ -168,17 +202,28 @@ fn retry_after(head: &HeaderMap) -> Option<u64> {
     Some(at.as_second().saturating_sub(jiff::Timestamp::now().as_second()).max(0) as u64)
 }
 
+/// Whether a failure may be over in a moment. A wrong certificate stays wrong.
+pub fn passes(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::Io(e) => !e.get_ref().is_some_and(|e| e.is::<rustls::Error>()),
+        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => true,
+        _ => false,
+    }
+}
+
 /// Ask until there is an answer that counts. A service that has too much to do says so, and most
 /// services in the cloud allow only so many questions in a minute. Only for questions that change nothing.
 pub fn patiently(mut ask: impl FnMut() -> Result<Response<Body>, ureq::Error>) -> Result<Response<Body>, ureq::Error> {
+    let mut waited = 0;
     for (i, wait) in WAITS.into_iter().enumerate() {
         let done = ask();
         let wait = match &done {
             Ok(a) if [429, 502, 503, 504].contains(&a.status().as_u16()) => retry_after(a.headers()).unwrap_or(wait),
-            Err(ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound) if i < CONNECTS => wait,
+            Err(e) if i < CONNECTS && passes(e) => wait,
             _ => return done,
         };
-        if wait > LONGEST {
+        waited += wait;
+        if waited > LONGEST {
             return done;
         }
         // Gives the connection back before the pause.
@@ -206,7 +251,10 @@ mod tests {
         assert!(read("odata:https://h/x", &Trust::Unencrypted).unwrap_err().contains("odata:http://"));
         assert!(read("odata:http://h/x", &Trust::Unencrypted).is_ok());
         assert!(Address::check("odata:http://h/x", "odata:", "").is_ok());
-        for a in ["odata:https://a:b@h/x", "odata:ftp://h/x", "odata:https://h/x y", "https://h/x", "odata:https://h,i/x", "odata:https:///x", "odata:https://h/ü", "odata:https://h/x#y", "odata:https://h?x#y", "odata:https://a@b\\c/x"] {
+        assert_eq!(of("odata:https://[::1]/x", &Trust::System), Ok(is("https://[::1]/x", None, 0)));
+        assert_eq!(harmless("a b&c=\"d\n\u{1b}[0m a+b%26c%3D%22d a b&c=\\\"d", &["a b&c=\"d", ""]), "...  [0m ... ...");
+        for a in ["odata:https://a:b@h/x", "odata:ftp://h/x", "odata:https://h/x y", "https://h/x", "odata:https://h,i/x", "odata:https:///x", "odata:https://h/ü", "odata:https://h/x#y", "odata:https://h?x#y", "odata:https://a@b\\c/x",
+            "odata:https://h:99999/x", "odata:https://h:abc/x", "odata:https://h:/x", "odata:https://[::1]:abc/x", "odata:https://h/x?api_key=a", "odata:https://h/x?a=b&token=c"] {
             assert!(read(a, &Trust::System).is_err(), "{a}");
         }
         for (url, want) in [("http://localhost:80/x", Way::Direct), ("https://127.0.0.1", Way::Direct), ("http://[::1]:5/x", Way::Direct), ("https://localhost.firma.de/x", Way::Proxy), ("https://firma.de", Way::Proxy)] {
@@ -244,14 +292,14 @@ mod tests {
     fn programs_sign_in_with_a_secret() {
         let (url, server) = serve(&[
             ("200 OK", r#"{"access_token": "abc", "expires_in": "3600"}"#), ("401 X", ""), ("200 OK", r#"{"access_token": "def"}"#),
-            ("400 X", r#"{"error": "invalid_client", "error_description": "Falsch"}"#), ("401 X", ""),
+            ("400 X", r#"{"error": "invalid_client", "error_description": "Falsch: geheim\nx"}"#), ("401 X", ""),
         ]);
         let agent = agent(&Trust::System, way(&url), Duration::from_secs(20)).unwrap();
         let (t, until) = token(&agent, &url, ("id", "g&h"), Some("a b")).unwrap();
         assert!(t == "abc" && until > Instant::now() + Duration::from_secs(3000));
         assert_eq!(token(&agent, &url, ("id", "x"), None).unwrap().0, "def");
         let e = token(&agent, &url, ("id", "geheim"), None).unwrap_err();
-        assert!(e.contains("Status 400): Falsch") && !e.contains("geheim"), "{e}");
+        assert!(e.contains("Status 400): Falsch: ... x") && !e.contains("geheim"), "{e}");
         let asked = server.join().unwrap();
         assert!(asked[0].ends_with(" grant_type=client_credentials&scope=a+b&client_id=id&client_secret=g%26h"), "{}", asked[0]);
         assert!(asked[2].to_lowercase().contains("authorization: basic") && !asked[2].contains("client_secret"), "{}", asked[2]);
@@ -276,6 +324,19 @@ mod tests {
         assert_eq!(asked(&[("429 X\r\nRetry-After: 3600", "")]), (429, 1));
         assert_eq!(asked(&[("500 X", "")]), (500, 1));
         assert_eq!(asked(&[("302 X\r\nLocation: http://127.0.0.1:1/", "")]), (302, 1));
+    }
+
+    #[test]
+    fn what_stays_wrong_is_not_tried_again() {
+        let (url, _) = serve(&[("200 X", "")]);
+        let agent = agent(&Trust::System, Way::Direct, Duration::from_secs(20)).unwrap();
+        let url = url.replace("http:", "https:");
+        let mut n = 0;
+        let done = patiently(|| {
+            n += 1;
+            agent.get(&url).call()
+        });
+        assert!(done.is_err() && n == 1, "{n}: {done:?}");
     }
 
     #[test]
