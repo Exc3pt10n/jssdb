@@ -305,6 +305,7 @@ impl<'a> Uses<'a> {
                 self.shown(view, &(t.clone(), *line), &by, &file);
                 self.period(limit, &by, &file);
             }
+            r.documents.iter().for_each(|t| self.shown(view, t, &by, &file));
             r.measures.iter().for_each(|(m, line)| self.add(Part::column(What::View, view, m), &by, &file, *line));
             for c in &r.computed {
                 for n in formula::names(c).into_iter().filter(|n| !n.contains('.') && !r.computed.iter().any(|c| c.name == *n)) {

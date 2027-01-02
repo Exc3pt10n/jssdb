@@ -846,6 +846,19 @@ impl Checker<'_> {
     }
 
     /// Whether a report can find a rate for each row, also for planned ones.
+    fn lights(&mut self, file: &str, r: &Report) {
+        for (name, l) in &r.lights {
+            if !r.measures.iter().any(|m| m.0 == *name) && !r.computed.iter().any(|c| c.name == *name) {
+                let all = r.measures.iter().map(|m| m.0.as_str()).chain(r.computed.iter().map(|c| c.name.as_str()));
+                self.problem(file, l.line, format!("'{name}' steht weder in 'kennzahlen' noch in 'berechnet' und kann keine Ampel haben{}", hint(name, all)));
+            } else if r.convert.is_none() && r.has_unit(self.p, name) {
+                self.problem(file, l.line, format!("die Zeilen von '{name}' haben verschiedene Einheiten, also passt keine Grenze für alle. Rechne sie mit 'umrechnung' in eine um, oder nimm einen Anteil mit eigener 'einheit'"));
+            } else if r.rows.iter().chain(&r.column).any(|(t, _)| self.p.structures.contains_key(t)) && r.computed.iter().all(|c| c.name != *name || !matches!(c.how, How::Formula(_) | How::Share { .. })) {
+                self.problem(file, l.line, format!("mit einer Struktur im Bericht gilt für jede Zeile etwas anderes. Die Ampel gehört dort zur Zeile, als 'ampel' in der Datei der Struktur, nicht zu '{name}'"));
+            }
+        }
+    }
+
     fn convert(&mut self, file: &str, r: &Report, columns: &Columns) {
         let (p, Some(c)) = (self.p, &r.convert) else { return };
         let Some(rates) = p.rates.get(&c.rates.0) else {
@@ -1044,7 +1057,7 @@ impl Checker<'_> {
                 self.problem(&p.tables[n].sql.0, 1, format!("diese Tabellen lesen sich im Kreis: {}", names.join(", ")));
             }
         }
-        for own in [STATE, ERRORS, crate::build::stream::POSITIONS, crate::runs::RUNS, crate::steps::STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS] {
+        for own in [STATE, ERRORS, crate::build::stream::POSITIONS, crate::runs::RUNS, crate::steps::STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS, crate::saved::VIEWS] {
             if let Some(t) = p.tables.get(own) {
                 self.problem(format!("tabellen/{own}.yaml"), t.line, format!("den Namen '{own}' braucht die Plattform selbst"));
             }
@@ -1156,6 +1169,13 @@ impl Checker<'_> {
                 self.limit(&file, t, *line, limit);
             }
             self.convert(&file, r, &c);
+            self.lights(&file, r);
+            r.documents.iter().for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
+            for (i, (t, line)) in r.documents.iter().enumerate() {
+                if r.documents[..i].iter().any(|(n, _)| n == t) {
+                    self.problem(&file, *line, format!("'{t}' steht schon in 'belege'"));
+                }
+            }
             for (plan, line, versions) in &r.plans {
                 let Some(found) = p.plannings.get(plan) else {
                     let hint = hint(plan, p.plannings.keys().map(String::as_str));

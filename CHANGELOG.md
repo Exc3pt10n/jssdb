@@ -13,6 +13,9 @@ Noch in Arbeit.
 
 **Neu**
 
+- **Eigene Ansichten**: Wer einen Bericht oder eine Übersicht gefiltert, aufgeteilt oder sortiert hat, speichert das unter einem Namen. Die Ansicht steht im Menü unter „Meine Ansichten“, nur für diese Person und immer mit den neuesten Zahlen.
+- **Ampeln** in Berichten, Kacheln und Excel-Dateien: `ampeln: {marge: {gruen_ab: 20, gelb_ab: 10}}` im Bericht oder `ampel` an der Zeile einer Struktur. Jede Farbe hat ihre eigene Form, und die Grenzen stehen unter der Tabelle.
+- **Von der Zahl zu den Belegen**: Mit `belege: [belegnr, datum, kunde]` im Bericht öffnet ein Klick auf eine Zahl die einzelnen Zeilen dahinter, mit Summe und als Excel- oder CSV-Datei. Die Rechte der Rollen gelten auch dort. Ohne `belege` zeigt ein Bericht keine einzelnen Zeilen.
 - **Prognose** in Planungen nach Monaten oder Quartalen: Mit `prognose: ja` im Modell schlägt JSSDB Werte aus dem bisherigen Verlauf vor, mit einer unteren und oberen Grenze. Jedes Verfahren muss an bekannten Monaten besser sein als der Vorjahreswert, sonst gilt dieser. Ein angefangener letzter Monat zählt nicht mit. Ein Klick übernimmt die Prognose in die Planung, dort lässt sie sich anpassen oder zurücknehmen.
 - Auffällige Ist-Werte stehen daneben, und ein Lauf weist darauf hin, wenn im letzten ganzen Monat neue dazukommen. Beides auch mit `jssdb app prognose`.
 - Dateien aus der Cloud: CSV, Excel und Parquet aus Amazon S3, aus Speichern mit demselben Protokoll und aus Azure Blob Storage, auch mit Mustern wie `lager/jahr=*/monat=*/*.parquet`. Jeder Lauf holt nur neue und geänderte Dateien. Ausprobiert mit Nachbauten auf dem eigenen Rechner, noch nicht mit einem echten Azure-Konto oder einem privaten Bucket bei Amazon.

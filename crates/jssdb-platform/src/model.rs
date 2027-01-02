@@ -1,5 +1,6 @@
 //! What a project contains, and reading it from its files.
 
+use crate::lights::Light;
 use crate::mqtt::Key;
 use crate::rest::{self, Ask, Form, Pages, Request};
 use crate::stream::About;
@@ -219,6 +220,13 @@ pub struct Total {
     pub fold: Fold,
     /// The `Merkmal` that it goes over, such as the day. Everything else is summed before.
     pub over: Option<(String, usize)>,
+}
+
+impl Total {
+    /// Whether all rows simply add up.
+    pub fn is_sum(&self) -> bool {
+        self.fold == Fold::Sum && self.over.is_none()
+    }
 }
 
 /// A column of a delivered file, or a `Kennzahl`.
@@ -576,6 +584,12 @@ pub struct Report {
     /// Whether `ist` minus plan stands beside each of them.
     pub deviation: bool,
     pub convert: Option<Convert>,
+    /// Whether a reader has chosen another unit than the first one of `convert`.
+    pub other_unit: bool,
+    /// Limits for `Kennzahlen` and computed figures.
+    pub lights: Vec<(String, Light)>,
+    /// `Merkmale` of the single rows that readers see behind a number. Without any they see none.
+    pub documents: Vec<(String, usize)>,
     pub line: usize,
 }
 
@@ -1266,7 +1280,7 @@ impl Reader<'_> {
                 continue;
             };
             let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-            inner.only(&["auswahl", "formel", "vorzeichen", "bezeichnung", "nachkommastellen", "einheit"]);
+            inner.only(&["auswahl", "formel", "vorzeichen", "bezeichnung", "nachkommastellen", "einheit", "ampel"]);
             let turned = inner.get("vorzeichen").map(|n| n.line);
             let reversed = inner.one_of("vorzeichen", &[("umgekehrt", true), ("normal", false)]).unwrap_or(false);
             let what = match (inner.get("auswahl"), inner.text("formel")) {
@@ -1311,7 +1325,8 @@ impl Reader<'_> {
                 inner.problem(*line, "'einheit' gehört zu einer 'formel'. Die Zahlen einer Auswahl haben die ihrer Kennzahl");
             }
             let label = inner.text("bezeichnung").map_or(name.clone(), |t| t.0);
-            out.push(Line { name, label, what, look: crate::structure::Look { places, unit: unit.map(|u| u.0) }, at: line });
+            let light = inner.get("ampel").and_then(|n| inner.light("ampel", n, false)).map(Box::new);
+            out.push(Line { name, label, what, look: crate::structure::Look { places, unit: unit.map(|u| u.0), light }, at: line });
         }
         out
     }
@@ -1363,6 +1378,41 @@ impl Reader<'_> {
             out.push(Computed { name, label, unit, places: places.unwrap_or(2), exact, how, line });
         }
         out
+    }
+
+    /// `ampeln: {marge: {gruen_ab: 20, gelb_ab: 10}}`.
+    fn lights(&mut self) -> Vec<(String, Light)> {
+        let all = self.entries_of("ampeln", "Kennzahlen mit ihren Grenzen, etwa marge: {gruen_ab: 20, gelb_ab: 10}");
+        all.into_iter().filter_map(|(name, node)| {
+            let light = self.light(&name, node, true)?;
+            Some((name, light))
+        }).collect()
+    }
+
+    fn light(&mut self, name: &str, node: Node, sums: bool) -> Option<Light> {
+        let line = node.line;
+        let Value::Map(entries) = node.value else {
+            self.problem(line, format!("'{name}' braucht Grenzen, etwa {{gruen_ab: 20, gelb_ab: 10}}"));
+            return None;
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        let limits = ["gruen_ab", "gruen_bis", "gelb_ab", "gelb_bis"];
+        inner.only(&[&limits[..], if sums { &["summen"] } else { &[] }].concat());
+        let mut failed = false;
+        let found = limits.map(|key| {
+            let (text, line) = inner.text(key)?;
+            let number = text.parse::<f64>().ok().filter(|n| n.is_finite() && text.chars().all(|c| c.is_ascii_digit() || "-.".contains(c)));
+            if number.is_none() {
+                failed = true;
+                inner.problem(line, format!("'{text}' ist keine Zahl wie 20 oder -0.5"));
+            }
+            number.map(|n| (n, text))
+        });
+        let sums = if sums { inner.one_of("summen", &[("ja", true), ("nein", false)]) } else { None };
+        if failed {
+            return None;
+        }
+        Light::new(found, sums, line).map_err(|m| inner.problem(line, m)).ok()
     }
 
     /// `diagramm: linien` or `diagramm: {art: linien, kennzahlen: [menge]}`.
@@ -2059,7 +2109,7 @@ impl Project {
             Some(Rates { of: of?, table: table?, from: from?, to: to?, factor: factor?, since: r.text("ab"), only: r.filters(), line: r.line })
         })?;
         p.reports = each(root, REPORTS, (&mut problems, &mut belongs), |r| {
-            r.only(&["bericht", "beschreibung", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "verlauf", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);
+            r.only(&["bericht", "beschreibung", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "verlauf", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung", "ampeln", "belege"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -2090,8 +2140,8 @@ impl Project {
             let (title, more, filters) = (r.title("bericht"), r.list("aufriss"), r.filters());
             let computed = r.computed();
             let (chart, drawn) = r.chart();
-            let convert = r.convert();
-            Some(Report { title, about: r.about(), chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, any_day, course, plans, deviation, convert, line: r.line })
+            let (convert, lights, documents) = (r.convert(), r.lights(), r.list("belege"));
+            Some(Report { title, about: r.about(), chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, any_day, course, plans, deviation, convert, other_unit: false, lights, documents, line: r.line })
         })?;
         p.overviews = each(root, OVERVIEWS, (&mut problems, &mut belongs), |r| {
             r.only(&["uebersicht", "titel", "kacheln", "filter", "stichtag"]);
