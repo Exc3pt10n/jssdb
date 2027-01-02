@@ -4,7 +4,7 @@
 
 This is the reference. The [Handbuch](handbuch/README.md) (German) shows the way step by step, with an example.
 
-State: from CSV, Excel and Parquet files, [databases](#databases-as-sources), [streams](streams.md) and [SAP](sap.md) to reports, dashboards and planning forms. It can serve other computers, encrypted and with users and rights, and ships models to a server from Git. It has not run in a company yet; see [known limitations](known-limitations.md).
+State: from CSV, Excel and Parquet files, also [from S3 and Azure](#files-from-the-cloud), [databases](#databases-as-sources), [streams](streams.md) and [SAP](sap.md) to reports, dashboards and planning forms. It can serve other computers, encrypted and with users and rights, and ships models to a server from Git. It has not run in a company yet; see [known limitations](known-limitations.md).
 
 ## First steps
 
@@ -788,7 +788,7 @@ Values that no node contains stand under `(nicht zugeordnet)`, so that nothing i
 
 ## Databases as sources
 
-`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc), and from [InfluxDB](#influxdb). Messages from Kafka or MQTT are described in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md).
+`Rohdaten` can come from a table or query in a database instead of a file in the project, and files can come [from the cloud](#files-from-the-cloud). Databases are read from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc), and there is [InfluxDB](#influxdb). Messages from Kafka or MQTT are described in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md).
 
 ```
 jssdb app quelle    verkauf erp postgresql://leser@db.firma.de:5432/erp   set up, asks for the password
@@ -966,6 +966,50 @@ InfluxDB knows no transactions: tables of one run can differ by what was written
 | 3 Enterprise, InfluxDB Cloud, company proxies | **no** |
 
 1 million points with two tags and two fields take 5 to 7 seconds until all tables are stored, and 1 second if nothing is new (versions 1.8, 2.7 and 3.12, one run each, 4-core cloud machine, 2027-01-02). The first run needed 0.9 GB of memory. The automatic tests use a stand-in that answers as these versions did.
+
+### Files from the cloud
+
+CSV, Excel and Parquet files can also come from Amazon S3, from services that speak its protocol (such as MinIO, Ceph, SeaweedFS, Cloudflare R2 or those of other providers) and from Azure Blob Storage. JSSDB lists and reads them, and never writes there:
+
+```
+jssdb app quelle    verkauf ablage s3://SCHLUESSEL@s3.eu-central-1.amazonaws.com/BUCKET/ORDNER     set up, asks for the secret key
+jssdb app quelle    verkauf ablage azure://KONTO@KONTO.blob.core.windows.net/CONTAINER/ORDNER      the same for Azure
+jssdb app quelle    verkauf ablage                                     patterns for the files there, with their number and size
+jssdb app vorschlag verkauf "auftraege/*.csv" --quelle ablage          propose a model from the last one by name
+```
+
+```yaml
+# in the file of a table with art: rohdaten
+quelle: ablage
+datei: "lager/jahr=*/monat=*/*.parquet"   # below the address of the source
+felder:
+  jahr: {typ: ganzzahl, aus_dateiname: 1}   # the first *
+  monat_nr: {typ: ganzzahl, aus_dateiname: 2}
+  filiale: text
+  menge: ganzzahl
+```
+
+Everything said about [files and patterns](#files) holds here too: each file is a delivery and counts once, `lieferung: vollstaendig` takes only the last one by name, and `blatt` chooses a sheet. What is different:
+
+- **Each part of the path may have one `*`.** What it stands for can be a column: `aus_dateiname: ja` or the number of the `*`. `vorschlag` turns folders like `jahr=2027` into columns and puts them into the key. In folders, capitals make a difference.
+- **Only new files are fetched.** Each run lists the files that fit and fetches those whose size or tag (`ETag`) is new. With the same content as an earlier one, such as a copy under another name, a file does not count again. One that was changed is another delivery, and as in the project folder, rows of the old one stay unless the key replaces them.
+- **Files deleted there stay here.** But a change to the description of the table reads all files anew. If some are gone by then, their rows are kept, and a column that they have cannot be changed or removed any more.
+- **A file is stored on this computer only while it is loaded,** in a folder inside the database directory that nobody else may open. That takes room for up to 16 files at once, or for one large one.
+- **If a transfer breaks off** or a file is replaced meanwhile, the run stops and the data stay as they were. Short failures are tried again first.
+
+| Sign-in | Address | Secret |
+|---|---|---|
+| S3: access key | `s3://SCHLUESSEL@SERVER/BUCKET` | The secret key that belongs to it |
+| Azure: shared access signature | `azure://KONTO.blob.core.windows.net/CONTAINER` | The SAS token, with `sig=` in it |
+| Azure: application in Entra ID | The same with `?mandant=MANDANT&anwendung=ANWENDUNG` | The secret of the application |
+| Azure: key of the account | `azure://KONTO@KONTO.blob.core.windows.net/CONTAINER` | The key. It can do everything, so take one of the others if you can |
+| Public files | Without `SCHLUESSEL@` or `KONTO@` | None |
+
+**Rights.** Give this access nothing but listing and reading: `s3:ListBucket` and `s3:GetObject`, in Azure the role "Storage Blob Data Reader" or a SAS with `r` and `l` for the container. The region is taken from the name of an Amazon server; for others `?region=...` sets it, and without it is `us-east-1`. Certificates, `--ca`, `--unverschluesselt` and storing the secret are as with databases. If the computer reaches the internet through a proxy, set `HTTPS_PROXY`.
+
+**Limits.** Not possible are roles and temporary keys of AWS, compressed CSV files (`.csv.gz`) and files in an archive tier. More than a million files for one table are refused. New files come with each run, not with `alle_sekunden`. Deleting [a person](#the-data-of-one-person) does not touch files in the cloud: delete the person there too. Later runs leave them out here in any case.
+
+**What it was tried with:** SeaweedFS (S3) and Azurite (Azure) on the same computer, with signatures checked, and listing a public bucket of Amazon. Not tried: a private bucket at Amazon, a real Azure account and a real sign-in with Entra ID. 5,000 small files and one of 164 MB with 6 million rows took 18.5 seconds in the first run and 0.13 in the second, when nothing was new (one run each, 4-core cloud machine, service on the same computer, 2027-01-02).
 
 ## What a run does
 

@@ -2,6 +2,7 @@
 //! and never into Git: a test and a live server read from different databases, and nobody who
 //! changes a model can have a password sent somewhere else.
 
+use crate::cloud::{self, Cloud, is_cloud};
 use crate::csv::{Bad, Format, value};
 use crate::influx::{self, Influx};
 use crate::model::{Field, hint};
@@ -177,16 +178,20 @@ pub fn check_address(address: &str) -> Result<(), String> {
         o if o.starts_with(odbc::PREFIX) => odbc::check_address(o),
         i if i.starts_with(influx::PREFIX) => influx::check_address(i),
         s if stream::is_stream(s) => stream::check_address(s),
+        c if is_cloud(c) => cloud::check_address(c),
         _ => Err(UNKNOWN.into()),
     }
 }
 
 const UNKNOWN: &str = "die Adresse muss so aussehen: postgresql://NUTZER@SERVER:5432/DATENBANK. \
-    Für andere Datenbanken, über deren ODBC-Treiber: \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\". Für InfluxDB: influxdb:https://SERVER:8086/DATENBANK. Für Ströme: kafka://NUTZER@SERVER:9092 oder mqtt://NUTZER@SERVER:8883";
+    Für andere Datenbanken, über deren ODBC-Treiber: \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\". Für InfluxDB: influxdb:https://SERVER:8086/DATENBANK. Für Ströme: kafka://NUTZER@SERVER:9092 oder mqtt://NUTZER@SERVER:8883. \
+    Für Dateien in der Cloud: s3://SCHLUESSEL@SERVER/BUCKET oder azure://KONTO@KONTO.blob.core.windows.net/CONTAINER";
 
 fn is_postgres(address: &str) -> bool {
     ["postgresql://", "postgres://"].iter().any(|p| address.starts_with(p))
 }
+
+const FILES: &str = "die Quelle '{}' ist ein Speicher für Dateien. Die Tabelle braucht 'datei', etwa umsatz/*.csv";
 
 /// The connections of one run. Each is opened when the first table needs it.
 pub struct Links {
@@ -194,11 +199,12 @@ pub struct Links {
     sources: Sources,
     open: BTreeMap<String, Box<dyn Connection>>,
     streams: BTreeMap<String, Box<dyn Stream>>,
+    clouds: BTreeMap<String, Cloud>,
 }
 
 impl Links {
     pub fn of(project: &Path) -> Links {
-        Links { project: project.into(), sources: Sources::of(project), open: BTreeMap::new(), streams: BTreeMap::new() }
+        Links { project: project.into(), sources: Sources::of(project), open: BTreeMap::new(), streams: BTreeMap::new(), clouds: BTreeMap::new() }
     }
 
     pub fn access(&self, name: &str) -> Result<Access, String> {
@@ -206,13 +212,16 @@ impl Links {
         all.get(name).cloned().ok_or_else(|| {
             let hint = hint(name, all.keys().map(String::as_str));
             format!("die Quelle '{name}' ist auf diesem Rechner nicht eingerichtet{hint} \
-                     Einrichten: jssdb app quelle PROJEKT {name} ADRESSE, etwa postgresql://NUTZER@SERVER:5432/DATENBANK, {}, {} oder {}", influx::EXAMPLE, crate::kafka::EXAMPLE, crate::mqtt::EXAMPLE)
+                     Einrichten: jssdb app quelle PROJEKT {name} ADRESSE, etwa postgresql://NUTZER@SERVER:5432/DATENBANK, {}, {}, {} oder {}", influx::EXAMPLE, crate::kafka::EXAMPLE, crate::mqtt::EXAMPLE, cloud::EXAMPLE)
         })
     }
 
     pub fn stream(&mut self, name: &str) -> Result<&mut dyn Stream, String> {
         if !self.streams.contains_key(name) {
             let access = self.access(name)?;
+            if is_cloud(&access.address) {
+                return Err(FILES.replace("{}", name));
+            }
             if !stream::is_stream(&access.address) {
                 return Err(format!("die Quelle '{name}' ist eine Datenbank. Die Tabelle braucht 'abfrage' statt 'thema'"));
             }
@@ -222,11 +231,27 @@ impl Links {
         self.streams.get_mut(name).map(|c| &mut **c as _).ok_or_else(|| name.to_string())
     }
 
+    pub fn cloud(&mut self, name: &str) -> Result<&Cloud, String> {
+        if !self.clouds.contains_key(name) {
+            let access = self.access(name)?;
+            if !is_cloud(&access.address) {
+                let instead = if stream::is_stream(&access.address) { "'thema' oder 'entitaet'" } else { "'abfrage'" };
+                return Err(format!("die Quelle '{name}' ist kein Speicher für Dateien. Die Tabelle braucht {instead} statt 'datei'"));
+            }
+            let new = Cloud::connect(&access).map_err(|e| format!("Quelle '{name}': {e}"))?;
+            self.clouds.insert(name.into(), new);
+        }
+        self.clouds.get(name).ok_or_else(|| name.to_string())
+    }
+
     pub fn get(&mut self, name: &str) -> Result<&mut dyn Connection, String> {
         if !self.open.contains_key(name) {
             let access = self.access(name)?;
             if stream::is_stream(&access.address) {
                 return Err(format!("die Quelle '{name}' ist ein Strom von Nachrichten. Die Tabelle braucht 'thema' statt 'abfrage'"));
+            }
+            if is_cloud(&access.address) {
+                return Err(FILES.replace("{}", name));
             }
             let new = connect(&access).map_err(|e| format!("Quelle '{name}': {e}"))?;
             self.open.insert(name.into(), new);

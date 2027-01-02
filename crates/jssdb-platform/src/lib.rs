@@ -16,6 +16,7 @@ mod calendar;
 mod catalog;
 mod changes;
 mod check;
+mod cloud;
 mod command;
 mod company;
 mod connect;

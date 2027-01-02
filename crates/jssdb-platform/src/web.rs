@@ -1092,10 +1092,10 @@ impl Web {
             more.insert_str(0, "Lieferungen:\n");
         }
         let missing: Vec<&str> = project.tables.iter().filter(|(n, t)| {
-            !t.file.is_empty() && db.table(n).is_none() && project.deliveries(&t.file).is_ok_and(|f| f.is_empty())
+            upload::takes(t) && db.table(n).is_none() && project.deliveries(&t.file).is_ok_and(|f| f.is_empty())
         }).map(|(_, t)| t.file.as_str()).collect();
         // Somebody else, such as root, may have put them there.
-        let folders: BTreeSet<&str> = project.tables.values().filter_map(|t| t.file.rsplit_once('/')).map(|f| f.0).collect();
+        let folders: BTreeSet<&str> = project.tables.values().filter(|t| upload::takes(t)).filter_map(|t| t.file.rsplit_once('/')).map(|f| f.0).collect();
         let closed = |f: &&str| std::fs::read_dir(root.join(f)).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
         if let Some(folder) = folders.into_iter().find(closed) {
             return Err(format!("auf dem Server darf JSSDB den Ordner {} nicht lesen. Er muss dem Konto gehören, unter dem JSSDB dort läuft", root.join(folder).display()));

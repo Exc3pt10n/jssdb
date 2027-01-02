@@ -5,6 +5,7 @@ use crate::points;
 use crate::restoring::{no_backup, rehearse, restore};
 use crate::build::{Change, Load, compute, is_log_long};
 use crate::check::{check, hints};
+use crate::cloud::{Cloud, is_cloud};
 use crate::model::{hint, Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
@@ -32,7 +33,7 @@ use crate::odbc::{advice, parts};
 use crate::company::{self, Company, Way};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
 use crate::stream::is_stream;
-use crate::suggest::{check_new, sap_part, Sample, Suggestion, name_of, series, suggest, suggest_stream, suggest_table};
+use crate::suggest::{check_new, sap_part, InCloud, Sample, Suggestion, name_of, series, suggest, suggest_from, suggest_stream, suggest_table};
 use crate::web::{FOR_OTHERS, Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -58,6 +59,11 @@ jssdb app - Anwendungen aus Textdateien
            [--ca DATEI | --unverschluesselt]      eine Datenbank einrichten oder ändern, nachdem die
                                                   Verbindung geklappt hat; mit --loeschen vergessen.
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
+  jssdb app quelle     PROJEKT NAME s3://SCHLUESSEL@SERVER/BUCKET
+  jssdb app quelle     PROJEKT NAME azure://KONTO@KONTO.blob.core.windows.net/CONTAINER
+                                                  dasselbe für Dateien in der Cloud
+  jssdb app vorschlag  PROJEKT \"ORDNER/*.csv\" --quelle NAME
+                                                  ein Modell für alle Dateien, die so heißen
   jssdb app nachricht  PROJEKT                    zeigen, wer erfährt, wenn Daten nicht wie geplant laden,
                                                   Sicherungen scheitern oder die Platte voll wird
   jssdb app nachricht  PROJEKT NAME teams         einen Kanal in Teams einrichten. Fragt nach der Adresse
@@ -422,10 +428,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     match positional[..] {
         [] => say(out, USAGE),
         ["vorschlag", project, table] if source.is_some() => {
-            if sheet.is_some() {
-                return Err("--blatt geht nicht zusammen mit --quelle".into());
-            }
-            propose_table(Path::new(project), table, source.unwrap_or_default(), &Wish { name, sheet: None, area: area.as_deref(), planning }, out)
+            propose_table(Path::new(project), table, source.unwrap_or_default(), &Wish { name, sheet, area: area.as_deref(), planning }, out)
         }
         ["quelle", project] => {
             let all = Sources::of(Path::new(project)).read()?;
@@ -444,6 +447,16 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
         }
         ["quelle", project, name] => {
             let mut links = Links::of(Path::new(project));
+            if is_cloud(&links.access(name)?.address) {
+                let (all, complete) = links.cloud(name)?.overview()?;
+                if all.is_empty() {
+                    say(out, "Dort liegen keine Dateien")?;
+                }
+                for (pattern, count, bytes) in all {
+                    say(out, &format!("{pattern}: {}, {}", if count == 1 { "eine Datei".into() } else { format!("{count} Dateien") }, crate::upload::show_size(bytes)))?;
+                }
+                return if complete { Ok(()) } else { say(out, "Es gibt noch mehr, gezeigt ist nur, was unter den ersten 100.000 Dateien ist") };
+            }
             if is_stream(&links.access(name)?.address) {
                 for (topic, count) in links.stream(name)?.topics()? {
                     say(out, &count.map_or(topic.clone(), |n| format!("{topic}: etwa {n} Nachrichten")))?;
@@ -1324,7 +1337,9 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
         say(out, crate::odata::ADVICE)?;
     }
     let stream = is_stream(address);
+    let cloud = is_cloud(address);
     let found = match stream {
+        _ if cloud => Cloud::connect(&access)?.check().map(|()| "Dateien lassen sich auflisten".into())?,
         true => crate::stream::connect(&access, project, name)?.check()?,
         false => format!("{} Tabellen sind lesbar", connect(&access)?.tables()?.len()),
     };
@@ -1335,7 +1350,7 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
     })?;
     say(out, &format!(
         "'{name}' ist eingerichtet, {found}. Adresse und Passwort stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
-         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(), if address.starts_with(crate::odata::PREFIX) { "ENTITAET" } else if stream { "THEMA" } else { "TABELLE" }))
+         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(), if cloud { "\"ORDNER/*.csv\"" } else if address.starts_with(crate::odata::PREFIX) { "ENTITAET" } else if stream { "THEMA" } else { "TABELLE" }))
 }
 
 /// So many rows tell what a table is like.
@@ -1374,6 +1389,12 @@ fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: 
     let (name, area) = (wish.name.clone(), wish.area);
     let p = read(project)?;
     let mut links = Links::of(project);
+    if is_cloud(&links.access(&source)?.address) {
+        return propose_cloud(project, &p, links.cloud(&source)?, &source, table, wish, out);
+    }
+    if wish.sheet.is_some() {
+        return Err("--blatt gibt es bei --quelle nur für Excel-Dateien in der Cloud".into());
+    }
     if is_stream(&links.access(&source)?.address) {
         // The gateway of SAP puts before each name what kind of data it is.
         let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| table.strip_prefix(p)).unwrap_or(table);
@@ -1423,6 +1444,74 @@ fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: 
     write_suggestion(project, &s, None)?;
     s.questions.extend(known_before(project, &p)?);
     tell(project, &s, out)
+}
+
+/// A model for files in the cloud: `file` is one of them or a pattern.
+fn propose_cloud(project: &Path, p: &Project, cloud: &Cloud, source: &str, file: &str, wish: &Wish, out: &mut dyn Write) -> Done {
+    let (files, _) = cloud.find(file)?;
+    // The last one is most likely the latest.
+    let sample = files.iter().rev().find(|f| f.size > 0);
+    let sample = sample.ok_or_else(|| format!("'{file}' gibt es in der Quelle '{source}' nicht oder nur ohne Inhalt. Was da ist, zeigt: jssdb app quelle {} {source}", project.display()))?;
+    let last = |path: &str| path.rsplit('/').next().unwrap_or("").to_string();
+    let name = wish.name.clone().unwrap_or_else(|| {
+        let text = last(file);
+        let stem = text.rsplit_once('.').map_or(text.as_str(), |s| s.0);
+        let plain = stem.split('*').next().unwrap_or("").trim_end_matches(|c: char| !c.is_alphanumeric());
+        // Programs call parts of a table like this.
+        let telling = |n: &&str| !n.is_empty() && !["part", "data", "export"].contains(n);
+        let folder = file.rsplit('/').skip(1).find(|f| !f.contains(['*', '=']));
+        let stem = name_of(Some(plain).filter(telling).or(folder).unwrap_or(source));
+        series(&stem).map_or(stem.clone(), |(start, _)| start.trim_end_matches('_').into())
+    });
+    check_new(p, &name)?;
+    let stars: Vec<&str> = file.split('/').filter(|f| f.contains('*')).collect();
+    let values = |i: usize| files.iter().map(move |f| f.star.split('/').nth(i).unwrap_or("")).collect::<Vec<_>>();
+    let ty = |values: &[&str]| {
+        let all = |fits: &dyn Fn(&str) -> bool| values.iter().all(|v| fits(v));
+        match () {
+            _ if all(&|v| (1..=4).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())) => crate::model::Type::INTEGER,
+            _ if all(&|v| v.len() == 10 && crate::csv::value(v, crate::model::Type::DATE, &Default::default()).is_some()) => crate::model::Type::DATE,
+            _ => crate::model::Type::TEXT,
+        }
+    };
+    let folders = stars.iter().enumerate().filter_map(|(i, part)| {
+        let key = part.strip_suffix("=*")?;
+        Some((key.to_string(), i + 1, ty(&values(i)), sample.star.split('/').nth(i).unwrap_or("").to_string()))
+    }).collect();
+    let in_cloud = InCloud { source, star: (stars.len() == 1 && files.len() > 1 && last(file).contains('*')).then(|| ty(&values(0))), folders };
+
+    let path = Keep::new(&sample.name)?;
+    cloud.fetch(sample, || crate::users::create_private(&path.0)).map_err(|e| format!("{}: {e}", sample.name))?;
+    let look = Look::at(&path.0).map_err(|e| format!("{}: {e}", sample.name))?.called(&last(&sample.name));
+    let mut s = suggest_from(&crate::area::within(p, wish.area), (&name, wish.name.is_some()), file, wish.sheet.clone(), &look, Some(in_cloud)).map_err(|e| format!("{}: {e}", sample.name))?;
+    if files.len() > 1 {
+        s.questions.insert(0, format!("Auf {file} passen {} Dateien. Jede gilt als eine Lieferung, und neue kommen mit jedem Lauf dazu. Angesehen habe ich nur {}. Sind die anderen gleich aufgebaut?", files.len(), sample.name));
+    }
+    wish.grant(p, &mut s);
+    write_suggestion(project, &s, None)?;
+    s.questions.extend(known_before(project, p)?);
+    tell(project, &s, out)
+}
+
+/// A place for one file that is gone afterwards.
+struct Keep(PathBuf);
+
+impl Keep {
+    /// With the ending of `name`, if it says what kind of file it is.
+    fn new(name: &str) -> Result<Keep, String> {
+        let end = match crate::source::kind(name) {
+            crate::source::Kind::Csv => "csv".into(),
+            _ => name.rsplit('.').next().unwrap_or("").to_ascii_lowercase(),
+        };
+        // Nobody else can have guessed it.
+        Ok(Keep(std::env::temp_dir().join(format!("jssdb-{}.{end}", crate::users::random_text()?))))
+    }
+}
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Asks whether names that a proposal has brought are others for something that was there.
@@ -1576,7 +1665,7 @@ fn is_known(project: &Path, p: &Project, f: &Path) -> bool {
     let inside = |root: PathBuf| Some(f.canonicalize().ok()?.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"));
     let here = project.canonicalize().ok().and_then(inside);
     let here = here.unwrap_or_else(|| format!("daten/{}.{end}", name_of(&f.file_stem().unwrap_or_default().to_string_lossy())));
-    p.tables.values().any(|t| t.kind == Kind::Raw && (t.file.eq_ignore_ascii_case(&here) || fits(&t.file, &here).is_some()))
+    p.tables.values().any(|t| t.kind == Kind::Raw && t.origin.is_none() && (t.file.eq_ignore_ascii_case(&here) || fits(&t.file, &here).is_some()))
 }
 
 /// Files with data in the folder of `csv` that no table of the project reads.

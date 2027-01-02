@@ -266,6 +266,12 @@ impl Look {
         Ok(look)
     }
 
+    /// Of a file that has another name somewhere else, without the folder.
+    pub fn called(self, name: &str) -> Look {
+        let stem = name.rsplit_once('.').map_or(name, |n| n.0).into();
+        Look { stem, ..self }
+    }
+
     pub fn stem(&self) -> &str {
         &self.stem
     }

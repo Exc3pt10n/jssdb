@@ -391,6 +391,7 @@ impl<'a> Reading<'a> {
             Some(turn) if turn.field == f.name => Ok(Place::Meaning),
             Some(turn) if turn.value == f.name => Ok(Place::Cell),
             _ if f.from_name => {
+                let star = star.split('/').nth(f.star).unwrap_or("");
                 let v = value(star, f.ty, &Format::default());
                 v.map(Place::Fixed).ok_or_else(|| format!("'{star}' aus dem Namen der Datei ist kein Wert vom Typ {} für '{}'", f.ty.name(), f.name))
             }

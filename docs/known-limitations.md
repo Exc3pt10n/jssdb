@@ -75,7 +75,7 @@
   real server in a company yet, nor longer than an hour under load.
 - [200 people at once](platform.md#how-many-people-it-serves) are measured with 3 million rows on 4 cores. With 500 who all filter
   differently, an overview took more than 5 seconds.
-- Sources and sign-in were tried against real software where it was free to use, not against SAP, Entra ID or an Active Directory of Microsoft.
+- Sources and sign-in were tried against real software where it was free to use, not against SAP, Entra ID, a private bucket of Amazon, Azure or an Active Directory of Microsoft.
 - No comparison with PostgreSQL. The 22 queries of TPC-H agree with DuckDB at scale 0.02; what was timed are
   [queries like them](performance-results.md#joins-and-like) on made-up data of scale 1 and 5, in the cloud and with an older version on the PC. The ClickBench queries agree with DuckDB on 3,000
   made-up rows and were neither timed nor run on the real data.

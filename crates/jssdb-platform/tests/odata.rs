@@ -251,5 +251,5 @@ fn documented_tables_fit_the_format() {
             found += 1;
         }
     }
-    assert_eq!(found, 3);
+    assert_eq!(found, 4);
 }
