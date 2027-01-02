@@ -1,0 +1,85 @@
+meta	jssdb 0.3.0 (ab8013fd09, 2027-01-02) x86_64-unknown-linux-gnu	DuckDB v2.0.1	4 threads	5 runs	10000000 and 60000000 rows, scale 5
+area	query	ratio	jssdb_ms	jssdb_min	jssdb_max	duckdb_ms	duckdb_min	duckdb_max
+reports	by_region	0.52	8.27	7.67	8.91	15.91	15.21	17.91
+reports	totals	0.86	6.83	6.45	7.15	7.93	7.40	8.31
+reports	by_month	1.22	22.36	21.84	22.96	18.29	17.84	19.54
+reports	group_by_month	0.42	8.46	8.17	10.36	19.93	18.22	21.00
+reports	star	0.49	7.27	7.23	8.17	14.77	13.62	15.66
+reports	top_customers	0.47	56.77	52.66	59.77	121.14	111.79	123.67
+reports	last_month	0.62	2.07	1.71	2.09	3.35	3.21	5.30
+reports	against_last_year	0.42	11.64	10.71	13.28	27.77	26.43	28.58
+reports	share_and_running_total	0.51	16.71	15.27	18.55	32.82	30.65	34.45
+reports	active_customers	0.55	73.36	70.54	73.62	134.25	131.54	140.26
+reports	statistics	1.18	37.10	34.66	38.43	31.38	29.56	32.47
+reports	medians	0.39	94.63	93.84	95.04	243.31	239.55	267.54
+reports	text_search	0.54	21.08	19.95	24.03	39.04	37.44	40.07
+reports	largest_rows	1.60	10.36	6.62	15.74	6.49	6.33	7.37
+reports	customer_and_item	0.62	199.19	195.77	210.44	319.59	317.65	324.64
+reports	large_documents	2.17	187.01	152.45	417.39	86.14	84.40	89.08
+reports	one_document	0.51	1.41	1.18	21.41	2.78	2.53	3.13
+reports	one_customer	0.21	3.66	2.95	3.78	17.64	16.93	18.64
+reports	last_sale_of_each	1.86	984.51	968.87	996.50	529.96	520.99	539.20
+reports	seven_days	0.68	13.37	12.80	15.06	19.57	18.70	19.91
+planning	form	1.06	14.10	13.66	15.65	13.33	12.94	15.92
+planning	plan_and_actual	2.11	40.29	38.42	44.61	19.08	18.42	19.91
+planning	state_of_plan	0.71	3.75	3.64	4.46	5.31	5.05	6.20
+planning	compare_versions	0.43	2.78	2.76	3.15	6.46	6.04	6.91
+planning	items_without_sales	0.72	8.04	7.66	8.43	11.10	10.37	11.78
+planning	one_entry	0.64	1.05	0.89	1.14	1.65	1.30	1.81
+planning	copy_actual_to_plan	0.84	31.49	29.29	34.26	37.64	35.75	56.15
+planning	spread_a_total	0.70	5.21	4.51	5.69	7.49	6.17	7.95
+planning	drop_a_version	0.62	1.81	1.72	2.38	2.92	2.51	3.17
+joins	q1	1.02	136.28	131.71	143.75	133.33	125.05	138.30
+joins	q2	1.06	20.62	19.85	22.69	19.54	18.65	24.99
+joins	q3	0.67	60.89	56.53	61.46	91.22	85.96	96.07
+joins	q4	0.41	36.07	33.23	41.51	87.77	83.80	94.60
+joins	q5	0.74	71.15	66.99	75.85	96.38	93.80	107.95
+joins	q6	0.46	16.38	15.67	20.67	35.74	33.29	37.66
+joins	q7	0.72	71.59	68.17	79.01	99.44	95.12	117.04
+joins	q8	0.71	55.86	55.25	61.81	78.61	75.95	98.15
+joins	q9	0.48	150.58	142.32	159.93	315.78	305.92	333.49
+joins	q10	0.57	114.47	112.45	204.43	200.43	195.72	207.00
+joins	q11	0.66	11.49	10.84	12.45	17.36	16.55	18.35
+joins	q12	0.53	43.85	41.86	45.72	82.99	76.88	83.88
+joins	q13	0.42	124.31	121.64	131.48	295.27	290.38	314.83
+joins	q14	0.39	30.88	27.68	31.37	79.13	73.60	85.79
+joins	q15	0.58	31.62	28.95	36.02	54.39	53.80	57.95
+joins	q16	0.49	45.93	44.06	50.69	94.12	89.62	101.22
+joins	q17	0.48	38.35	35.62	40.84	79.40	76.45	85.69
+joins	q18	0.80	235.35	223.39	237.21	294.24	278.74	310.95
+joins	q19	0.51	29.27	26.78	34.27	57.19	54.23	63.49
+joins	q20	0.35	31.37	31.09	34.24	89.68	86.57	92.10
+joins	q21	0.76	146.49	144.52	150.79	192.46	189.70	196.67
+joins	q22	0.36	26.43	25.71	26.94	72.55	70.49	74.71
+large	by_region	0.88	93.41	83.92	105.32	106.55	99.33	130.79
+large	since_a_day	0.89	3.58	3.47	5.54	4.03	3.87	6.57
+large	two_regions	1.06	74.98	61.06	78.12	71.06	67.91	80.63
+large	month_and_group	0.63	183.69	181.17	191.99	292.89	289.11	299.07
+large	by_country	0.28	207.04	197.03	208.23	726.69	675.15	755.27
+large	star	0.60	67.68	63.75	71.23	112.00	107.37	116.97
+large	top_customers	0.67	740.96	681.61	810.93	1104.14	1047.12	1332.45
+large	customer_and_item	1.01	375.92	364.41	470.51	372.66	368.89	438.23
+large	largest_rows	0.85	22.19	19.77	24.78	26.05	25.03	28.37
+large	different_documents	1.16	1898.78	1862.67	1954.88	1643.93	1527.43	1668.09
+changes	load_csv	0.69	1538.29	1496.09	1626.28	2220.41	1839.42	2491.66
+changes	load_parquet	1.36	1447.23	1378.38	1514.10	1067.51	1040.85	1143.77
+changes	add_delivery	0.49	72.57	70.00	84.69	149.02	137.23	163.82
+changes	transform	0.79	832.81	812.49	1021.23	1059.03	1038.48	1213.03
+changes	totals_as_table	0.80	417.15	397.78	561.75	519.71	494.07	538.10
+changes	update_a_month	2.28	49.97	43.97	58.04	21.87	21.80	22.56
+changes	update_from_table	0.95	74.19	71.06	86.86	77.92	73.19	84.19
+changes	delete_a_month	0.75	4.30	3.94	5.74	5.77	4.96	6.04
+changes	delete_scattered	1.10	22.49	20.69	26.51	20.52	18.40	25.78
+changes	merge_large	0.69	255.68	245.47	354.91	373.20	269.27	479.50
+changes	merge_small	1.15	16.64	15.84	18.64	14.50	12.56	18.50
+summary	area	ratio
+summary	reports	0.66
+summary	planning	0.78
+summary	joins	0.57
+summary	large	0.75
+summary	changes	0.92
+summary	average of the areas	0.73
+summary	average of all queries	0.69
+summary	JSSDB faster	56 of 72
+summary	more than twice as long	3	reports/large_documents 2.2, planning/plan_and_actual 2.1, changes/update_a_month 2.3
+summary	no result	0	

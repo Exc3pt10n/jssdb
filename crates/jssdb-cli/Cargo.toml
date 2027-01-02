@@ -23,6 +23,7 @@ jssdb-parquet.workspace = true
 jssdb-optimizer.workspace = true
 jssdb-engine.workspace = true
 jssdb-platform.workspace = true
+jssdb-odbc.workspace = true
 
 # The allocator of Windows makes threads wait for each other; see docs/decisions.md.
 [target.'cfg(windows)'.dependencies]
@@ -33,7 +34,6 @@ name = "jssdb"
 path = "src/main.rs"
 
 [dev-dependencies]
-jssdb-odbc.workspace = true
 postgres = { version = "0.19", default-features = false }
 rust_xlsxwriter = "0.107"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

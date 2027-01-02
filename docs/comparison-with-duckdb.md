@@ -14,19 +14,30 @@ A query that fails or gives another result than DuckDB has no ratio. It is liste
 
 ## State
 
-2 January 2027, a cloud machine with 4 threads, DuckDB 2.0.1, JSSDB at 0546add, before the work on speed (`benchmarks/results/duckdb-2027-01-02-cloud.tsv`, one run of the whole set).
-Below 1, JSSDB is faster.
+2 January 2027, DuckDB 2.0.1, JSSDB before the work on speed (0546add with the measuring program) and after it (ab8013f). Below 1, JSSDB is faster. Each cell with two numbers
+comes from two runs of the whole set; before and after ran in turn on the same machine.
 
-| Area | Mean ratio | JSSDB faster | More than twice as long |
-|---|--:|--:|---|
-| `reports` | 1.47 | 10 of 20 | `statistics` 99, `medians` 26, `one_document` 7.2, `large_documents` 2.7, `totals` 2.4, `top_customers` 2.3 |
-| `planning` | 0.99 | 5 of 9 | `drop_a_version` 2.5, `plan_and_actual` 2.1 |
-| `joins` | 1.09 | 7 of 22 | `q1` 2.2 |
-| `large` | 1.32 | 2 of 10 | `since_a_day` 4.6, `largest_rows` 2.3, `two_regions` 2.1 |
-| `changes` | 4.26 | 2 of 11 | `update_a_month` 20, `delete_a_month` 20, `merge_small` 9.7, `transform` 7.2, `merge_large` 6.7, `delete_scattered` 5.8, `update_from_table` 4.0, `totals_as_table` 4.0 |
-| **Average** | **1.55** | 26 of 72 | 20 |
+| Area | Cloud, 4 threads: before | now | i7-13700KF, 16 threads: before | now |
+|---|--:|--:|--:|--:|
+| `reports` | 1.47, 1.40 | 0.65, 0.66 | 1.39, 1.16 | 0.54, 0.62 |
+| `planning` | 0.99, 1.02 | 0.77, 0.78 | 0.71, 0.71 | 0.63, 0.63 |
+| `joins` | 1.09, 1.08 | 0.56, 0.57 | 0.84, 0.84 | 0.52, 0.54 |
+| `large` | 1.32, 1.31 | 0.76, 0.75 | 2.68, 2.73 | 1.97, 1.84 |
+| `changes` | 4.26, 4.19 | 0.94, 0.92 | 4.76, 4.67 | 1.36, 1.32 |
+| **Average** | **1.55, 1.53** | **0.73, 0.73** | **1.60, 1.55** | **0.86, 0.88** |
+| JSSDB faster, of 72 | 26, 28 | 55, 56 | 30, 34 | 50, 50 |
+| More than twice as long | 20, 19 | 3, 3 | 21, 20 | 10, 9 |
 
-So the goal is not reached. All 72 results agree with DuckDB's.
+- **The average is reached on both machines, the limit for single queries on neither.** All results agree with DuckDB's in every run.
+- Above twice DuckDB's time in both runs, in the cloud: `update_a_month` 2.3, `plan_and_actual` 2.2 and 2.1, `large_documents` 2.0 and 2.2.
+- On the PC: in `large` `customer_and_item` 3.1 and 3.5, `top_customers` 2.9, `two_regions` 2.7, `different_documents` 2.4, `star` 2.4 and 2.3, `largest_rows` 2.1 and 2.0; in `changes` `load_parquet` 2.9, `update_a_month` 2.8 and 2.3,
+  `totals_as_table` 2.1 and 2.2. `since_a_day` was above it in one run only (2.3, then 1.2).
+- **With little memory JSSDB gains nothing from the 16 threads of the PC.** In `large`, `top_customers` takes 2.8 s there and 0.8 s with 4 threads in the cloud, `different_documents` 3.1 s and 1.9 s, `customer_and_item`
+  0.73 s and 0.36 s. DuckDB is faster on the PC in all three. The cause was not examined. System, compiler and disk differ as well.
+- **The work on speed had this set before its eyes**, so other queries have probably gained less.
+- Some times of JSSDB scatter widely on the PC, such as `last_month` from 1.1 to 37 ms, before and after. The cause is unknown.
+
+The files are `benchmarks/results/duckdb-2027-01-02-*.tsv`. That of the PC has the ratios of all four runs and the times of the last one.
 
 ### Why `update_a_month` stays above twice DuckDB's time
 
@@ -67,7 +78,7 @@ target/release/examples/measure_duckdb --jssdb target/release/jssdb --duckdb PAT
 ```
 
 - `--area NAME` and `--only TEXT` select queries, `--reps N` sets the runs (default 5), `--threads N` the threads (default: all). `--small` takes a hundredth of the rows, to see in
-  seconds whether everything works; its times say nothing. `DATA` needs about 15 GB and is kept for the next run.
+  seconds whether everything works; its times say nothing. `DATA` needs about 10 GB and is kept for the next run.
 - Without internet access for DuckDB's extensions, `--tpch FILE` names the extension `tpch`, and `--tpch-duckdb EXE` a DuckDB of the version that it is made for.
   Both are on PyPI as `duckdb-extension-tpch` and `duckdb-cli`.
 - **Both programs run as they do for users**: JSSDB as `jssdb serve` with PostgreSQL's protocol, DuckDB as its command line with a database file. The time goes from sending the text of a
