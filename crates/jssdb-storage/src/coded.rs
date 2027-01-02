@@ -26,6 +26,7 @@ pub(crate) struct Cell {
     /// `None` if there are too many different texts.
     coded: OnceLock<Option<Column>>,
     building: Mutex<()>,
+    pub(crate) zones: crate::textzones::TextZones,
 }
 
 /// Values that are copied are about to change.
@@ -47,7 +48,7 @@ impl Cell {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.coded().map_or(0, Column::heap_bytes)
+        self.coded().map_or(0, Column::heap_bytes) + self.zones.heap_bytes()
     }
 }
 

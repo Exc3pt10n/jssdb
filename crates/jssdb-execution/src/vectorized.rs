@@ -1200,7 +1200,12 @@ impl<'a> Pipeline<'a> {
             conjuncts(predicate, &mut found);
             let found = found.into_iter().filter(|(_, _, v)| !v.is_null());
             let bind = |(c, op, v): (usize, _, _)| (cols[c].expect("the predicate reads it"), op, v);
-            prune.extend(found.map(bind));
+            for (c, op, v) in found.map(bind) {
+                if !c.streamed && matches!(v, Value::Utf8(_)) {
+                    c.column.compared_with_text(jssdb_storage::parallel::available());
+                }
+                prune.push((c, op, v));
+            }
         }
         self.ops.push(Op::Filter(predicate));
     }

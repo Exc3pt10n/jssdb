@@ -16,6 +16,7 @@ mod reuse;
 mod select;
 mod spool;
 mod stored;
+mod textzones;
 pub use chunks::{Chunk, Plain};
 pub use coded::Making;
 pub use jssdb_buffer::{Buffer, Text};

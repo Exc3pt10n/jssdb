@@ -20,6 +20,10 @@ impl Input<'_> {
     /// Might any of these rows meet the condition, by the zones?
     pub(super) fn may_match(&self, op: CmpOp, v: &Value, start: usize, len: usize) -> bool {
         if !self.streamed {
+            if let Value::Utf8(v) = v {
+                let covered = start / ZONE_ROWS..(start + len).div_ceil(ZONE_ROWS);
+                return self.column.text_zones_may(covered, |low, high| may_match(op, low.cmp(v), high.cmp(v)));
+            }
             return zones_may_match(self.column.zones(), start / ZONE_ROWS..(start + len).div_ceil(ZONE_ROWS), op, v);
         }
         if !matches!(self.column.data_type(), DataType::Int64 | DataType::Float64) {
