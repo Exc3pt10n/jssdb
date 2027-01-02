@@ -22,9 +22,9 @@ use jssdb_storage::Decimals;
 use std::collections::HashMap;
 
 const PLAIN: u8 = 0;
-const PACKED: u8 = 1;
-const STEPS: u8 = 2;
-const RUNS: u8 = 3;
+pub(crate) const PACKED: u8 = 1;
+pub(crate) const STEPS: u8 = 2;
+pub(crate) const RUNS: u8 = 3;
 
 const LZ4: u8 = 1;
 const DISTINCT: u8 = 2;
@@ -96,10 +96,32 @@ fn unpack_blocks<const BITS: usize>(bytes: &[u8], n: usize, take: &mut impl FnMu
     }
 }
 
+/// Values that are unpacked at once. A multiple of 8, so that each time begins with a whole byte.
+const SOME: usize = 512;
+
+/// Pass on `n` values of 1 to 32 bits, some at a time.
+#[inline]
+pub(crate) fn some_unpacked(b: &mut Bytes, n: usize, bits: u32, mut take: impl FnMut(&[u32])) -> Result<()> {
+    let (bytes, mut some) = (b.take(packed_size(n, bits) as u64)?, [0; SOME]);
+    for at in (0..n).step_by(SOME) {
+        let some = &mut some[..SOME.min(n - at)];
+        jssdb_unpack::unpack(&bytes[at / 8 * bits as usize..], bits, some);
+        take(some);
+    }
+    Ok(())
+}
+
 /// Pass on `n` values, some at a time.
 fn unpack(b: &mut Bytes, n: usize, bits: u8, mut take: impl FnMut(&[u64])) -> Result<()> {
     if bits > 63 {
         return corrupt("too many bits");
+    }
+    if (1..=jssdb_unpack::MAX_BITS).contains(&u32::from(bits)) {
+        return some_unpacked(b, n, bits.into(), |v| {
+            let mut wide = [0; SOME];
+            wide.iter_mut().zip(v).for_each(|(w, x)| *w = u64::from(*x));
+            take(&wide[..v.len()]);
+        });
     }
     let bytes = b.take(packed_size(n, bits.into()) as u64)?;
     macro_rules! each {
@@ -110,8 +132,7 @@ fn unpack(b: &mut Bytes, n: usize, bits: u8, mut take: impl FnMut(&[u64])) -> Re
             }
         };
     }
-    each!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
-        33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63);
+    each!(33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63);
     Ok(())
 }
 
@@ -174,8 +195,8 @@ fn put(out: &mut Vec<u8>, v: &[i64], runs: bool) {
 fn same(v: i64) -> i64 {
     v
 }
-fn length(v: i64) -> u64 {
-    v as u64
+fn length(v: i64) -> usize {
+    usize::try_from(v as u64).unwrap_or(usize::MAX)
 }
 
 /// Add `n` integers to `out`, as what `f` makes of them.
@@ -201,32 +222,47 @@ pub(crate) fn integers<T: Copy>(b: &mut Bytes, n: usize, out: &mut Vec<T>, f: im
             })?;
         }
         RUNS => {
-            let count = b.u32()? as usize;
-            // Runs are not empty, and do not consist of runs.
-            if count > n || b.0.first() == Some(&RUNS) {
-                return corrupt("invalid runs");
-            }
-            let (mut values, mut lengths) = (Vec::with_capacity(count), Vec::with_capacity(count));
-            integers(b, count, &mut values, same)?;
-            if b.0.first() == Some(&RUNS) {
-                return corrupt("invalid runs");
-            }
-            integers(b, count, &mut lengths, length)?;
-            let mut left = n as u64;
-            for (v, len) in values.into_iter().zip(lengths) {
-                match left.checked_sub(len) {
-                    Some(l) => left = l,
-                    None => return corrupt("runs are too long"),
-                }
-                out.extend(std::iter::repeat_n(f(v), len as usize));
-            }
-            if left > 0 {
-                return corrupt("runs are too short");
-            }
+            let (values, lengths) = runs(b, n)?;
+            values.into_iter().zip(lengths).for_each(|(v, len)| out.extend(std::iter::repeat_n(f(v), len)));
         }
         _ => return corrupt("unknown form of integers"),
     }
     Ok(())
+}
+
+/// Add `n` codes of a dictionary to `out`. What is no u32 is no code of any dictionary.
+pub(crate) fn codes(b: &mut Bytes, n: usize, out: &mut Vec<u32>) -> Result<()> {
+    // Nearly always they are packed in a few bits, which need not become wider first.
+    if let Some((&[PACKED, a, c, d, e, f, g, h, i, bits], rest)) = b.0.split_first_chunk::<10>()
+        && let Ok(base) = u32::try_from(u64::from_le_bytes([a, c, d, e, f, g, h, i]))
+        && (1..31).contains(&bits)
+        && base < 1 << 31
+    {
+        b.0 = rest;
+        out.reserve(n);
+        return some_unpacked(b, n, bits.into(), |v| out.extend(v.iter().map(|x| base + x)));
+    }
+    integers(b, n, out, |x| u32::try_from(x).unwrap_or(u32::MAX))
+}
+
+/// Values and how often each is there, together `n` times.
+pub(crate) fn runs(b: &mut Bytes, n: usize) -> Result<(Vec<i64>, Vec<usize>)> {
+    let count = b.u32()? as usize;
+    // Runs are not empty, and do not consist of runs.
+    if count > n || b.0.first() == Some(&RUNS) {
+        return corrupt("invalid runs");
+    }
+    let (mut values, mut lengths) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    integers(b, count, &mut values, same)?;
+    if b.0.first() == Some(&RUNS) {
+        return corrupt("invalid runs");
+    }
+    integers(b, count, &mut lengths, length)?;
+    match lengths.iter().try_fold(n, |left, len| left.checked_sub(*len)) {
+        Some(0) => Ok((values, lengths)),
+        Some(_) => corrupt("runs are too short"),
+        None => corrupt("runs are too long"),
+    }
 }
 
 pub(crate) fn put_floats(out: &mut Vec<u8>, v: &[f64]) {
@@ -467,6 +503,11 @@ mod tests {
         integers(&mut b, v.len(), &mut got, |x| x).unwrap();
         assert!(b.0.is_empty());
         assert!(got == v);
+        // The codes of a dictionary, with which something must be wrong if they are no u32.
+        let (mut b, mut got) = (Bytes(&out), Vec::new());
+        codes(&mut b, v.len(), &mut got).unwrap();
+        assert!(b.0.is_empty());
+        assert!(got.iter().zip(v).all(|(c, x)| *c == u32::try_from(*x).unwrap_or(u32::MAX)) && got.len() == v.len());
         out.len()
     }
 

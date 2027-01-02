@@ -1,8 +1,8 @@
 //! Tables that are too large for the memory.
 //!
 //! `Database::load_within` says which columns of a query stay in their file. A worker reads those in pieces as
-//! large as a zone, and its batches copy from there, so nothing that a batch refers to depends on a piece.
-//! Only the dictionaries stay in memory.
+//! large as a zone. Its batches copy from there, except for narrow numbers, whose memory they share as long as they live.
+//! Whoever keeps rows of a batch copies them in any case. Only the dictionaries stay in memory.
 
 use super::*;
 use jssdb_storage::Reuse;
@@ -106,7 +106,8 @@ impl Window {
             ColumnData::Dictionary { codes, .. } => {
                 Data::Dict(codes[rows].to_vec().into(), c.stored_dictionary()?.expect("the piece has its codes"))
             }
-            ColumnData::NarrowInt64(_) | ColumnData::NarrowFloat64(_) => unreachable!("pieces are plain"),
+            ColumnData::NarrowInt64(n) => Data::NarrowI64(Cow::Owned(n.clone()), start),
+            ColumnData::NarrowFloat64(d) => Data::NarrowF64(Cow::Owned(d.clone()), start),
         };
         Ok(Vector { data, valid: piece.validity().map(|v| v[words].to_vec().into()) })
     }

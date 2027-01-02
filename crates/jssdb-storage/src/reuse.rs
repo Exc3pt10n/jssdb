@@ -6,7 +6,7 @@
 //! Each thread keeps its own, and only while a `Reuse` lives on it. Not every piece is made from a spare array, so
 //! what nobody took is given back before others are kept. There are never more than one call of `leave` brought.
 
-use crate::{Column, ColumnData, stored::Held};
+use crate::{Codes, Column, ColumnData, Narrow, stored::Held};
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -17,6 +17,18 @@ struct Spare {
     integers: Vec<Vec<i64>>,
     floats: Vec<Vec<f64>>,
     codes: Vec<Vec<u32>>,
+    shorts: Vec<Vec<u16>>,
+    bytes: Vec<Vec<u8>>,
+}
+
+impl Spare {
+    fn narrow(&mut self, n: Narrow) {
+        match n.codes {
+            Codes::U8(d) => self.bytes.extend(d.into_spare()),
+            Codes::U16(d) => self.shorts.extend(d.into_spare()),
+            Codes::U32(d) => self.codes.extend(d.into_spare()),
+        }
+    }
 }
 
 thread_local! {
@@ -59,6 +71,8 @@ impl Reuse {
                     ColumnData::Int64(d) => s.integers.extend(d.into_spare()),
                     ColumnData::Float64(d) => s.floats.extend(d.into_spare()),
                     ColumnData::Dictionary { codes, .. } => s.codes.extend(codes.into_spare()),
+                    ColumnData::NarrowInt64(n) => s.narrow(n),
+                    ColumnData::NarrowFloat64(d) => s.narrow(d.numbers),
                     _ => {}
                 }
             }
@@ -77,6 +91,14 @@ pub fn spare_floats() -> Vec<f64> {
 
 pub fn spare_codes() -> Vec<u32> {
     SPARE.with_borrow_mut(|s| s.codes.pop()).unwrap_or_default()
+}
+
+pub fn spare_shorts() -> Vec<u16> {
+    SPARE.with_borrow_mut(|s| s.shorts.pop()).unwrap_or_default()
+}
+
+pub fn spare_bytes() -> Vec<u8> {
+    SPARE.with_borrow_mut(|s| s.bytes.pop()).unwrap_or_default()
 }
 
 #[cfg(test)]

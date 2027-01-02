@@ -106,6 +106,11 @@ impl Narrow {
         Some(Narrow { base, codes })
     }
 
+    /// `None` if a code of this width could lead out of the range of i64.
+    pub fn from_parts(base: i64, codes: Codes) -> Option<Narrow> {
+        (base <= i64::MAX - i64::from(codes.max())).then_some(Narrow { base, codes })
+    }
+
     pub fn base(&self) -> i64 {
         self.base
     }
@@ -216,6 +221,11 @@ impl Decimals {
         POWERS.get(usize::from(places)).copied()
     }
 
+    /// `None` for more places than `split` finds, or if the integers could be too large to be exact as floats.
+    pub fn from_parts(numbers: Narrow, places: u8) -> Option<Decimals> {
+        (places <= MAX_PLACES && numbers.base.unsigned_abs() <= LARGEST as u64).then_some(Decimals { numbers, places })
+    }
+
     pub fn numbers(&self) -> &Narrow {
         &self.numbers
     }
@@ -241,6 +251,26 @@ impl Decimals {
         // Both parts and their sum are integers below 2^53, so this is exact.
         let (base, power) = (self.numbers.base as f64, self.power());
         each_width!(&self.numbers.codes, d => d[rows].iter().map(|c| (base + f64::from(*c)) / power).collect())
+    }
+
+    /// The same as `floats`, but without a division, which takes several times as long as all of this. Only fast if the
+    /// CPU multiplies and adds at once and the caller is compiled for that.
+    ///
+    /// Let `a` be the integer, `b` the power and `y` 1/b, rounded. `q = a * y` is off by less than two of its last
+    /// places, so `r = a - q * b` is exact. `q + r * y` differs from a/b by less than 2^-51 last places before it is
+    /// rounded once. That could only give another result if a/b lay that close to the middle between two floats. But
+    /// the middle is a number of 54 bits, and b times that is no integer below 2^53. So a/b differs from it, and then
+    /// by at least half a last place divided by b, which is more.
+    #[inline(always)]
+    pub fn floats_fused(&self, rows: Range<usize>) -> Vec<f64> {
+        let (base, power) = (self.numbers.base as f64, self.power());
+        let inverse = 1.0 / power;
+        let one = |c: f64| {
+            let a = base + c;
+            let q = a * inverse;
+            (-q).mul_add(power, a).mul_add(inverse, q)
+        };
+        each_width!(&self.numbers.codes, d => d[rows].iter().map(|c| one(f64::from(*c))).collect())
     }
 
     pub(crate) fn with(&self, numbers: Narrow) -> Decimals {
@@ -543,6 +573,28 @@ mod tests {
         let c = Column::from_values(DataType::Float64, values.clone()).unwrap().narrow().unwrap();
         assert_eq!(width(&c), 4);
         check(&c, &values);
+    }
+
+    #[test]
+    fn floats_without_a_division_have_the_same_bits() {
+        let mut seed = 5;
+        for places in 0..=MAX_PLACES {
+            for case in 0..60 {
+                let base = match case % 4 {
+                    0 => 0,
+                    1 => -(next(&mut seed) as i64 % 1_000_000),
+                    2 => (next(&mut seed) as i64) << 10,
+                    _ => -((next(&mut seed) as i64) << 10),
+                };
+                let codes: Vec<u32> = (0..20_000).map(|i| if case < 4 { i } else { next(&mut seed) as u32 }).collect();
+                let numbers = Narrow::from_parts(base, Codes::U32(codes.into())).unwrap();
+                let d = Decimals::from_parts(numbers, places).unwrap();
+                let bits = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+                assert!(bits(d.floats(0..20_000)) == bits(d.floats_fused(0..20_000)), "{places} places from {base}");
+            }
+        }
+        let zero = Decimals::from_parts(Narrow::from_parts(-5, Codes::U8(vec![5].into())).unwrap(), 2).unwrap();
+        assert_eq!(zero.floats_fused(0..1)[0].to_bits(), 0);
     }
 
     /// Any numbers in turn: all representations and bases come up, and going back to plain.
