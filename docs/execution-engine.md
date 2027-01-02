@@ -58,6 +58,7 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
   values span too many magnitudes, or contain NaN or infinity, get larger sums of their own.
 - For quantiles each worker writes down values with their groups and sorts them by group at the end. Merging workers only links these lists, and
   each group then looks for its value without sorting the rest.
+- Decimals with more than 18 digits are texts. Sums read 16 of their signs at once without a loop, and keep 128 bits for each group and a carry.
 - Helper threads start one after another and only while work is left, so that short queries
   do not pay for threads they cannot use.
 - Columns that nothing reads are not gathered.

@@ -5,6 +5,7 @@
 //! nothing. Expressions run over whole batches. Data-dependent errors count only
 //! on rows that are selected and non-null, which matches row-at-a-time semantics.
 
+mod bestby;
 mod few;
 mod group;
 mod join;
@@ -13,6 +14,7 @@ mod narrow;
 mod pack;
 mod sort;
 mod spill;
+mod longs;
 mod states;
 mod stream;
 mod values;
@@ -31,8 +33,11 @@ use jssdb_types::{
     BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Moments, Reading, Result, Rounding, Schema, Value, WideMoments, canonical_f64,
     cmp_f64, to_text,
 };
+use group::Shape;
 use join::JoinTable;
 use keyset::KeySet;
+use longs::LongSums;
+use states::GroupState;
 use sort::Top;
 use values::Values;
 use stream::{Input, Window};
@@ -587,12 +592,7 @@ impl<'a> Eval<'_, 'a> {
 
     fn long(&self, f: LongFn, args: &[Vector<'a>]) -> Result<Vector<'a>> {
         let valid = args.iter().fold(None, |all, a| both_valid(all, a.valid.clone()));
-        let mut row = Vec::new();
-        self.collect(f.output(), &active(self.sel, &valid), |i| {
-            row.clear();
-            row.extend(args.iter().map(|a| a.value(i)));
-            f.apply(&row)
-        })
+        Ok(Vector { data: longs::apply(f, args, &active(self.sel, &valid), self.batch.len)?, valid })
     }
 
     /// The values of `get` for the rows in `some`, which gives NULL for the others.
@@ -1961,22 +1961,35 @@ struct Total {
     exact: ExactSum,
     best: Value,
     squares: (Moments, Option<Box<WideMoments>>),
+    /// Of one group.
+    longs: LongSums,
     values: Option<Values>,
+    /// Of its argument.
+    ty: DataType,
+    /// Of one group, for an aggregate with two arguments.
+    by: Option<GroupState>,
 }
 
 impl<'a> Totals<'a> {
-    fn new(aggs: &'a [Aggregate], floats: &[bool], simd: SimdLevel, cancel: &'a Cancel, memory: &'a Memory) -> Self {
-        let state = |(a, float): (&Aggregate, &bool)| Total {
+    fn new(shape: &Shape<'a>, simd: SimdLevel, cancel: &'a Cancel, memory: &'a Memory) -> Self {
+        let state = |(a, args): (&'a Aggregate, &[Option<DataType>])| Total {
             rows: 0,
             int: 0,
-            bins: (*float && a.func == AggFunc::Sum).then(BinnedSum::default),
+            bins: (args[0] == Some(DataType::Float64) && a.func == AggFunc::Sum).then(BinnedSum::default),
             exact: ExactSum::new(),
             best: Value::Null,
             squares: Default::default(),
-            values: if let AggFunc::Quantile(share) = a.func { Some(Values::new(share, *float, false)) } else { None },
+            longs: LongSums::one(),
+            values: if let AggFunc::Quantile(share) = a.func { Some(Values::new(share, args[0] == Some(DataType::Float64), false)) } else { None },
+            ty: args[0].unwrap_or(DataType::Int64),
+            by: a.by.is_some().then(|| {
+                let mut one = GroupState::new(a, args, simd);
+                one.push();
+                one
+            }),
         };
-        let states = aggs.iter().zip(floats).map(state).collect();
-        Totals { aggs, states, simd, scratch: vec![], cancel, held: memory.nothing() }
+        let states = shape.states().map(state).collect();
+        Totals { aggs: shape.aggs, states, simd, scratch: vec![], cancel, held: memory.nothing() }
     }
 
     fn finish(mut self) -> Result<Vec<Value>> {
@@ -1999,6 +2012,8 @@ impl<'a> Totals<'a> {
                     });
                     all.unwrap_or_else(|| s.squares.0.finish()).map_or(Value::Null, Value::Float64)
                 }
+                AggFunc::LongSum => s.longs.finish(self.cancel)?.value(0),
+                AggFunc::ArgMin | AggFunc::ArgMax => s.by.expect("made for it").finish(s.ty, &mut self.held, self.cancel)?.value(0),
                 AggFunc::Quantile(_) => s.values.expect("made for it").finish(&mut self.held, self.cancel)?.value(0),
             })
         };
@@ -2030,6 +2045,13 @@ impl<'a> Partial<'a> for Totals<'a> {
                 continue;
             }
             let v = Eval { batch: b, sel: &b.sel, simd }.eval(e)?;
+            if let (Some(s), Some(by)) = (&mut s.by, &a.by) {
+                let by = Eval { batch: b, sel: &b.sel, simd }.eval(by)?;
+                let live = active(&b.sel, &v.valid);
+                let live = active(&live, &by.valid).into_owned();
+                s.update(&[Some(v), Some(by)], &live, &vec![0; b.len])?;
+                continue;
+            }
             let live = active(&b.sel, &v.valid);
             let n = k::count(&live);
             s.rows += n;
@@ -2057,6 +2079,7 @@ impl<'a> Partial<'a> for Totals<'a> {
                         _ => unreachable!("validated aggregate"),
                     }
                 }
+                (AggFunc::LongSum, d) => s.longs.update(d, &live, |_| 0)?,
                 (AggFunc::Quantile(_), d) => {
                     let values = s.values.as_mut().expect("made for it");
                     values.reserve(n as usize, &mut self.held)?;
@@ -2087,6 +2110,10 @@ impl Totals<'_> {
             }
             s.exact.merge(&o.exact);
             merge_best(&mut s.best, a.func, o.best);
+            s.longs.merge(0, &o.longs, 0);
+            if let (Some(s), Some(o)) = (&mut s.by, &o.by) {
+                s.merge(0, o, 0);
+            }
             if !s.squares.0.merge(&o.squares.0) {
                 s.squares.1.get_or_insert_default().merge_narrow(&o.squares.0);
             }

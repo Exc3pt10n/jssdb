@@ -95,7 +95,7 @@ no other `jssdb` command can use it meanwhile. JQIR only reads.
   [checkpoint](#checkpoints). If nothing at all is left, make room elsewhere on the disk first.
 
 **Adding rows is cheap, changing them is not.** `INSERT` writes behind the rows that are there, and running queries do not
-notice. `UPDATE` and `DELETE` copy the whole table, since running queries may still read the old one. For a moment it then exists twice, and
+notice. After an `UPDATE` or `DELETE` the next statement that reads a column [copies it](storage-design.md#noted-changes), since running queries may still read the old one. For a moment it then exists twice, and
 old versions stay in memory as long as a query uses them. Measured on a cloud machine with 4 cores and one client, median of
 20 statements, with an integer key, another integer, a float and an encoded text:
 
@@ -105,8 +105,22 @@ old versions stay in memory as long as a query uses them. Measured on a cloud ma
 | `INSERT` of 1 row between `BEGIN` and `COMMIT` | 0.3 ms | 0.3 ms |
 | `INSERT` of 1000 rows | 2.5 ms | 2.2 ms |
 | `INSERT` of 1 row with a new text | 0.4 ms | 44 ms |
-| `DELETE` of 1 row | 1.1 ms | 75 ms |
-| `UPDATE` of 1 row | 1.4 ms | 68 ms |
+| `DELETE` of 1 row | 1.0 ms | 28 ms |
+| `UPDATE` of 1 row | 1.2 ms | 30 ms |
+
+Larger changes of a table with 5M rows and 11 columns, beside DuckDB 2.0.1 on the same machine, from the [comparison](comparison-with-duckdb.md), medians of three runs:
+
+| Query | JSSDB before | JSSDB | DuckDB |
+|---|--:|--:|--:|
+| `update_a_month`: two columns of 0.2M neighboring rows | 379 ms | 65 ms | 25 ms |
+| `update_from_table`: values from another table, 0.16M scattered rows | 362 ms | 110 ms | 93 ms |
+| `delete_a_month`: 0.2M neighboring rows | 119 ms | 8 ms | 6 ms |
+| `delete_scattered`: 0.13M rows | 136 ms | 32 ms | 29 ms |
+| `merge_large`: 1M rows, half of them new | 1,901 ms | 502 ms | 427 ms |
+| `merge_small` | 149 ms | 54 ms | 18 ms |
+
+The first query on two or three columns after that takes 10 to 19 ms instead of 3. In `update_a_month`, about 20 of the 65 ms are for writing and syncing the log, which gets
+all columns of changed rows.
 
 - The first `INSERT` into a table that queries have [loaded](storage-design.md#loading-on-demand), and one from time to time when the reserved memory is used up, copies what is loaded: 49 ms here for the whole table.
 - **A new text in an encoded column** renumbers all rows, see [dictionaries](storage-design.md#dictionary-encoded-text).
@@ -135,10 +149,13 @@ On a cloud machine with 4 cores, from a table with 5M rows of an integer key, an
 | `CREATE OR REPLACE TABLE a AS` | New rows | Time |
 |---|---|---|
 | `SELECT g, k, sum(x) ... GROUP BY g, k` | 1,000 | 0.07 s |
-| `SELECT * ... WHERE id < 1000000` | 1M | 0.4 to 0.5 s |
-| `SELECT *` | 5M | 2.1 to 2.2 s |
 
-For the last one the process grew from 0.4 to 1.5 GB, since the result exists as single values before it becomes a table.
+Large results are gathered column by column, never as single values. Medians of three runs in the [comparison with DuckDB](comparison-with-duckdb.md), 5M new rows each:
+
+| Query | JSSDB before | JSSDB | DuckDB 2.0.1 | Largest memory of JSSDB |
+|---|--:|--:|--:|--:|
+| `transform`: two joins, 14 columns | 9.29 s | 0.85 s | 1.02 s | 1.6 GiB |
+| `totals_as_table`: grouping with three keys | 2.29 s | 0.42 s | 0.52 s | 0.8 GiB |
 
 ### Loading files
 
@@ -226,7 +243,7 @@ and also create, replace, [load](#loading-files) and drop them.
   means the same for all three. `SERIALIZABLE` is refused, and so are savepoints, which only the [PostgreSQL protocol](postgres.md) has.
 
 An open transaction keeps its version of the tables in memory, and its own copy of every table it has changed. This is not limited by
-the memory limit of queries. `UPDATE` and `DELETE` copy the table each time, and `COMMIT` does so once more. Rows that were only inserted are kept aside. If the transaction
+the memory limit of queries. After an `UPDATE` or `DELETE` the columns that are read next are copied, and after `COMMIT` once more. Rows that were only inserted are kept aside. If the transaction
 then reads that table, they are added to its version, and one of the next writes to the table has to copy it.
 
 ## Web pages

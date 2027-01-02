@@ -339,7 +339,7 @@ They are exact as well, but kept as [texts](storage-design.md#decimals-with-more
 
 - A smaller decimal, an i64 or a constant that meets one becomes one. An f64 makes both an f64. A product with more than 18 places is one, too, and one with more than 38 an error.
 - So `SUM(CAST(amount AS DECIMAL(38, 2)))` gives a sum that leaves the i64 range. More than 38 digits are an overflow.
-- **They are slower**: the sum of a column of 1,000,000 rows took about 0.12 s instead of 0.01, the sum of `2 * x` 0.43 s, and a comparison 0.03 s (in the cloud, with the start of the program). Take them only where 18 digits are not enough.
+- **They are slower**: on 4 cores in the cloud the sum of a column of 3M rows takes 16 ms, that of `2 * x` 51 ms, and as a window function 0.7 s, see [results](performance-results.md#sums-of-long-decimals). Take them only where 18 digits are not enough.
 - A quotient, `AVG` and `MEDIAN` are f64, and `ROUND` of a quotient rounds that f64.
 - `SUM` and `AVG` with `DISTINCT` are refused. Use `SELECT DISTINCT` in a subquery.
 - A database with such a column has [format version 3](storage-design.md#views-constraints-and-format-version-3).
@@ -395,8 +395,10 @@ for every row that passes the filters, even if `LIMIT` then drops it.
 
 **Joins.** An equality between a table and those joined before it becomes a join key, whether it stands in
 `ON` or in `WHERE`, as does one between columns that every branch of an `OR` contains. Its sides may be
-expressions, which are evaluated for every row of their side. An equality in `WHERE` that could fail therefore
-stays a condition. Tables are joined in the order written, except that one without a key waits for
+expressions, which are evaluated for every row of their side. An equality in `WHERE` that could fail, such as `z.id = t.id + 1`, therefore
+only becomes a key if there is no other between these tables and each earlier part concerns one of the two sides alone,
+with all tables that the earlier parts need joined before. Those parts are
+applied before, so the order above holds. Only an error can come up although the other side has no rows. Tables are joined in the order written, except that one without a key waits for
 the others. If none is ever found, every row meets every other. All other conditions apply after the
 joins, those of `ON` first; the optimizer moves them down if they cannot fail.
 
@@ -459,7 +461,7 @@ where that leaves a choice, the values are sorted as texts, so that results do n
 sorted by themselves.
 
 **FILTER** computes nothing for the rows that it leaves out, so `SUM(a / b) FILTER (WHERE b <> 0)` is safe. `COUNT_IF` is 0 without rows, in DuckDB it is NULL.
-Each `DISTINCT`, mode, `QUANTILE_DISC` of a text, a bool or a decimal with more than 18 digits, `STRING_AGG`, `ARG_MAX` or `ARG_MIN` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function, nor can quantiles and deviations.
+Each `DISTINCT`, mode, `QUANTILE_DISC` of a text, a bool or a decimal with more than 18 digits, or `STRING_AGG` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function, nor can `ARG_MAX`, `ARG_MIN`, quantiles and deviations.
 
 **SELECT DISTINCT** groups by all output columns, so NULLs count as equal. It applies after `GROUP BY` and `HAVING` and before
 `LIMIT`. `ORDER BY` can then use only what is selected.

@@ -688,7 +688,7 @@ impl Gen<'_> {
     fn joined_change(&mut self) -> String {
         // No two rows of u have the same id.
         self.tables = vec!["t", "u"];
-        let one = format!("t.{} = u.id", self.r.pick(&["id", "n", "k"]));
+        let one = self.r.pick(&["t.id = u.id", "t.n = u.id", "t.k = u.id", "t.id + 1 = u.id", "u.id * 2 = t.n - 1"]).to_string();
         match self.r.below(6) {
             0 => {
                 let many = self.r.pick(&["t.k = u.k", "t.g = u.g AND t.id < u.id", "t.n = u.id"]);

@@ -116,6 +116,14 @@ pub fn collect(
     spool.table(plan.output_schema().fields.clone(), parts, options.threads())
 }
 
+/// Whether a plan reads so many rows that its result is better gathered by `collect`, column by column, if it goes into a
+/// table. For few rows, `execute` is as fast and can use any backend.
+pub fn reads_many(plan: &ValidatedPlan, db: &Database) -> bool {
+    plan.plan().tables.iter().filter_map(|(t, _)| db.table(t)).map(Table::rows).sum::<usize>() >= MANY
+}
+
+const MANY: usize = 1 << 16;
+
 /// Like `execute`, but stops with an error soon after `cancel` fires. A query that
 /// finishes first returns its result.
 pub fn execute_with(

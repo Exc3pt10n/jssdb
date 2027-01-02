@@ -8,7 +8,7 @@ use crate::format::{put_list, put_string, put_value, read_columns, total_size, w
 use crate::piece::write_packed;
 use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log};
-use jssdb_storage::Table;
+use jssdb_storage::{Column, Table, each_column};
 use jssdb_types::{Check, DataType, Field, Foreign, Key, Meaning, Rules, Schema, View, decimal, long};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
@@ -145,7 +145,7 @@ impl Entry {
         let mut w = BlockWriter { file: &mut *file, offset: 0, buf: Vec::new(), blocks: Vec::new() };
         let mut layouts = Vec::new();
         for c in table.columns() {
-            if !c.is_loaded() && c.heap_bytes() > room {
+            if c.is_elsewhere() && c.heap_bytes() > room {
                 layouts.push(write_packed(c, &mut w)?);
                 c.rest(0);
             } else {
@@ -526,10 +526,34 @@ impl Manifest {
 
     fn put_rows(out: &mut Vec<u8>, batch: &Table) {
         out.extend((batch.rows() as u64).to_le_bytes());
-        let plain = batch.columns().iter().map(|c| c.dictionary_decode().unwrap_or_else(|| c.clone()));
-        let batch = Table::new(batch.schema().clone(), plain.collect()).expect("same types and length");
-        batch.columns().iter().for_each(|c| Layout::of(c).put(out));
-        batch.columns().iter().for_each(|c| write_column(c, out).expect("writing to memory"));
+        let rows = batch.rows();
+        let plain = |c: &Column| Ok(c.dictionary_decode().unwrap_or_else(|| c.clone()));
+        let plain = each_column(batch.columns().iter().collect(), rows, plain).expect("nothing fails");
+        let layouts: Vec<Layout> = plain.iter().map(Layout::of).collect();
+        layouts.iter().for_each(|l| l.put(out));
+        let sizes: Vec<usize> = plain.iter().zip(&layouts).map(|(c, l)| l.size(c.data_type(), rows as u64).expect("is in memory") as usize).collect();
+        let (from, all) = (out.len(), sizes.iter().sum::<usize>());
+        if out.capacity() - from < all {
+            // Unlike those of `resize`, these zeros cost nothing. The values replace them on several threads.
+            let mut larger = vec![0; from + all];
+            larger[..from].copy_from_slice(out);
+            *out = larger;
+        } else {
+            out.resize(from + all, 0);
+        }
+        let mut rest = &mut out[from..];
+        let mut places = Vec::new();
+        for (c, size) in plain.iter().zip(sizes) {
+            let (place, more) = rest.split_at_mut(size);
+            places.push((c, place));
+            rest = more;
+        }
+        let write = |(c, mut place): (&Column, &mut [u8])| {
+            write_column(c, &mut place).expect("has room in memory");
+            assert!(place.is_empty(), "a column takes what its layout says");
+            Ok(())
+        };
+        each_column(places, rows, write).expect("nothing fails");
     }
 
     /// The table name, file id and content of a log entry that is no group. `None` if that

@@ -148,6 +148,17 @@ fn schema_of(n: &Node, db: &Database) -> Schema {
 }
 
 /// A sub-plan. Column names carry `tag`, so that joined sides never clash.
+/// A decimal with many digits made from an i64, sometimes so large that a few of them overflow.
+fn long_of(r: &mut Rng, e: Expr) -> Expr {
+    let x = long(LongFn::Of, vec![e]);
+    match r.below(4) {
+        0 => long(LongFn::Up(r.below(39) as u8), vec![x]),
+        1 => long(LongFn::UpTo(r.below(38) as u8), vec![x]),
+        2 => long(LongFn::Add, vec![x.clone(), long(LongFn::Down(1), vec![x])]),
+        _ => x,
+    }
+}
+
 fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
     let source = r.pick(&["t", "u"]);
     let all: Vec<_> = (0..db.table(source).unwrap().columns().len()).collect();
@@ -226,7 +237,10 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
                 let k = r.below(3);
                 let keys = named(r, &s, k, &format!("{tag}k{step}_"));
                 let aggs = (0..1 + r.below(3)).map(|i| {
-                    let func = match r.below(8) {
+                    let func = match r.below(11) {
+                        8 => AggFunc::LongSum,
+                        9 => AggFunc::ArgMin,
+                        10 => AggFunc::ArgMax,
                         0 => AggFunc::Squares,
                         1 => AggFunc::Quantile(Share { part: r.below(8) as i64, whole: 7, between: r.chance(50) }),
                         _ => r.pick(AggFunc::ALL),
@@ -234,11 +248,17 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
                     let t = match func {
                         AggFunc::Quantile(s) if s.between => DataType::Float64,
                         AggFunc::Sum | AggFunc::Squares | AggFunc::Quantile(_) => r.pick(&TYPES[1..3]),
+                        AggFunc::LongSum => DataType::Int64,
                         _ => r.pick(&TYPES),
                     };
                     let star = func == AggFunc::Count && r.chance(50);
                     let arg = (!star).then(|| expr(r, &s, t, 2));
-                    agg(&format!("{tag}a{step}_{i}"), func, arg)
+                    let arg = if func == AggFunc::LongSum { arg.map(|e| long_of(r, e)) } else { arg };
+                    let by = matches!(func, AggFunc::ArgMin | AggFunc::ArgMax).then(|| {
+                        let t = r.pick(&TYPES);
+                        expr(r, &s, t, 2)
+                    });
+                    Aggregate { by, ..agg(&format!("{tag}a{step}_{i}"), func, arg) }
                 }).collect();
                 Node::Aggregate { keys, aggs, input: n.into() }
             }

@@ -219,7 +219,7 @@ impl<'s> Estimator<'s> {
                 Rel { cols, sample, scan: None, ..r }
             }
             (Node::Aggregate { keys, aggs, .. }, Some(r), _) => {
-                aggs.iter().filter_map(|a| a.arg.as_ref()).for_each(|e| self.reads(e, &r));
+                aggs.iter().flat_map(|a| a.args()).for_each(|e| self.reads(e, &r));
                 self.features.aggregate_rows += r.rows * aggs.len().max(1) as f64;
                 if !keys.is_empty() {
                     self.features.grouped_rows += r.rows;
@@ -723,7 +723,7 @@ fn shape(n: &Node) -> u64 {
         Node::Filter { predicate, input } => hash(12, &[shape_expr(predicate), shape(input)]),
         Node::Project { exprs: es, input } => hash(13, &[exprs(es), shape(input)]),
         Node::Aggregate { keys, aggs, input } => {
-            let agg = |a: &jssdb_jqir::Aggregate| hash(u64::from(a.func.tag()), &[a.arg.as_ref().map_or(0, shape_expr)]);
+            let agg = |a: &jssdb_jqir::Aggregate| hash(u64::from(a.func.tag()), &[a.arg.as_ref().map_or(0, shape_expr), a.by.as_ref().map_or(0, shape_expr)]);
             let aggs: Vec<u64> = aggs.iter().map(agg).collect();
             hash(14, &[exprs(keys), hash(15, &aggs), shape(input)])
         }

@@ -132,6 +132,9 @@ impl Checker<'_> {
                 }
                 let mut fields = self.named(keys, &s)?;
                 for a in aggs {
+                    if a.by.is_some() && !matches!(a.func, AggFunc::ArgMin | AggFunc::ArgMax) {
+                        return bad(format!("{} has one argument", a.func.name()));
+                    }
                     let (ty, nullable) = match (&a.arg, a.func) {
                         (None, AggFunc::Count) => (DataType::Int64, false),
                         (None, f) => return bad(format!("{} needs an argument", f.name())),
@@ -141,9 +144,14 @@ impl Checker<'_> {
                             let nullable = nullable || keys.is_empty();
                             match (f, ty) {
                                 (AggFunc::Count, _) => (DataType::Int64, false),
+                                (AggFunc::ArgMin | AggFunc::ArgMax, _) => {
+                                    let Some(by) = &a.by else { return bad(format!("{} needs two arguments", f.name())) };
+                                    (ty, self.expr(by, &s, 0)?.1 || nullable)
+                                }
                                 (AggFunc::Sum, DataType::Bool | DataType::Utf8) => {
                                     return bad(format!("cannot sum {ty}"));
                                 }
+                                (AggFunc::LongSum, ty) if ty != DataType::Utf8 => return bad(format!("{} needs decimals as texts, found {ty}", f.name())),
                                 (AggFunc::Squares | AggFunc::Quantile(_), DataType::Bool | DataType::Utf8) => {
                                     return bad(format!("{} needs numbers, found {ty}", f.name()));
                                 }

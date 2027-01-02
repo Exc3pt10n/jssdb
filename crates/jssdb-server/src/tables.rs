@@ -3,7 +3,7 @@
 
 use crate::files::{Files, read_file};
 use crate::{Answer, Failure, Runner, Shared, stopped};
-use jssdb_execution::{Backend, Gate, VectorOptions};
+use jssdb_execution::{Backend, Gate, VectorOptions, reads_many};
 use jssdb_jqir::ValidatedPlan;
 use jssdb_persist::{Change, Error, Rows, Store};
 use jssdb_sql::{Content, Delta, Define, Defined, Load, Loaded, Statement, Switches, check_changes, concerned};
@@ -410,18 +410,20 @@ pub(crate) fn load(shared: &Shared, l: &Load, cancel: &Cancel) -> Result<Answer,
     Ok(Answer::Changed { rows, done })
 }
 
-/// The result of a query for a table. If it is too large to have all rows at once, columns that are partly on disk.
+/// The result of a query for a table. If it may be large, as columns, which are partly on disk if they are too large for the memory.
 fn rows(shared: &Shared, run: &Runner, p: &ValidatedPlan, db: &Database, running: usize, cancel: &Cancel) -> jssdb_types::Result<Content> {
-    match run(p, db, running, cancel) {
-        Err(jssdb_types::Error::ResourceLimit(_)) => {
-            let (o, limits) = (VectorOptions::default().split(running), shared.options.limits);
-            let table = shared.planner.run(p, db, Backend::Vectorized(o), limits, cancel, |p, db, limits| {
-                jssdb_execution::collect(p, db, o, limits, db.loading_room(), cancel)
-            });
-            table.map(Content::Columns)
+    if !reads_many(p, db) {
+        match run(p, db, running, cancel) {
+            Err(jssdb_types::Error::ResourceLimit(_)) => {}
+            r => return r.map(|r| r.rows.into()),
         }
-        r => r.map(|r| r.rows.into()),
     }
+    let o = if let Backend::Vectorized(o) = shared.options.backend { o } else { VectorOptions::default() };
+    let (o, limits) = (o.split(running), shared.options.limits);
+    let table = shared.planner.run(p, db, Backend::Vectorized(o), limits, cancel, |p, db, limits| {
+        jssdb_execution::collect(p, db, o, limits, db.loading_room(), cancel)
+    });
+    table.map(Content::Columns)
 }
 
 /// Compute what a statement does to a table or view of `db`. This may be tried and repeated. Unlike the other
@@ -529,7 +531,7 @@ fn prepare(
             Ok(Effect { change: Change { table: i.table.clone(), removed: vec![], added }, rows, done: "inserted" })
         }
         Statement::Change(c) => {
-            db.load_some(&c.table, &c.needs(), cancel)?;
+            db.load_some(&c.table, &c.needs(db), cancel)?;
             let new = c.prepare_in(db, db.loading_room(), run)?;
             let rows = new.rows();
             Ok(Effect { change: Change { table: c.table.clone(), removed: new.removed, added: new.added }, rows, done: c.done() })

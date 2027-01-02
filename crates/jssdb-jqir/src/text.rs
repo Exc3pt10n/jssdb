@@ -250,6 +250,14 @@ fn aggregate(s: &Sexp) -> Result<Aggregate> {
     let (name, func, arg) = match s.list()? {
         [n, f] => (n, f, None),
         [n, f, a] => (n, f, Some(expr(a)?)),
+        [n, f, a, by] => {
+            let func = match f.atom()? {
+                "arg-min" => AggFunc::ArgMin,
+                "arg-max" => AggFunc::ArgMax,
+                f => return err(format!("aggregate '{f}' has one argument")),
+            };
+            return Ok(Aggregate { name: n.string()?, func, arg: Some(expr(a)?), by: Some(expr(by)?) });
+        }
         [n, f, a, part, whole] => {
             let between = match f.atom()? {
                 "quantile" => false,
@@ -257,18 +265,19 @@ fn aggregate(s: &Sexp) -> Result<Aggregate> {
                 f => return err(format!("aggregate '{f}' has no share")),
             };
             let share = Share { part: part.number()?, whole: whole.number()?, between };
-            return Ok(Aggregate { name: n.string()?, func: AggFunc::Quantile(share), arg: Some(expr(a)?) });
+            return Ok(Aggregate { name: n.string()?, func: AggFunc::Quantile(share), arg: Some(expr(a)?), by: None });
         }
         _ => return err("expected (\"name\" FUNC [EXPR [PART WHOLE]])"),
     };
     let func = match func.atom()? {
         "squares" => AggFunc::Squares,
+        "long-sum" => AggFunc::LongSum,
         f => match AggFunc::parse(f) {
             Some(f) => f,
             None => return err(format!("unknown aggregate '{f}'")),
         },
     };
-    Ok(Aggregate { name: name.string()?, func, arg })
+    Ok(Aggregate { name: name.string()?, func, arg, by: None })
 }
 
 fn windowed(s: &Sexp) -> Result<Windowed> {
@@ -565,7 +574,7 @@ fn show_node(n: &Node, indent: usize, o: &mut String) {
             let sep = if keys.is_empty() { "" } else { " " };
             let _ = write!(o, "(aggregate (keys{sep}{}) (aggs", named(keys));
             for a in aggs {
-                let arg = a.arg.as_ref().map_or(String::new(), |e| format!(" {}", show(e)));
+                let arg: String = a.args().map(|e| format!(" {}", show(e))).collect();
                 let share = if let AggFunc::Quantile(s) = a.func { format!(" {} {}", s.part, s.whole) } else { String::new() };
                 let _ = write!(o, " ({} {}{arg}{share})", quote(&a.name), a.func.name());
             }

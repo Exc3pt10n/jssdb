@@ -7,6 +7,7 @@
 //!
 //! If there is no room for all columns of a query, `Database::load_within` names those to read with `Column::piece`.
 
+use crate::changed::Changed;
 use crate::coded::Cell;
 use crate::piece::collect;
 use crate::{Bits, Column, ColumnData, ColumnStats, Database, Dictionary, Table, ZONE_ROWS, Zones, fresh_identity, parallel};
@@ -81,6 +82,8 @@ pub(crate) enum Held {
     /// Nowhere else.
     Own(Arc<Values>),
     Stored(Arc<Stored>),
+    /// Nowhere else, and perhaps not put together yet.
+    Changed(Arc<Changed>),
 }
 
 pub(crate) struct Stored {
@@ -95,10 +98,49 @@ static CLOCK: AtomicU64 = AtomicU64::new(0);
 
 /// Removed rows, of which there can be millions. The columns of a table share them.
 #[derive(Default)]
-struct Gone {
-    rows: Rows,
+pub(crate) struct Gone {
+    pub(crate) rows: Rows,
     /// The rows gone before each range, for reading in pieces.
     before: OnceLock<Vec<u64>>,
+}
+
+impl Gone {
+    pub(crate) fn count(&self) -> usize {
+        self.rows.iter().map(|r| r.end - r.start).sum::<u64>() as usize
+    }
+
+    /// Where a row is, counted as if no row was gone.
+    pub(crate) fn place(&self, row: usize) -> usize {
+        let rows_gone = &self.rows;
+        let before = self.before.get_or_init(|| {
+            let sum = |n: &mut u64, r: &Range<u64>| Some(std::mem::replace(n, *n + r.end - r.start));
+            rows_gone.iter().scan(0, sum).collect()
+        });
+        // The ranges in front of the row are those that start, by the numbers of the rows that are left, at most there.
+        let (mut lo, mut hi) = (0, rows_gone.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if rows_gone[mid].start - before[mid] <= row as u64 { lo = mid + 1 } else { hi = mid }
+        }
+        let gone = lo.checked_sub(1).map_or(0, |i| before[i] + rows_gone[i].end - rows_gone[i].start);
+        row + gone as usize
+    }
+
+    /// Call `f` with the places of some rows, as ranges in which none is gone.
+    pub(crate) fn each_place(&self, rows: Range<usize>, f: &mut impl FnMut(usize, usize)) {
+        let (mut left, mut at) = (rows.len(), if rows.is_empty() { 0 } else { self.place(rows.start) });
+        let first = self.rows.partition_point(|g| g.end <= at as u64);
+        let mut gone = self.rows[first..].iter();
+        while left > 0 {
+            let next = gone.next();
+            let n = next.map_or(left, |g| left.min(g.start as usize - at));
+            if n > 0 {
+                f(at, at + n);
+            }
+            left -= n;
+            at = next.map_or(at + n, |g| g.end as usize);
+        }
+    }
 }
 
 /// Rows to remove from the columns of a table, one after the other.
@@ -113,7 +155,7 @@ impl Removal {
         Removal { removed: removed.iter().map(|r| r.start as u64..r.end as u64).collect(), last: None }
     }
 
-    fn after(&mut self, gone: &Arc<Gone>) -> Arc<Gone> {
+    pub(crate) fn after(&mut self, gone: &Arc<Gone>) -> Arc<Gone> {
         match &self.last {
             Some((old, new)) if Arc::ptr_eq(old, gone) || old.rows == gone.rows => new.clone(),
             _ => {
@@ -151,30 +193,12 @@ impl Origin {
     }
 
     fn len(&self) -> usize {
-        let gone: u64 = self.gone.rows.iter().map(|r| r.end - r.start).sum();
-        self.rows + self.added.as_ref().map_or(0, Column::len) - gone as usize
-    }
-
-    /// Where a row is, counted as if no row was gone.
-    fn place(&self, row: usize) -> usize {
-        let rows_gone = &self.gone.rows;
-        let before = self.gone.before.get_or_init(|| {
-            let sum = |n: &mut u64, r: &Range<u64>| Some(std::mem::replace(n, *n + r.end - r.start));
-            rows_gone.iter().scan(0, sum).collect()
-        });
-        // The ranges in front of the row are those that start, by the numbers of the rows that are left, at most there.
-        let (mut lo, mut hi) = (0, rows_gone.len());
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if rows_gone[mid].start - before[mid] <= row as u64 { lo = mid + 1 } else { hi = mid }
-        }
-        let gone = lo.checked_sub(1).map_or(0, |i| before[i] + rows_gone[i].end - rows_gone[i].start);
-        row + gone as usize
+        self.rows + self.added.as_ref().map_or(0, Column::len) - self.gone.count()
     }
 
     /// The smallest range of places that has all of some rows, of which there is at least one.
     fn places(&self, rows: &Range<usize>) -> Range<usize> {
-        if self.gone.rows.is_empty() { rows.clone() } else { self.place(rows.start)..self.place(rows.end - 1) + 1 }
+        if self.gone.rows.is_empty() { rows.clone() } else { self.gone.place(rows.start)..self.gone.place(rows.end - 1) + 1 }
     }
 
     /// Some rows. Only codes of the dictionary of the source are used as codes.
@@ -270,6 +294,7 @@ impl Deref for Column {
                 Some(v) => v,
                 None => s.values().unwrap_or_else(|e| panic!("{e}")),
             },
+            Held::Changed(c) => c.values(),
         }
     }
 }
@@ -286,8 +311,32 @@ impl fmt::Debug for Column {
 
 impl Column {
     pub(crate) fn own(values: Values) -> Column {
+        Column::holding(Arc::new(values))
+    }
+
+    pub(crate) fn holding(values: Arc<Values>) -> Column {
         let (ty, len) = (values.data.data_type(), values.len);
-        Column { ty, len, identity: fresh_identity(), held: Held::Own(Arc::new(values)) }
+        Column { ty, len, identity: fresh_identity(), held: Held::Own(values) }
+    }
+
+    /// The values of a column that is loaded, or whose change was noted.
+    pub(crate) fn shared_values(&self) -> Arc<Values> {
+        match &self.held {
+            Held::Own(v) => v.clone(),
+            Held::Stored(s) => s.values().expect("loaded").clone(),
+            Held::Changed(c) => c.values().clone(),
+        }
+    }
+
+    pub(crate) fn into_values(self) -> Arc<Values> {
+        if let Held::Own(v) = self.held { v } else { self.shared_values() }
+    }
+
+    /// Other values that are got in another way.
+    pub(crate) fn change_to(&mut self, len: usize, held: Held) {
+        (self.len, self.held) = (len, held);
+        // Copies cached under the old identity no longer match.
+        self.identity = fresh_identity();
     }
 
     pub(crate) fn empty(ty: DataType) -> Column {
@@ -306,6 +355,8 @@ impl Column {
         let (values, used) = match &self.held {
             Held::Own(v) => (Some(v), CLOCK.load(Ordering::Relaxed)),
             Held::Stored(s) => (s.loaded.get(), s.used.load(Ordering::Relaxed)),
+            // Otherwise it is read from there.
+            Held::Changed(c) => (c.ready(), CLOCK.load(Ordering::Relaxed)),
         };
         if let Some(v) = values {
             *s.origin.known.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(v);
@@ -320,14 +371,24 @@ impl Column {
         match &self.held {
             Held::Own(_) => true,
             Held::Stored(s) => s.loaded.get().is_some(),
+            Held::Changed(c) => c.ready().is_some(),
         }
+    }
+
+    /// Whether the values would have to be read from a file. Those of a change that was only noted are in memory, too.
+    pub fn is_elsewhere(&self) -> bool {
+        matches!(&self.held, Held::Stored(s) if s.loaded.get().is_none())
     }
 
     /// Get the values into memory, if they are not there yet. From then on, reading them cannot fail.
     pub fn load(&self) -> std::result::Result<(), LoadError> {
-        if let Held::Stored(s) = &self.held {
-            s.values()?;
-            s.used.store(CLOCK.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        match &self.held {
+            Held::Own(_) => {}
+            Held::Stored(s) => {
+                s.values()?;
+                s.used.store(CLOCK.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            }
+            Held::Changed(c) => drop(c.values()),
         }
         Ok(())
     }
@@ -336,6 +397,7 @@ impl Column {
     pub fn fetch(&self) -> std::result::Result<Column, LoadError> {
         let values = match &self.held {
             Held::Own(_) => return Ok(self.clone()),
+            Held::Changed(c) => c.values().clone(),
             Held::Stored(s) => s.loaded.get().map_or_else(|| s.origin.values(), |v| Ok(v.clone()))?,
         };
         Ok(Column { held: Held::Own(values), ..self.clone() })
@@ -350,7 +412,10 @@ impl Column {
     pub fn piece(&self, rows: Range<usize>) -> std::result::Result<Column, LoadError> {
         match self.origin() {
             Some(o) => o.piece(rows, self.ty),
-            None => Ok(collect(self.ty, &[(self.clone(), vec![rows])], false)),
+            None => Ok(match self.noted_rows(std::slice::from_ref(&rows)) {
+                Some(c) => collect(self.ty, &[(c, std::iter::once(0..rows.len()).collect())], false),
+                None => collect(self.ty, &[(self.clone(), vec![rows])], false),
+            }),
         }
     }
 
@@ -408,13 +473,14 @@ impl Column {
     pub fn may_have_nulls(&self) -> bool {
         match &self.held {
             Held::Stored(s) if s.loaded.get().is_none() => s.origin.nullable,
+            Held::Changed(c) if c.ready().is_none() => c.may_have_nulls(),
             _ => self.validity.is_some(),
         }
     }
 
     /// Whether there are NULLs. Loads the values only if they are allowed.
     pub(crate) fn has_nulls(&self) -> std::result::Result<bool, LoadError> {
-        if let Held::Stored(s) = &self.held && !s.origin.nullable {
+        if matches!(&self.held, Held::Stored(s) if !s.origin.nullable) || !self.may_have_nulls() {
             return Ok(false);
         }
         self.load()?;
@@ -437,13 +503,14 @@ impl Column {
         }
     }
 
-    /// What an unloaded column takes in its file, with what was added since.
+    /// What a column that is not loaded takes where it is, with what was added since.
     pub(crate) fn stored_bytes(&self) -> Option<usize> {
         match &self.held {
             Held::Stored(s) if s.loaded.get().is_none() => {
                 let o = &s.origin;
                 Some(o.source.bytes(o.column) + o.added.as_ref().map_or(0, Column::heap_bytes))
             }
+            Held::Changed(c) if c.ready().is_none() => Some(c.bytes()),
             _ => None,
         }
     }
@@ -460,9 +527,7 @@ impl Column {
     fn change(&mut self, o: &Origin, added: Option<Column>, gone: Arc<Gone>) {
         let nullable = o.nullable || added.as_ref().is_some_and(|a| a.stats.null_count > 0);
         let origin = Origin::new(o.source.clone(), o.column, o.rows, nullable, added, gone);
-        self.len = origin.len();
-        self.held = Held::Stored(Arc::new(Stored::new(origin)));
-        self.identity = fresh_identity();
+        self.change_to(origin.len(), Held::Stored(Arc::new(Stored::new(origin))));
     }
 
     /// Append a column of the same type, whose values are loaded.
@@ -472,9 +537,12 @@ impl Column {
             added.append(more);
             return self.change(&o, Some(added), o.gone.clone());
         }
+        if self.note_added(more) {
+            return;
+        }
         // While this one is the only one that has the values, they are not copied.
-        if let Held::Stored(s) = &self.held {
-            self.held = Held::Own(s.values().expect("loaded").clone());
+        if !matches!(self.held, Held::Own(_)) {
+            self.held = Held::Own(self.shared_values());
         }
         let Held::Own(values) = &mut self.held else { unreachable!("just made") };
         let values = Arc::make_mut(values);
@@ -600,7 +668,7 @@ impl Database {
     fn load_smallest(&self, mut wanted: Vec<&Column>, cancel: &Cancel) -> Result<Streamed> {
         wanted.sort_unstable_by_key(|c| std::ptr::from_ref(*c) as usize);
         wanted.dedup_by_key(|c| std::ptr::from_ref(*c) as usize);
-        let mut missing: Vec<&Column> = wanted.iter().copied().filter(|c| !c.is_loaded()).collect();
+        let mut missing: Vec<&Column> = wanted.iter().copied().filter(|c| c.is_elsewhere()).collect();
         let mut streamed = Streamed::default();
         if self.room < usize::MAX && !missing.is_empty() {
             missing.sort_by_key(|c| c.heap_bytes());
