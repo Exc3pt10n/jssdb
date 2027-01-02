@@ -1530,6 +1530,8 @@ struct Exec<'a> {
     cancel: &'a Cancel,
     /// Write to disk what does not fit into memory.
     spill: bool,
+    /// Keep nothing in memory for later that could be written to disk.
+    lean: bool,
     /// Use up the memory before giving up, since there is no other way.
     persist: bool,
 }
@@ -1543,7 +1545,7 @@ pub fn run(
     opts: VectorOptions,
     cancel: &Cancel,
 ) -> Result<Vec<Vec<Value>>> {
-    twice(Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some(), persist: false }, rows)
+    twice(Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some(), lean: false, persist: false }, rows)
 }
 
 /// The parts of each column of the result.
@@ -1556,14 +1558,19 @@ pub fn collect<'r>(
     room: Room<'r>,
     cancel: &Cancel,
 ) -> Result<(Vec<Vec<Part>>, Spool<'r>)> {
-    twice(Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some(), persist: false }, |e| e.spool(room))
+    twice(Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some(), lean: false, persist: false }, |e| e.spool(room))
 }
 
 fn twice<T>(exec: Exec, run: impl Fn(&Exec) -> Result<T>) -> Result<T> {
     match run(&exec) {
         Err(Error::ResourceLimit(_)) if !exec.spill && exec.memory.has_refused() => {
             let given_up = exec.memory.has_given_up();
-            match run(&Exec { spill: true, ..exec }) {
+            let spilled = match run(&Exec { spill: true, ..exec }) {
+                // One grouping may have left too little for the next one.
+                Err(Error::ResourceLimit(_)) => run(&Exec { spill: true, lean: true, ..exec }),
+                done => done,
+            };
+            match spilled {
                 // Perhaps temporary files cannot be written. Then the estimate that led here must not be the reason to fail.
                 Err(Error::Storage(e)) if given_up => run(&Exec { persist: true, ..exec }).map_err(|again| match again {
                     Error::ResourceLimit(_) => Error::Storage(e),

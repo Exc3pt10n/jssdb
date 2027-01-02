@@ -8,6 +8,7 @@ mod coded;
 mod csv;
 mod dictionary;
 mod gather;
+mod handles;
 mod narrow;
 mod numbers;
 #[doc(hidden)]
@@ -28,6 +29,8 @@ pub use csv::{read_csv_as_with, read_csv_with};
 pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as, read_csv_in};
 pub use gather::each_column;
 pub use dictionary::{Dictionary, EncodingReport};
+#[doc(hidden)]
+pub use handles::Handles;
 pub use narrow::{Codes, Decimals, Narrow, NarrowReport};
 #[doc(hidden)]
 pub use reuse::{Reuse, spare_bytes, spare_codes, spare_floats, spare_integers, spare_shorts};
