@@ -788,7 +788,7 @@ Values that no node contains stand under `(nicht zugeordnet)`, so that nothing i
 
 ## Databases as sources
 
-`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc). Messages from Kafka or MQTT are described in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md). From PostgreSQL, new, changed and deleted rows can also be taken [from its log](database-log.md), without reading the table each time.
+`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc). Messages from Kafka or MQTT are described in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md). From PostgreSQL and SQL Server, new, changed and deleted rows can also be taken [from its log](database-log.md), without reading the table each time.
 
 ```
 jssdb app quelle    verkauf erp postgresql://leser@db.firma.de:5432/erp   set up, asks for the password
@@ -817,7 +817,7 @@ felder:
 
 **With `neu_ab` each run adds what is new** by a column that only grows: a number, a date or a time. Use it for large tables, and know what it cannot see:
 
-- **Deleted rows stay,** and so do changes that leave the column as it was. `ausfuehren --neu` reads the source anew and puts both right. With PostgreSQL, [its log](database-log.md) tells both.
+- **Deleted rows stay,** and so do changes that leave the column as it was. `ausfuehren --neu` reads the source anew and puts both right. With PostgreSQL and SQL Server, [the log](database-log.md) tells both.
 - **Changed rows come again** if the column is the time of the change. A `bestand` with `ueberschreiben` then has the new value; with `addieren` both would count.
 - **Rows that were committed late** can have a smaller value than one that is loaded already. `ueberlappung` goes back a little in every run: minutes for a `zeitpunkt`, days for a `datum`, otherwise numbers. Choose it longer than transactions in the source take. Rows that are here already are not added twice.
 - **A new column or another query** reads the source anew. This is refused if the source does not go back as far as the table, because the older rows would be lost.

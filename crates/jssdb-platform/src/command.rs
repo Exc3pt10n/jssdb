@@ -52,7 +52,7 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app vorschlag  PROJEKT TABELLE --quelle NAME [--name NAME]
                                                   dasselbe für eine Tabelle in einer Datenbank; mit
                                                   --aus-log kommen nach dem ersten Lauf nur noch
-                                                  Änderungen aus deren Log (PostgreSQL)
+                                                  Änderungen aus deren Log (PostgreSQL, SQL Server)
   jssdb app quelle     PROJEKT                    zeigen, welche Datenbanken dieser Rechner kennt
   jssdb app quelle     PROJEKT NAME               deren Tabellen zeigen
   jssdb app quelle     PROJEKT NAME postgresql://NUTZER@SERVER:5432/DATENBANK

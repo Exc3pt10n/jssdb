@@ -2,6 +2,7 @@
 //! What a kind of database must be able to do for it.
 
 use crate::connect::{Access, Texts, is_postgres};
+use crate::odbc::{PREFIX, log::SqlServerLog};
 use crate::postgres::log::PostgresLog;
 use crate::stream::Positions;
 use crate::users::{guarded, write_private};
@@ -53,10 +54,13 @@ pub trait Log {
 
 /// `source` is its name in the project. With `look`, nothing is changed in the source.
 pub fn connect(a: &Access, project: &Path, source: &str, readers: Vec<Reader>, look: bool) -> Result<Box<dyn Log>, String> {
-    if !is_postgres(&a.address) {
-        return Err(UNKNOWN.into());
+    if is_postgres(&a.address) {
+        Ok(Box::new(PostgresLog::open(a, &name_there(project, source, look)?, readers, look)?))
+    } else if a.address.starts_with(PREFIX) {
+        Ok(Box::new(SqlServerLog::open(a, readers)?))
+    } else {
+        Err(UNKNOWN.into())
     }
-    Ok(Box::new(PostgresLog::open(a, &name_there(project, source, look)?, readers, look)?))
 }
 
 /// What the log tells of a table.
@@ -68,15 +72,19 @@ pub struct Logged {
 
 /// An error if `table` cannot be followed.
 pub fn check(a: &Access, table: &str) -> Result<Logged, String> {
-    if is_postgres(&a.address) { PostgresLog::check(a, table) } else { Err(UNKNOWN.into()) }
+    match &a.address {
+        address if is_postgres(address) => PostgresLog::check(a, table),
+        address if address.starts_with(PREFIX) => SqlServerLog::check(a, table),
+        _ => Err(UNKNOWN.into()),
+    }
 }
 
-/// Nobody reads the log any more, so the source need not keep it. Says whether there was something to end.
+/// Nobody reads the log any more, so the source need not keep it. SQL Server never does so for us. Says whether there was something to end.
 pub fn end(a: &Access, place: &str) -> Result<bool, String> {
     if is_postgres(&a.address) { PostgresLog::end(a, place) } else { Ok(false) }
 }
 
-const UNKNOWN: &str = "Änderungen aus dem Log gibt es bisher nur aus PostgreSQL (postgresql://...)";
+pub const UNKNOWN: &str = "Änderungen aus dem Log gibt es bisher nur aus PostgreSQL (postgresql://...) und SQL Server (odbc:...)";
 
 /// What the source calls our place in its log. Each copy of a project has its own.
 pub fn name_there(project: &Path, source: &str, look: bool) -> Result<String, String> {

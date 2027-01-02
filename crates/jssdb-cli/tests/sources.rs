@@ -11,6 +11,8 @@ const PASSWORD: &str = "ge\"he\\im 'ä: #{";
 
 #[path = "sources/log.rs"]
 mod log;
+#[path = "sources/sql_server.rs"]
+mod sql_server;
 
 struct Server {
     bin: PathBuf,

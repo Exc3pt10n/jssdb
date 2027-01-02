@@ -16,7 +16,7 @@ The model is a folder of text files, which fits into Git. You write them yoursel
 [AICA](https://github.com/Exc3pt10n/ai-code-assistant), for which JSSDB brings a [guide and read access](docs/platform.md#developing-with-aica).
 
 - **Loading** on a schedule or as data change, from CSV, Excel and Parquet files, PostgreSQL, [other databases through ODBC](docs/platform.md#other-databases-through-odbc),
-  [Kafka and MQTT](docs/streams.md) and [SAP](docs/sap.md). From PostgreSQL also changes alone, [from its log](docs/database-log.md). `vorschlag` proposes a model from what it finds there. SAP was never tried with a real system.
+  [Kafka and MQTT](docs/streams.md) and [SAP](docs/sap.md). From PostgreSQL and SQL Server also changes alone, [from the log](docs/database-log.md). `vorschlag` proposes a model from what it finds there. SAP was never tried with a real system.
 - **Reports and dashboards** to filter, split and export, with computed figures, hierarchies, key dates, currencies and [lines of your own](docs/platform.md#lines-of-your-own), as in a profit and loss statement.
 - **Planning** in forms or in Excel, with spreading, planning functions, comments and approval.
 - **People**: [users and roles](docs/platform.md#users-and-roles) down to single regions and figures, sign-in with Active Directory or Entra ID, an administration in the browser,
