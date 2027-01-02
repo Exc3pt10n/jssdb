@@ -2,11 +2,12 @@
 
 use crate::build::{Change, Load, compute, edit_own, fits, is_log_long, store};
 use crate::steps::{self, Progress};
-use crate::model::{Project, Schedule, Type};
+use crate::model::{LAST_DAY, Project, Schedule, Type};
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
 use jssdb_types::{DataType, Field, Meaning, Value};
+use std::collections::HashSet;
 
 /// The table with a line for every run that was tried.
 pub const RUNS: &str = "plattform_laeufe";
@@ -43,16 +44,22 @@ pub const SHIPPED: &str = "Auslieferung ";
 
 /// Between the reason and the table or area of a run that loaded only this one.
 const ONLY: &str = ", nur ";
+/// What follows if it was an area. No table has a capital letter in its name.
+const AREA: &str = "Bereich ";
 
 /// The reason of a run, with the table or area if it loads only one.
 pub fn reason(why: &str, load: Load) -> String {
     match load {
         Load::Table(t) | Load::Less(t) => format!("{why}{ONLY}{t}"),
-        // No table has a capital letter in its name.
-        Load::Area(a) => format!("{why}{ONLY}Bereich {a}"),
+        Load::Area(a) => format!("{why}{ONLY}{AREA}{a}"),
         Load::Only(names) => format!("{why}{ONLY}{}", names.join(", ")),
         _ => why.into(),
     }
+}
+
+/// The area of a run for this reason, if it loaded only that.
+pub fn area(reason: &str) -> Option<&str> {
+    reason.split_once(ONLY)?.1.strip_prefix(AREA)
 }
 
 /// Whether a run for this reason looks at everything.
@@ -83,9 +90,16 @@ impl Run<'_> {
         let rows = db.table(RUNS).filter(|t| t.schema().fields == schema()).map_or(0, |t| t.rows());
         let mut gone: Vec<usize> = Vec::new();
         if rows > MOST + MOST / 10 {
-            // The schedule needs the last whole run, however long ago it was.
-            let whole = past(db).position(|l| whole(&l)).map(|back| rows - 1 - back);
-            gone.extend((0..rows - MOST).filter(|r| Some(*r) != whole));
+            // Schedules need the last run of everything and of each area, and the last that worked, however long ago they were.
+            let mut seen = HashSet::new();
+            let mut needed = |l: &Past| {
+                let of = area(&l.reason).map(String::from);
+                let is_first = (of.is_some() || whole(l)) && seen.insert((of.clone(), false));
+                let is_good = (of.is_some() || whole(l)) && l.result != FAILED && seen.insert((of, true));
+                is_first || is_good
+            };
+            let kept: HashSet<usize> = past(db).enumerate().filter(|(_, l)| needed(l)).map(|(back, _)| rows - 1 - back).collect();
+            gone.extend((0..rows - MOST).filter(|r| !kept.contains(r)));
         }
         gone.extend(same.map(|_| rows - 1));
         Ok((edit_own(RUNS, schema(), steps::ranges(gone), &[row], db)?, begin))
@@ -196,8 +210,7 @@ pub fn last_shipped(db: &Database) -> Option<(String, Past)> {
 
 /// The last run that looked at the sources of this area.
 pub fn last_of(db: &Database, area: &str) -> Option<Past> {
-    let own = reason("", Load::Area(area));
-    past(db).find(|l| whole(l) || l.reason.ends_with(&own))
+    past(db).find(|l| whole(l) || self::area(&l.reason) == Some(area))
 }
 
 /// When the last run began that worked, a whole one or, with `quick`, also one that asked for new rows.
@@ -223,7 +236,12 @@ pub fn next_due(s: &Schedule, after: i64, zone: &TimeZone) -> Option<i64> {
     let daily = s.daily.iter().flat_map(|(hour, minute)| {
         // A time that the change to summer time skips comes an hour later.
         let at = |days: i64| after.date().checked_add(days.days()).ok()?.at(*hour, *minute, 0, 0).to_zoned_datetime(zone.clone()).ok();
-        [0, 1, 2].into_iter().filter_map(at).find(|t| *t > after)
+        let fits = |t: &jiff::ZonedDateTime| {
+            (s.weekdays.is_empty() || s.weekdays.contains(&t.weekday().to_monday_one_offset()))
+                && (s.month_days.is_empty() || s.month_days.contains(&t.day()) || s.month_days.contains(&LAST_DAY) && t.day() == t.days_in_month())
+        };
+        // No day that a month always has is further away than that.
+        (0..=32).filter_map(at).find(|t| *t > after && fits(t))
     });
     daily.chain(every).map(|t| t.timestamp().as_microsecond()).min()
 }
@@ -235,11 +253,12 @@ mod tests {
     #[test]
     fn times_follow_the_wall_clock() {
         let berlin = TimeZone::get("Europe/Berlin").unwrap();
-        let next = |daily: &[(i8, i8)], every, after: &str| {
+        let of = |s: &Schedule, after: &str| {
             let after = format!("{after}[Europe/Berlin]").parse::<jiff::ZonedDateTime>().unwrap().timestamp().as_microsecond();
-            let due = next_due(&Schedule { daily: daily.to_vec(), every, quick: None }, after, &berlin).unwrap();
+            let due = next_due(s, after, &berlin).unwrap();
             Timestamp::from_microsecond(due).unwrap().to_zoned_datetime(berlin.clone()).strftime("%Y-%m-%d %H:%M").to_string()
         };
+        let next = |daily: &[(i8, i8)], every, after: &str| of(&Schedule { daily: daily.to_vec(), every, ..Schedule::default() }, after);
         let two = [(18, 0), (6, 30)];
         assert_eq!(next(&two, None, "2027-01-05T06:29:59"), "2027-01-05 06:30");
         assert_eq!(next(&two, None, "2027-01-05T06:30:00"), "2027-01-05 18:00");
@@ -249,5 +268,16 @@ mod tests {
         // The clock is put forward from 2 to 3, and the day has 23 hours.
         assert_eq!(next(&[(2, 30)], None, "2027-03-28T01:00:00"), "2027-03-28 03:30");
         assert_eq!(next(&[(6, 0)], None, "2027-03-27T07:00:00"), "2027-03-28 06:00");
+        // The 5th of January is a Tuesday.
+        let on = |weekdays: &[i8], month_days: &[i8], after: &str| {
+            of(&Schedule { daily: vec![(6, 0)], weekdays: weekdays.to_vec(), month_days: month_days.to_vec(), ..Schedule::default() }, after)
+        };
+        assert_eq!(on(&[1, 2, 3, 4, 5], &[], "2027-01-08T06:00:00"), "2027-01-11 06:00");
+        assert_eq!(on(&[2], &[], "2027-01-05T05:00:00"), "2027-01-05 06:00");
+        assert_eq!(on(&[2], &[], "2027-01-05T06:00:00"), "2027-01-12 06:00");
+        assert_eq!(on(&[], &[1, LAST_DAY], "2027-01-05T06:00:00"), "2027-01-31 06:00");
+        assert_eq!(on(&[], &[1, LAST_DAY], "2027-01-31T06:00:00"), "2027-02-01 06:00");
+        assert_eq!(on(&[], &[LAST_DAY], "2027-01-31T06:00:00"), "2027-02-28 06:00");
+        assert_eq!(on(&[], &[5], "2027-01-05T06:00:00"), "2027-02-05 06:00");
     }
 }

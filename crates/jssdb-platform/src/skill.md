@@ -255,7 +255,7 @@ kacheln:
 
 **Farben** (freiwillig): `aussehen.yaml` mit `farben: gruen`, `blau`, `violett`, `orange` oder `kontrast`, keine anderen. Hell oder dunkel folgt dem Gerät.
 
-**Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. `alle_sekunden: 10` holt dazwischen neue Zeilen für Tabellen mit `neu_ab`. Er wirkt nur, solange `jssdb app starten .` läuft.
+**Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. Start bei neuer Datei, je Bereich, nacheinander, Wiederholung nach Fehlern: `bereiche.md`. Wirkt nur, solange `jssdb app starten .` läuft.
 
 ## Vorsicht
 

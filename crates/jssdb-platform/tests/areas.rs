@@ -211,3 +211,63 @@ fn one_area_is_shipped_alone() {
     has(&ship("garderobe", None).unwrap_err(), &["den Bereich 'garderobe' gibt es nicht"]);
     assert_eq!(files(&here).unwrap(), files(&root).unwrap());
 }
+
+#[test]
+fn areas_start_by_a_file_and_after_each_other() {
+    let f = Folder::new();
+    let wrong = |text: &str, messages: &[&str]| {
+        f.write("bereiche/werkstatt.yaml", &format!("bereich: werkstatt\n{text}\n"));
+        has(&f.app(&["pruefen"]).unwrap_err(), messages);
+    };
+    wrong("nach: [spielplan]", &["bereiche/werkstatt.yaml:2: 'spielplan' startet nie von selbst", "in bereiche/spielplan.yaml"]);
+    wrong("nach: [gemeinsam]", &["in zeitplan.yaml unter 'gemeinsam'"]);
+    wrong("nach: [werkstat]", &["meinst du 'werkstatt'?"]);
+    wrong("nach: [werkstatt]", &["warten im Kreis"]);
+    wrong("wochentage: [mo]\nalle_minuten: 5", &["werkstatt.yaml:2: 'wochentage' und 'monatstage' gelten für"]);
+    wrong("taeglich: [\"05:00\"]\nwochentage: [montag]", &[":3: 'montag' ist kein Wochentag. Erlaubt sind: mo, di"]);
+    wrong("taeglich: [\"05:00\"]\nmonatstage: [31]", &[":3: '31' gibt es nicht in jedem Monat"]);
+    wrong("taeglich: [\"05:00\"]\nmonatstage: [1]\nwochentage: [mo]", &["entweder"]);
+    wrong("bei_datei: daten/*.csv", &["eine einzelne Datei ohne *"]);
+    wrong("wiederholen: {hoechstens: 3, nach_minuten: 5}", &["nichts startet einen Lauf"]);
+    wrong("alle_minuten: 5\nwiederholen: {hoechstens: 30, nach_minuten: 5}", &["muss so aussehen"]);
+    f.write("bereiche/spielplan.yaml", "bereich: spielplan\nbezeichnung: Spielplan\nfreigabe: [vorstellungen]\nbei_datei: daten/spielplan.txt\nwiederholen: {hoechstens: 3, nach_minuten: 1}\n");
+    f.write("bereiche/werkstatt.yaml", "bereich: werkstatt\nbezeichnung: Werkstatt\nnach: [spielplan, gemeinsam]\n");
+    f.write("zeitplan.yaml", "gemeinsam:\n  nach: [werkstatt]\n");
+    has(&f.app(&["pruefen"]).unwrap_err(), &["zeitplan.yaml:2: die Bereiche warten im Kreis", "werkstatt.yaml:3: die Bereiche warten im Kreis"]);
+    f.write("zeitplan.yaml", "gemeinsam:\n  bei_datei: daten/fertig.txt\n");
+    f.ok(&["ausfuehren"]);
+    has(&f.ok(&["laeufe"]), &["Gemeinsames: bei neuer Datei daten/fertig.txt. Als Nächstes: wartet auf eine neue Datei",
+        "Werkstatt: nach Spielplan, gemeinsam. Als Nächstes: wartet auf Spielplan, gemeinsam"]);
+
+    let root = f.0.join("p");
+    let store = Store::open(root.join("datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options::default()));
+    let runs = || {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        write!(s, "GET /api/laeufe HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let wait = |parts: &[&str]| {
+        let begin = std::time::Instant::now();
+        while !parts.iter().all(|p| runs().contains(p)) {
+            assert!(begin.elapsed().as_secs() < 90, "{parts:?}\nis missing in\n{}", runs());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    };
+    wait(&["\"steuerung\":[[\"gemeinsam\",\"Gemeinsames\""]);
+    assert!(!runs().contains("nur Bereich"), "{}", runs());
+    // Both together, the second after a file says that the delivery is complete.
+    f.write("daten/fertig.txt", "1");
+    f.write("daten/vorstellungen.csv", "vorstellung,haus,monat,besucher\nV3,Oper,kaputt,500\n");
+    f.write("daten/spielplan.txt", "1");
+    wait(&["Neue Datei, nur Bereich spielplan", "Neue Datei, nur Bereich gemeinsam", "fehlgeschlagen, Versuch 1 von 3", "wartet auf Spielplan, gemeinsam"]);
+    assert!(!runs().contains("nur Bereich werkstatt"), "{}", runs());
+    f.write("daten/vorstellungen.csv", "vorstellung,haus,monat,besucher\nV3,Oper,203002,500\n");
+    f.write("daten/spielplan.txt", "zum zweiten Mal");
+    wait(&["Nach spielplan und gemeinsam, nur Bereich werkstatt"]);
+}

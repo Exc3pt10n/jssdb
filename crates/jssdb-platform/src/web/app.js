@@ -1341,14 +1341,14 @@ async function showRuns(only, mine) {
   const mood = (result) => el("span", { className: `stand ${{ Fehler: "fehler", "mit Hinweisen": "hinweis", "zu alt": "hinweis" }[result] ?? "gut"}`, textContent: result });
   const grid = (heads, rows) => el("div", { className: "rahmen" }, el("table", {},
     el("thead", {}, el("tr", {}, ...heads.map(([h, right]) => head(h, { className: right ? "" : "links" })))), el("tbody", {}, ...rows)));
-  const load = async (table) => {
-    say(table ? `'${table}' wird neu geladen …` : "Lädt …");
-    const done = ask("/api/ausfuehren", table ? { tabelle: table } : {}, true);
+  const load = async (table, area, title) => {
+    say(table ? `'${table}' wird neu geladen …` : area ? `${title} wird geladen …` : "Lädt …");
+    const done = ask("/api/ausfuehren", table ? { tabelle: table } : area ? { bereich: area } : {}, true);
     // The run shows as soon as it has begun.
     setTimeout(() => attempt(look), 300);
     try {
       const { hinweise } = await done;
-      if (mine === turn) say([table ? `'${table}' ist neu geladen.` : "Modell und Daten sind geladen.", ...hinweise].join("\n"));
+      if (mine === turn) say([table ? `'${table}' ist neu geladen.` : area ? `${title} ist geladen.` : "Modell und Daten sind geladen.", ...hinweise].join("\n"));
     } finally {
       // After a failure there is something new as well.
       await look();
@@ -1391,12 +1391,19 @@ async function showRuns(only, mine) {
       l.schritte.length ? grid([["Tabelle"], ["Ergebnis"], ["Gelesen", 1], ["Neu", 1], ["Geändert", 1], ["Entfernt", 1], ["Aussortiert", 1], ["Zeilen danach", 1], ["Dauer", 1], ["Was geschah"]], l.schritte.map(step)) : "");
     return remember(line, l.lauf);
   };
+  /** What starts runs by itself: the clock, new files or other runs. */
+  const control = (all, busy) => grid([["Was"], ["Startet"], ["Letzter Lauf"], ["Als Nächstes"], [""]], all.map(([area, title, rule, last, next]) => {
+    const start = el("button", { type: "button", textContent: "Jetzt laden", ariaLabel: `${title} jetzt laden`, disabled: busy });
+    start.addEventListener("click", () => attempt(() => load("", area, title)));
+    return el("tr", {}, el("th", { scope: "row" }, title), plain(rule, "links text"),
+      el("td", { className: "links" }, last ? mood(last[1]) : "–", last ? el("p", { className: "leise", textContent: last[0] }) : ""), plain(next, "links text"), el("td", {}, start));
+  }));
   const told = (all) => el("div", { className: "nachrichten" },
     el("p", { className: "leise", textContent: all.length ? "Wenn Daten nicht wie geplant laden, geht eine Nachricht an:" : `Niemand bekommt eine Nachricht, wenn Daten nicht wie geplant laden. Einrichten: ${onServer("nachricht")}` }),
     ...all.map(([name, way, failed]) => el("p", {}, `${name}: ${way}`, failed ? el("span", { className: "fehler", textContent: ` ging zuletzt nicht: ${failed}` }) : "")));
   const show = (r) => {
     const busy = r.laufend !== null;
-    $("hinweis").textContent = app.naechster ? `Nächster Lauf nach Zeitplan: ${app.naechster}` : "Es gibt keinen Zeitplan für ganze Läufe.";
+    $("hinweis").textContent = app.naechster ? `Nächster Lauf nach Zeitplan: ${app.naechster}` : r.steuerung.length ? "Was von selbst startet, steht unter Ladesteuerung." : "Es gibt keinen Zeitplan für ganze Läufe.";
     const failed = r.laeufe[0]?.ergebnis === "Fehler" && !only;
     if (failed && !shownFailures.has(r.laeufe[0].lauf)) {
       shownFailures.add(r.laeufe[0].lauf);
@@ -1415,6 +1422,7 @@ async function showRuns(only, mine) {
       el("p", {}, saver("Als Excel-Datei", "/api/aussortiert.xlsx", { tabelle: only }, `${only}_aussortiert.xlsx`)),
       grid([["Lieferung"], ["Zeile"], ["Spalte"], ["Wert"], ["Grund"]], r.aussortiert.map((v) => el("tr", {}, ...v.map((t, i) => plain(t, i > 2 ? "links text" : "links")))))] : [];
     box.replaceChildren(...(busy ? [running(r.laufend)] : []),
+      ...(only || !r.steuerung.length ? [] : [el("h3", { textContent: "Ladesteuerung" }), control(r.steuerung, busy)]),
       el("h3", { textContent: only ? "Stand der Daten" : "Geladene Tabellen" }),
       tables(main),
       others.length ? remember(el("details", { className: "lauf", open: opened.has("berechnet") }, el("summary", {}, el("span", { textContent: `Berechnete Tabellen: ${others.length}` })), tables(others)), "berechnet") : "",

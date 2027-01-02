@@ -1,5 +1,6 @@
 //! What a project contains, and reading it from its files.
 
+use crate::area::SHARED;
 use crate::lights::Light;
 use crate::mqtt::Key;
 use crate::rest::{self, Ask, Form, Pages, Request};
@@ -820,15 +821,58 @@ impl MaxAge {
     }
 }
 
-/// When runs start by themselves while the platform is running.
+/// When runs start by themselves while the platform is running, see `start.rs`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Schedule {
     /// Hour and minute on the clock of the computer.
     pub daily: Vec<(i8, i8)>,
+    /// On which days of the week `daily` holds, Monday is 1. Empty: on all.
+    pub weekdays: Vec<i8>,
+    /// On which days of the month instead, `LAST_DAY` for the last one.
+    pub month_days: Vec<i8>,
     /// Minutes from one run to the next.
     pub every: Option<u32>,
     /// Seconds from the end of one look for new rows to the next, with the line that says so.
     pub quick: Option<(u32, usize)>,
+    /// New files start a run, with the line that says so.
+    pub file: Option<(Arrival, usize)>,
+    /// Areas that have to be loaded anew before this one starts by itself.
+    pub after: Vec<(String, usize)>,
+    /// What happens after a failure.
+    pub again: Option<Again>,
+    pub line: usize,
+}
+
+/// In `Schedule::month_days`.
+pub const LAST_DAY: i8 = 0;
+/// The days of the week, Monday first.
+pub const WEEKDAYS: [&str; 7] = ["mo", "di", "mi", "do", "fr", "sa", "so"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Arrival {
+    /// A new or changed file of any table.
+    Any,
+    /// This file, which whoever delivers the others writes last.
+    Mark(String),
+}
+
+/// Runs that start by themselves and fail are tried so many times more, so many minutes after the last failure.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Again {
+    pub most: u32,
+    pub minutes: u32,
+}
+
+impl Schedule {
+    /// Whether anything starts a run besides the end of another one.
+    pub fn has_trigger(&self) -> bool {
+        !self.daily.is_empty() || self.every.is_some() || self.file.is_some()
+    }
+
+    /// Whether it starts runs that load more than new rows.
+    pub fn starts_runs(&self) -> bool {
+        self.has_trigger() || !self.after.is_empty()
+    }
 }
 
 /// What happens to a column before it leaves the server as test data.
@@ -948,7 +992,10 @@ pub struct Project {
     pub plannings: BTreeMap<String, Planning>,
     pub functions: BTreeMap<String, Function>,
     pub roles: BTreeMap<String, Role>,
+    /// For runs of the whole project.
     pub schedule: Option<Schedule>,
+    /// The same for what belongs to no area.
+    pub shared_schedule: Option<Schedule>,
     pub test_data: TestRules,
     /// The colours of the pages, one of `COLOURS`.
     pub colours: Option<&'static str>,
@@ -1081,9 +1128,22 @@ impl Reader<'_> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, n)| n.clone())
     }
 
-    /// When whole runs or those of an area start.
+    /// When the runs of an area start, if it says anything about that.
+    fn area_times(&mut self) -> Option<Schedule> {
+        if !AREA_TIMES.iter().any(|k| self.get(k).is_some()) {
+            return None;
+        }
+        let mut s = self.times();
+        s.after = self.list("nach");
+        if !s.starts_runs() {
+            self.problem(s.line, "nichts startet einen Lauf. Dafür braucht es 'taeglich', 'alle_minuten', 'bei_datei' oder 'nach'");
+        }
+        Some(s)
+    }
+
+    /// What schedules of the whole project and of areas have in common.
     fn times(&mut self) -> Schedule {
-        let mut s = Schedule::default();
+        let mut s = Schedule { line: self.line, ..Schedule::default() };
         for (text, line) in self.list("taeglich") {
             let time = text.split_once(':').and_then(|(h, m)| Some((h.parse().ok()?, m.parse().ok()?)));
             match time {
@@ -1095,6 +1155,49 @@ impl Reader<'_> {
             s.every = text.parse().ok().filter(|m| (1..=10_080).contains(m));
             if s.every.is_none() {
                 self.problem(line, "'alle_minuten' muss eine Zahl von 1 bis 10080 sein");
+            }
+        }
+        for (text, line) in self.list("wochentage") {
+            match WEEKDAYS.iter().position(|d| *d == text.to_lowercase()) {
+                Some(d) => s.weekdays.push(d as i8 + 1),
+                None => self.problem(line, format!("'{text}' ist kein Wochentag. Erlaubt sind: {}", WEEKDAYS.join(", "))),
+            }
+        }
+        for (text, line) in self.list("monatstage") {
+            match text.parse() {
+                Ok(d @ 1..=28) => s.month_days.push(d),
+                _ if text == "letzter" => s.month_days.push(LAST_DAY),
+                _ => self.problem(line, format!("'{text}' gibt es nicht in jedem Monat. Erlaubt sind 1 bis 28 und letzter")),
+            }
+        }
+        let days: Vec<usize> = ["wochentage", "monatstage"].iter().filter_map(|k| self.get(k)).map(|n| n.line).collect();
+        if let Some(line) = days.first().filter(|_| self.get("taeglich").is_none()) {
+            self.problem(*line, "'wochentage' und 'monatstage' gelten für die Uhrzeiten in 'taeglich', und das fehlt");
+        } else if let [_, line] = days[..] {
+            self.problem(line, "nimm entweder 'wochentage' oder 'monatstage'");
+        }
+        if let Some((text, line)) = self.text("bei_datei") {
+            s.file = match text.as_str() {
+                "ja" => Some(Arrival::Any),
+                "nein" => None,
+                _ if text.contains('*') => {
+                    self.problem(line, "'bei_datei' ist ja oder eine einzelne Datei ohne *, etwa daten/fertig.txt");
+                    None
+                }
+                _ => inside(self, text, line).map(Arrival::Mark),
+            }.map(|a| (a, line));
+        }
+        if let Some(Node { line, value }) = self.get("wiederholen") {
+            let entries = match value {
+                Value::Map(entries) => entries,
+                _ => Vec::new(),
+            };
+            let mut r = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            r.only(&["hoechstens", "nach_minuten"]);
+            let mut number = |key: &str, most: u32| r.text(key)?.0.parse().ok().filter(|n| (1..=most).contains(n));
+            s.again = number("hoechstens", 10).zip(number("nach_minuten", 60)).map(|(most, minutes)| Again { most, minutes });
+            if s.again.is_none() {
+                self.problem(line, "'wiederholen' muss so aussehen: {hoechstens: 3, nach_minuten: 5}, mit höchstens 10 Versuchen und 60 Minuten");
             }
         }
         s
@@ -2008,9 +2111,9 @@ impl Project {
         let mut problems = Vec::new();
         let mut belongs = Belongs::new();
         p.areas = each(root, AREAS, (&mut problems, &mut Belongs::new()), |r| {
-            r.only(&["bereich", "bezeichnung", "beschreibung", "freigabe", "taeglich", "alle_minuten"]);
+            r.only(&[&["bereich", "bezeichnung", "beschreibung", "freigabe"], AREA_TIMES].concat());
             let label = r.text("bezeichnung").map(|t| t.0);
-            let schedule = Some(r.times()).filter(|s| *s != Schedule::default());
+            let schedule = r.area_times();
             Some(Area { label: label.unwrap_or_default(), about: r.about(), released: r.list("freigabe"), schedule, line: r.line })
         })?;
         for (name, a) in p.areas.iter_mut().filter(|(_, a)| a.label.is_empty()) {
@@ -2222,7 +2325,7 @@ impl Project {
             let test_data = r.one_of("testdaten", &[("ja", true), ("nein", false)]).unwrap_or(false);
             Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, test_data, uploads, left_out: Vec::new(), line: r.line })
         })?;
-        p.schedule = read_schedule(root, &mut problems)?;
+        (p.schedule, p.shared_schedule) = read_schedule(root, &mut problems)?;
         p.test_data = read_test_rules(root, &mut problems)?;
         p.colours = alone(root, LOOKS, &mut problems, |r| {
             r.only(&["farben"]);
@@ -2260,9 +2363,20 @@ pub const COLOURS: [&str; 5] = ["blau", "gruen", "violett", "orange", "kontrast"
 
 pub const SCHEDULE: &str = "zeitplan.yaml";
 
-fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Option<Schedule>> {
-    alone(root, SCHEDULE, problems, |r| {
-        r.only(&["taeglich", "alle_minuten", "alle_sekunden"]);
+/// What an area may say about its runs.
+const AREA_TIMES: &[&str] = &["taeglich", "wochentage", "monatstage", "alle_minuten", "bei_datei", "nach", "wiederholen"];
+
+/// The schedule of the whole project, and that of what belongs to no area.
+fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<(Option<Schedule>, Option<Schedule>)> {
+    let both = alone(root, SCHEDULE, problems, |r| {
+        r.only(&["taeglich", "wochentage", "monatstage", "alle_minuten", "alle_sekunden", "bei_datei", "wiederholen", SHARED]);
+        let shared = r.get(SHARED).map(|n| n.line);
+        let entries = r.entries_of(SHARED, "Ladezeiten, etwa {taeglich: [\"04:00\"]}");
+        let shared = shared.and_then(|line| {
+            let mut r = Reader { file: r.file.clone(), entries, line, problems: r.problems };
+            r.only(AREA_TIMES);
+            r.area_times()
+        });
         let mut s = r.times();
         if let Some((text, line)) = r.text("alle_sekunden") {
             s.quick = text.parse().ok().filter(|m| (5..=3600).contains(m)).map(|n| (n, line));
@@ -2271,10 +2385,13 @@ fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Op
             }
         }
         if r.entries.is_empty() {
-            r.problem(r.line, "die Datei braucht 'taeglich', 'alle_minuten' oder 'alle_sekunden'");
+            r.problem(r.line, "die Datei braucht 'taeglich', 'alle_minuten', 'bei_datei' oder 'alle_sekunden'");
+        } else if s.again.is_some() && !s.has_trigger() {
+            r.problem(r.line, "'wiederholen' gilt für Läufe nach 'taeglich', 'alle_minuten' oder 'bei_datei', und davon ist nichts angegeben");
         }
-        s
-    })
+        (Some(s).filter(|s| s.has_trigger() || s.quick.is_some()), shared)
+    })?;
+    Ok(both.unwrap_or_default())
 }
 
 fn read_test_rules(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<TestRules> {
