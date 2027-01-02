@@ -36,7 +36,7 @@ estimate measurements are `measure` and `estimate_quality` examples in their cra
 - DuckDB's `sum(DOUBLE)` is not exact and ours is, so float sums do different work.
 - JSSDB encodes text columns before timing; the build time is reported separately. DuckDB's
   in-memory `VARCHAR` column stays as declared. The results include an `ENUM` comparison.
-- DuckDB is general purpose and has keys and constraints; JSSDB does not. Larger-than-memory data was [measured separately](performance-results.md#tables-larger-than-memory).
+- DuckDB is general purpose. No table had keys or constraints in either. Larger-than-memory data was [measured separately](performance-results.md#tables-larger-than-memory).
 - The queries were written for this project and are few. This is not TPC-H or ClickBench.
 - JSSDB was tuned on these queries. DuckDB ran with default settings.
 - The Windows power plan was "Balanced". Clock speed was not fixed.

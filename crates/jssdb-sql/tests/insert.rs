@@ -79,7 +79,6 @@ fn what_is_refused() {
         ("INSERT INTO t (id) SELECT g FROM t", Unsupported, "CAST from utf8 to i64"),
         ("INSERT INTO m (id, p) VALUES (1, 0.001)", Unsupported, "CAST from f64 to decimal"),
         ("INSERT INTO e (d) VALUES ('soon')", Semantic, "not a date"),
-        ("INSERT INTO t (id, n) VALUES (1, DEFAULT)", Unsupported, "DEFAULT"),
         ("INSERT INTO t DEFAULT VALUES", Unsupported, "DEFAULT VALUES"),
         ("INSERT INTO t (id) VALUES (1) RETURNING id", Unsupported, "RETURNING"),
         ("INSERT INTO t (id) VALUES (1) ON CONFLICT DO NOTHING", Unsupported, "ON in INSERT"),

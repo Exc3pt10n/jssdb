@@ -66,7 +66,7 @@ fn tables_that_exist_and_that_do_not() {
         let (name, d) = defined(&db(), sql).unwrap();
         let d = match d {
             Defined::Unchanged => "unchanged".to_string(),
-            Defined::Dropped(_) => "dropped".into(),
+            Defined::Dropped(..) => "dropped".into(),
             Defined::Created(t) => format!("created with {}", t.rows()),
             Defined::Replaced(t) => format!("replaced with {}", t.rows()),
             d @ Defined::Altered(..) => format!("{d:?}"),
@@ -112,11 +112,6 @@ fn what_is_refused() {
         ("CREATE TABLE new (a INTEGER)", Unsupported, "write BIGINT"),
         ("CREATE TABLE new (a VARCHAR(20))", Unsupported, "a length"),
         ("CREATE TABLE new (a JSON)", Unsupported, "type 'JSON'"),
-        ("CREATE TABLE new (a BIGINT PRIMARY KEY)", Unsupported, "PRIMARY"),
-        ("CREATE TABLE new (a BIGINT NOT NULL DEFAULT 0)", Unsupported, "DEFAULT"),
-        ("CREATE TABLE new (a BIGINT, PRIMARY KEY (a))", Unsupported, "PRIMARY"),
-        ("CREATE TABLE new (a BIGINT, CONSTRAINT x UNIQUE (a))", Unsupported, "CONSTRAINT"),
-        ("CREATE TABLE new (a BIGINT, CHECK (a > 0))", Unsupported, "CHECK"),
         ("CREATE TABLE new (a BIGINT) AS SELECT id FROM t", Unsupported, "both columns and AS"),
         ("CREATE TABLE a.new (a BIGINT)", Unsupported, "schema-qualified"),
         ("CREATE TEMP TABLE new (a BIGINT)", Unsupported, "CREATE TEMP"),

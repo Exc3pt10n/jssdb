@@ -3,6 +3,7 @@
 
 use crate::compile::{compile, compile_rows};
 use crate::parser::{Ast, Edit, Input, Item, Join, Kind, Select, Source, clip};
+use crate::rules::default_value;
 use crate::types::Type;
 use crate::{ONE_ROW, Res, one_row, schema_of, semantic};
 use jssdb_jqir::{Catalog, Node, Plan, ValidatedPlan, validate};
@@ -374,7 +375,7 @@ impl Change {
         if let Some((plan, columns)) = &self.adds {
             let rows = run(&validate(plan.clone(), &others)?, &others)?;
             inserted = rows.len();
-            added.append(&rows_with(&self.schema, columns, rows)?)?;
+            added.append(&rows_with(db, &self.table, &self.schema, columns, rows)?)?;
         }
         if parts.iter().any(|p| !p.is_empty()) {
             spool.put_table(&added, &mut parts)?;
@@ -384,10 +385,11 @@ impl Change {
     }
 }
 
-/// Whole rows from the values of some columns. The others become NULL.
-pub(crate) fn rows_with(schema: &Schema, columns: &[usize], rows: Vec<Vec<Value>>) -> Result<Table, Error> {
+/// Whole rows from the values of some columns. The others get their default.
+pub(crate) fn rows_with(db: &Database, table: &str, schema: &Schema, columns: &[usize], rows: Vec<Vec<Value>>) -> Result<Table, Error> {
+    let defaults: Vec<_> = schema.fields.iter().map(|f| default_value(db, table, &f.name)).collect();
     let whole = |row: Vec<Value>| {
-        let mut out = vec![Value::Null; schema.fields.len()];
+        let mut out = defaults.clone();
         columns.iter().zip(row).for_each(|(c, v)| out[*c] = v);
         out
     };

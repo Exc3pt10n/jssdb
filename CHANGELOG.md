@@ -9,7 +9,7 @@ Noch in Arbeit.
 **Vor dem Update**
 
 - Rufe in Projekten, an denen mit AICA gebaut wird, einmal `jssdb app anleitung PROJEKT` auf, damit AICA das Neue kennt.
-- Eine Datenbank, in der jemand eine View anlegt, wechselt auf Format 3. 0.2.0 kann sie dann nicht mehr öffnen. Der Stand davor bleibt im Ordner `datenbank/format-2`. Ohne Views ändert sich das Format nicht.
+- Eine Datenbank, in der jemand eine View, einen Schlüssel, eine Bedingung oder einen Vorgabewert anlegt, wechselt auf Format 3. 0.2.0 kann sie dann nicht mehr öffnen. Der Stand davor bleibt im Ordner `datenbank/format-2`. Wer nichts davon nutzt, bei dem ändert sich das Format nicht. Die Anwendungen der Plattform nutzen es nicht.
 
 **Neu**
 
@@ -17,6 +17,7 @@ Noch in Arbeit.
 - Auffällige Ist-Werte stehen daneben, und ein Lauf weist darauf hin, wenn im letzten ganzen Monat neue dazukommen. Beides auch mit `jssdb app prognose`.
 - Views in SQL: `CREATE VIEW` speichert eine Abfrage unter einem Namen, der sich lesen lässt wie eine Tabelle. Auch Programme, die über PostgreSQL verbunden sind, sehen sie.
 - Tabellen in SQL ändern: `ALTER TABLE` fügt Spalten hinzu, entfernt sie, benennt sie um oder gibt ihnen einen anderen Typ.
+- Regeln für Tabellen in SQL: `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK` und `DEFAULT`. Was gegen sie verstößt, wird nicht gespeichert, auch wenn mehrere gleichzeitig schreiben.
 - SQL: `INTERSECT` und `EXCEPT`, auch mit `ALL`, zum Beispiel um zwei Tabellen zu vergleichen.
 - SQL: `MODE(x)` gibt den häufigsten Wert, `ARG_MAX(x, y)` und `ARG_MIN(x, y)` den Wert zur größten oder kleinsten Angabe daneben. Dazu `MEDIAN`, Quantile, `FILTER (WHERE ...)`, `COUNT_IF`, `SUM(DISTINCT x)` und andere. Fehlt eine Funktion, sagt die Meldung, was stattdessen geht.
 - SQL: Fensterfunktionen mit Rahmen, etwa ein gleitender Durchschnitt über sieben Tage. Dazu `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `NTILE`, `PERCENT_RANK` und `CUME_DIST`, ein Ersatzwert bei `LAG` und `LEAD`, benannte Fenster mit `WINDOW` und `QUALIFY`, um danach zu filtern.

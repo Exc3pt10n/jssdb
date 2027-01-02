@@ -66,7 +66,7 @@ all their columns, and those of its views that describe tables, roles and settin
 documented views of `information_schema` are there except `sql_...`.
 
 - Filled are those about tables, views, columns, types, schemas, the database, the one user and settings. What JSSDB does not have, such as
-  indexes, keys, constraints and comments, is empty. So are the statistics of `pg_stat_...`, except for the number of rows and
+  indexes and comments, is empty, and so is everything about [constraints and defaults](sql.md#defaults-and-constraints), although they hold. So are the statistics of `pg_stat_...`, except for the number of rows and
   the client's own connection in `pg_stat_activity`.
 - They show the tables as the transaction sees them. The number (`oid`) of a table follows from its name, so a table that is
   dropped and created again keeps it.
@@ -102,7 +102,7 @@ tables of 25 columns, listing all 16,000 columns takes a quarter of a second in 
   Without `COPY ... FROM STDIN`, `\copy` of psql does not work.
 - Not there: `LISTEN`, SQL cursors, `EXPLAIN`, so Superset cannot estimate the cost of a query.
 - Errors have an SQLSTATE and mostly a position. `42P01` is an unknown table, `42703` an unknown column, `0A000` something that JSSDB cannot do,
-  `40001` a transaction to be repeated, `57014` a statement that was stopped.
+  `23505` a key that is there twice, `23503` a violated foreign key, `23514` a violated `CHECK`, `23502` a missing value, `40001` a transaction to be repeated, `57014` a statement that was stopped.
 
 ## Limits
 

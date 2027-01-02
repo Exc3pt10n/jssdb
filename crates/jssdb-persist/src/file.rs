@@ -472,14 +472,18 @@ pub(crate) fn open(dir: &dyn Dir, name: &str, entry: &Entry, check: bool) -> Res
     if entry.plain_size().is_some_and(|s| s <= dir.read_at_once()) || too_many() {
         let columns = fields.map(|(i, _)| file.column(i, 0, &mut r).map(|c| c.narrow().unwrap_or(c)));
         let table = Table::new(entry.schema.clone(), columns.collect::<Result<_>>()?).map_err(format::damaged)?;
-        return Ok((table, None));
+        return Ok((with_rules(table, entry), None));
     }
     if check {
         fields.clone().try_for_each(|(i, _)| file.column(i, 0, &mut r).map(drop))?;
     }
     let columns = fields.map(|(i, f)| Column::stored(file.clone(), i, f.ty, rows, f.nullable)).collect();
     let table = Table::new(entry.schema.clone(), columns).map_err(format::damaged)?;
-    Ok((table, Some(file)))
+    Ok((with_rules(table, entry), Some(file)))
+}
+
+fn with_rules(table: Table, entry: &Entry) -> Table {
+    table.with_rules(entry.rules.clone().unwrap_or_default())
 }
 
 /// The same table, now that `entry` describes a file with its content before the changes `since`, see

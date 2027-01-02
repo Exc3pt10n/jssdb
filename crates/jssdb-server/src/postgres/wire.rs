@@ -55,7 +55,10 @@ impl From<Failure> for Problem {
             "execution" if f.message.contains("overflow") => "22003",
             "execution" if f.message.contains("resource limit") => "53200",
             "execution" if f.message.contains("NULL in non-nullable") => "23502",
-            "execution" if f.message.contains("write CASCADE") || f.message.contains("would break a view") => "2BP01",
+            "execution" if f.message.contains("violates the check constraint") => "23514",
+            "execution" if f.message.contains("violates the unique constraint") || f.message.contains("violates the primary key") => "23505",
+            "execution" if f.message.contains("violates the foreign key") => "23503",
+            "execution" if f.message.contains("would break the foreign key") || f.message.contains("write CASCADE") || f.message.contains("would break a view") => "2BP01",
             "execution" => "22000",
             _ => "XX000",
         };
@@ -79,6 +82,8 @@ impl From<jssdb_sql::SqlError> for Problem {
             Semantic if e.message.starts_with("unknown table") || e.message.starts_with("unknown view") => "42P01",
             Semantic if e.message.starts_with("unknown column") => "42703",
             Semantic if (e.message.starts_with("table '") || e.message.starts_with("view '")) && e.message.ends_with("' exists") => "42P07",
+            Semantic if e.message.contains("needs a value, since it cannot be NULL") => "23502",
+            Semantic if e.message.contains("write CASCADE") => "2BP01",
             Semantic if e.message.contains("' is a view") || e.message.contains("' is a table") => "42809",
             Semantic => "42000",
         };

@@ -9,7 +9,7 @@ use crate::tables::{self, Effect, Tables, Touched, Writer};
 use crate::{Answer, Failure, Shared, stopped};
 use jssdb_persist::{Change, Rows, count, remove_more, renumber};
 use jssdb_jqir::Plan;
-use jssdb_sql::{Define, Load, Loaded, Statement, Switches, check_views};
+use jssdb_sql::{Define, Load, Loaded, Statement, Switches, check_foreign, check_views, concerned};
 use jssdb_storage::{Database, Object, Table};
 use jssdb_types::Cancel;
 use std::collections::BTreeMap;
@@ -248,7 +248,9 @@ impl<'a> Session<'a> {
         self.writer()?.refuse_damaged(&d.name)?;
         drop(self.snapshot());
         let view = self.view.as_mut().expect("made by snapshot");
-        view.settle(|t| d.reads(t))?;
+        // A table that refers to another one can be written anew with it.
+        let any = view.db.tables().any(|(_, t)| t.rules().is_some_and(|r| !r.foreign.is_empty()));
+        view.settle(|t| any || d.reads(t))?;
         let defined = tables::find_object(self.shared, d, &view.db, cancel)?;
         self.switch(defined.switches(&d.name), defined.done(), cancel)
     }
@@ -284,6 +286,11 @@ impl<'a> Session<'a> {
         let shared = self.shared;
         cancel.check().map_err(|e| stopped(shared, e))?;
         let view = self.view.as_mut().expect("made by snapshot");
+        let concerned = concerned(&view.db, &effect.change.table);
+        if !concerned.is_empty() {
+            view.settle(|t| concerned.iter().any(|c| c == t))?;
+            tables::check(shared, shared.tables.writer()?, &view.db, &[&effect.change], cancel)?;
+        }
         let rows = view.db.table(&effect.change.table).map_or(0, |t| t.rows() as u64);
         let Change { table, removed, added } = &effect.change;
         if removed.is_empty() && added.rows() == 0 {
@@ -334,7 +341,9 @@ impl<'a> Session<'a> {
             let m = format!("nothing was stored, because another client has changed {what} '{table}' meanwhile; repeat the transaction");
             Err(Failure::new("conflict", m))
         };
-        for later in view.tables.since(view.version) {
+        let later = view.tables.since(view.version);
+        let is_alone = later.is_empty();
+        for later in later {
             for Touched { table, removed } in later.iter() {
                 // The new content may come from the old one, and so miss what the others did.
                 if view.defined.contains_key(table) {
@@ -369,11 +378,35 @@ impl<'a> Session<'a> {
             let broken = |e| Failure::new("conflict", format!("nothing was stored, because of what another client has changed meanwhile: {e}"));
             check_views(&now, &switches).map_err(broken)?;
         }
+        // Each statement was checked with what this transaction sees, which is all there is if nobody else has written.
+        if !is_alone {
+            recheck(shared, writer, &now, &changes, &switches, cancel).map_err(|e| match e.code {
+                "execution" => Failure::new("conflict", format!("nothing was stored, because of what another client has changed meanwhile: {}", e.message)),
+                _ => e,
+            })?;
+        }
         drop((view, now));
         cancel.check().map_err(|e| stopped(shared, e))?;
         tables::store(shared, writer, changes, switches)?;
         Ok(rows)
     }
+}
+
+/// Check the rules of tables for everything that a transaction stores, with what others have stored since it began.
+fn recheck(shared: &Shared, w: &Writer, now: &Database, changes: &[(Change, usize)], switches: &Switches, cancel: &Cancel) -> Result<(), Failure> {
+    let mut db = now.clone();
+    switches.iter().for_each(|(n, o)| db.put(n, o.clone()));
+    let changes: Vec<&Change> = changes.iter().map(|c| &c.0).collect();
+    tables::check(shared, w, &db, &changes, cancel)?;
+    // Of a new table it is not known which rows are new.
+    let new: Vec<_> = switches.iter().map(|(n, _)| n).filter(|n| !concerned(&db, n).is_empty()).collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    for c in changes {
+        db.replace_rows(&c.table, &c.removed, &c.added).map_err(failed)?;
+    }
+    new.into_iter().try_for_each(|n| tables::asked(shared, w, cancel, |run| check_foreign(&db, n, run)))
 }
 
 /// Whether two lists of ascending ranges have a row in common.

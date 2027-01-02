@@ -6,7 +6,7 @@ use crate::{Answer, Failure, Runner, Shared, stopped};
 use jssdb_execution::{Backend, Gate, VectorOptions};
 use jssdb_jqir::ValidatedPlan;
 use jssdb_persist::{Change, Error, Rows, Store};
-use jssdb_sql::{Content, Define, Defined, Load, Loaded, Statement, Switches};
+use jssdb_sql::{Content, Delta, Define, Defined, Load, Loaded, Statement, Switches, check_changes, concerned};
 use jssdb_storage::{Database, Object, Table};
 use jssdb_types::Cancel;
 use std::collections::{BTreeMap, VecDeque};
@@ -349,7 +349,10 @@ impl Tables {
 pub(crate) fn write(shared: &Shared, statement: &Statement, cancel: &Cancel) -> Result<Answer, Failure> {
     let w = shared.tables.writer()?;
     let _turn = w.turn(cancel).map_err(|e| stopped(shared, e))?;
-    let Effect { change, rows, done } = find(shared, w, statement, &shared.tables.snapshot(), cancel)?;
+    let db = shared.tables.snapshot();
+    let Effect { change, rows, done } = find(shared, w, statement, &db, cancel)?;
+    check(shared, w, &db, &[&change], cancel)?;
+    drop(db);
     // The last chance to stop. From here on it is done exactly once.
     cancel.check().map_err(|e| stopped(shared, e))?;
     store(shared, w, vec![(change, rows)], vec![])?;
@@ -386,7 +389,12 @@ pub(crate) fn load(shared: &Shared, l: &Load, cancel: &Cancel) -> Result<Answer,
     let content = w.read(shared, l, cancel)?;
     let rows = content.rows();
     let _turn = w.turn(cancel).map_err(|e| stopped(shared, e))?;
-    let placed = l.place(&shared.tables.snapshot(), content).map_err(|e| stopped(shared, e))?;
+    let db = shared.tables.snapshot();
+    let placed = l.place(&db, content).map_err(|e| stopped(shared, e))?;
+    if let Loaded::Added(added) = &placed {
+        check(shared, w, &db, &[&Change { table: l.table.clone(), removed: vec![], added: added.clone() }], cancel)?;
+    }
+    drop(db);
     // The last chance to stop. From here on it is done exactly once.
     cancel.check().map_err(|e| stopped(shared, e))?;
     let (table, done) = match placed {
@@ -433,6 +441,27 @@ pub(crate) fn find(shared: &Shared, w: &Writer, s: &Statement, db: &Database, ca
     });
     shared.tables.trim(shared.options.cache_bytes);
     effect.map_err(|e| stopped(shared, e))
+}
+
+/// Fails if changes of rows, which are not in `db` yet, break a rule of a table.
+pub(crate) fn check(shared: &Shared, w: &Writer, db: &Database, changes: &[&Change], cancel: &Cancel) -> Result<(), Failure> {
+    if changes.iter().all(|c| concerned(db, &c.table).is_empty()) {
+        return Ok(());
+    }
+    let deltas: Vec<_> = changes.iter().map(|c| Delta { table: &c.table, removed: &c.removed, added: &c.added }).collect();
+    asked(shared, w, cancel, |run| check_changes(db, &deltas, run))
+}
+
+/// Let `f` run queries like those of a statement that writes.
+pub(crate) fn asked(
+    shared: &Shared,
+    w: &Writer,
+    cancel: &Cancel,
+    f: impl Fn(&mut dyn FnMut(&ValidatedPlan, &Database) -> jssdb_types::Result<Content>) -> jssdb_types::Result<()>,
+) -> Result<(), Failure> {
+    let done = shared.gate.run(cancel, |running, token| f(&mut |p, db| rows(shared, &w.run, p, db, running, token)));
+    shared.tables.trim(shared.options.cache_bytes);
+    done.map_err(|e| stopped(shared, e))
 }
 
 /// Change rows of the current version, each with the number of rows that its statements have changed, and

@@ -72,7 +72,7 @@ fn creating_replacing_and_dropping() {
     change(&mut d, "CREATE OR REPLACE TABLE u AS SELECT id, id AS other FROM t").unwrap();
     assert_eq!(names(&d, "star"), ["id", "other"]);
     assert!(matches!(change(&mut d, "DROP VIEW IF EXISTS nope"), Ok(Defined::Unchanged)));
-    assert!(matches!(change(&mut d, "DROP VIEW w RESTRICT"), Ok(Defined::Dropped(more)) if more.is_empty()));
+    assert!(matches!(change(&mut d, "DROP VIEW w RESTRICT"), Ok(Defined::Dropped(more, _)) if more.is_empty()));
     assert!(d.object("w").is_none());
     // The query of a new table can read a view.
     change(&mut d, "CREATE TABLE new AS SELECT * FROM v").unwrap();
@@ -96,7 +96,7 @@ fn what_a_view_needs_stays() {
     }
     // What the views do not need may go.
     change(&mut d, "CREATE OR REPLACE TABLE t AS SELECT id, g FROM t").unwrap();
-    let Ok(Defined::Dropped(more)) = change(&mut d, "DROP TABLE t CASCADE") else { panic!() };
+    let Ok(Defined::Dropped(more, _)) = change(&mut d, "DROP TABLE t CASCADE") else { panic!() };
     assert_eq!(more, ["v", "w"]);
     assert_eq!(d.views().map(|(n, _)| n).collect::<Vec<_>>(), ["other"]);
     // One that is broken already, by a program that does not ask, is in nobody's way.

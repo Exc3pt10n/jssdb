@@ -34,7 +34,7 @@ pub use stored::push;
 
 use chunks::View;
 use jssdb_jqir::Catalog;
-use jssdb_types::{DataType, Error, Field, Result, Schema, Value, cmp_f64};
+use jssdb_types::{DataType, Error, Field, Result, Rules, Schema, Value, cmp_f64};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -352,6 +352,8 @@ pub struct Table {
     schema: Schema,
     columns: Vec<Column>,
     rows: usize,
+    /// Nothing here looks at them, except that they stay with the table. None if there are none.
+    rules: Option<Arc<Rules>>,
 }
 
 impl Table {
@@ -375,7 +377,7 @@ impl Table {
                 return bad(format!("duplicate column '{}'", f.name));
             }
         }
-        Ok(Table { schema, columns, rows })
+        Ok(Table { schema, columns, rows, rules: None })
     }
 
     pub fn from_rows(fields: Vec<Field>, rows: &[Vec<Value>]) -> Result<Table> {
@@ -392,6 +394,20 @@ impl Table {
 
     pub fn schema(&self) -> &Schema {
         &self.schema
+    }
+    pub fn rules(&self) -> Option<&Arc<Rules>> {
+        self.rules.as_ref()
+    }
+    /// Whether this holds the very same columns as `other`, whatever they are called, and as little or much may be NULL.
+    /// What is equal without that is not found.
+    pub fn has_columns_of(&self, other: &Table) -> bool {
+        let mut pairs = self.columns.iter().zip(&self.schema.fields).zip(other.columns.iter().zip(&other.schema.fields));
+        self.columns.len() == other.columns.len()
+            && pairs.all(|((a, f), (b, g))| Arc::ptr_eq(&a.identity, &b.identity) && f.nullable == g.nullable)
+    }
+    pub fn with_rules(self, rules: impl Into<Arc<Rules>>) -> Table {
+        let rules = Some(rules.into()).filter(|r| !r.is_empty());
+        Table { rules, ..self }
     }
     pub fn columns(&self) -> &[Column] {
         &self.columns
@@ -510,6 +526,9 @@ impl Database {
 impl Catalog for Database {
     fn table_schema(&self, name: &str) -> Option<&Schema> {
         self.tables.get(name).map(|t| &t.schema)
+    }
+    fn rules(&self, table: &str) -> Option<&Rules> {
+        self.tables.get(table)?.rules.as_deref()
     }
     fn view(&self, name: &str) -> Option<&jssdb_types::View> {
         self.views.get(name).map(|v| &**v)

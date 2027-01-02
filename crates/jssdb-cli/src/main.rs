@@ -9,7 +9,7 @@ use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::{BackendKind, Planner};
 use jssdb_parquet::{ReadAs, is_parquet, read_parquet_in};
 use jssdb_persist::{Store, Survey, TableReport, TableState, count};
-use jssdb_sql::{Content, Change, Define, Defined, Insert, Load, Loaded, Statement};
+use jssdb_sql::{Delta, check_changes, check_views, Content, Change, Define, Defined, Insert, Load, Loaded, Statement};
 use jssdb_storage::{CsvOptions, Database, Object, Room, Table, read_csv_in};
 use jssdb_types::Cancel;
 use learned::{LearnedFile, Saver};
@@ -574,6 +574,11 @@ fn fold(store: &mut Store) {
     }
 }
 
+/// Fails if a change of a table breaks a rule of it or of one that refers to it.
+fn check_rules(o: &Options, db: &Database, table: &str, removed: &[std::ops::Range<usize>], added: &Table) -> AnyResult<()> {
+    check_changes(db, &[Delta { table, removed, added }], change_runner(o)?)
+}
+
 /// Run a DELETE or UPDATE.
 fn change_rows(o: &Options, c: &Change, store: &mut Store) -> AnyResult<()> {
     let run = change_runner(o)?;
@@ -581,6 +586,7 @@ fn change_rows(o: &Options, c: &Change, store: &mut Store) -> AnyResult<()> {
     store.database().load_some(&c.table, &c.needs(), &o.cancel())?;
     let run = |p: &ValidatedPlan, db: &Database| -> AnyResult<_> { Ok(run(p, db)?.into_rows()?) };
     let new = c.prepare_in(store.database(), store.database().loading_room(), run)?;
+    check_rules(o, store.database(), &c.table, &new.removed, &new.added)?;
     let found = start.elapsed();
     store.replace_rows(&c.table, &new.removed, &new.added)?;
     fold(store);
@@ -593,6 +599,7 @@ fn insert_rows(o: &Options, i: &Insert, store: &mut Store) -> AnyResult<()> {
     let run = change_runner(o)?;
     let start = Instant::now();
     let rows = i.prepare(store.database(), run)?;
+    check_rules(o, store.database(), &i.table, &[], &rows)?;
     let found = start.elapsed();
     store.append(&i.table, &rows)?;
     fold(store);
@@ -610,10 +617,14 @@ fn define_table(o: &Options, d: &Define, store: &mut Store) -> AnyResult<()> {
     let defined = d.prepare(store.database(), run)?;
     let found = start.elapsed();
     let done = match &defined {
-        Defined::Dropped(views) if !views.is_empty() => format!("dropped, and with it the views {}", views.join(", ")),
+        Defined::Dropped(views, others) if !views.is_empty() || !others.is_empty() => {
+            let views = if views.is_empty() { vec![] } else { vec![format!("the views {}", views.join(", "))] };
+            let keys = others.iter().map(|(n, _)| format!("a foreign key of {n}"));
+            format!("dropped, and with it {}", views.into_iter().chain(keys).collect::<Vec<_>>().join(" and "))
+        }
         Defined::Created(Object::Table(t)) => format!("created with {} rows", t.rows()),
         Defined::Replaced(Object::Table(t)) => format!("replaced, now with {} rows", t.rows()),
-        Defined::Altered(Object::Table(t), to, views) => {
+        Defined::Altered(Object::Table(t), to, views, _) => {
             let fields = t.schema().fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
             let to = to.as_ref().map_or(String::new(), |n| format!("is now called {n}, "));
             let gone = if views.is_empty() { String::new() } else { format!("; dropped with it the views {}", views.join(", ")) };
@@ -646,6 +657,7 @@ fn copy_file(o: &Options, l: &Load, store: &mut Store) -> AnyResult<()> {
     let done = match l.place(store.database(), content)? {
         Loaded::Unchanged => "unchanged".into(),
         Loaded::Added(added) => {
+            check_rules(o, store.database(), &l.table, &[], &added)?;
             store.commit(&[jssdb_persist::Change { table: l.table.clone(), removed: vec![], added }])?;
             fold(store);
             format!("{rows} rows loaded")
@@ -907,8 +919,13 @@ fn run(args: Vec<String>) -> AnyResult<()> {
             let table = load_file(file, &o)?;
             let mut store = o.store(cmd == "import")?;
             if cmd == "append" {
+                if store.database().table(name).is_some_and(|t| t.schema() == table.schema()) {
+                    check_rules(&o, store.database(), name, &[], &table)?;
+                }
                 store.append(name, &table)?;
                 fold(&mut store);
+            } else if store.database().table(name).is_some_and(|t| t.rules().is_some()) {
+                return Err(format!("table '{name}' has keys, conditions or defaults, which a new table would not have; delete its rows and use 'append'").into());
             } else {
                 let mut one = Database::default();
                 one.insert(name, table);
@@ -925,7 +942,12 @@ fn run(args: Vec<String>) -> AnyResult<()> {
         }
         "drop" => {
             let o = options(rest)?;
-            o.store(false)?.drop_table(o.positional.first().ok_or("missing NAME")?)?;
+            let (mut store, name) = (o.store(false)?, o.positional.first().ok_or("missing NAME")?);
+            // What is damaged is not among these and can always be dropped.
+            if store.database().object(name).is_some() {
+                check_views(store.database(), &[(name.clone(), None)])?;
+            }
+            store.drop_table(name)?;
         }
         "check" => check_data(options(rest)?.data_dir()?)?,
         "recover" => recover(options(rest)?)?,

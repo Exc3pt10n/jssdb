@@ -224,6 +224,29 @@ fn tables_are_created_replaced_and_dropped() {
     assert_eq!(on(&["sql", "ALTER TABLE t ADD s TEXT, RENAME TO u"]).unwrap(), "t: altered, is now called u, has the columns k, s\n");
     assert_eq!(on(&["sql", "ALTER TABLE u DROP s, RENAME TO t"]).unwrap(), "u: altered, is now called t, has the columns k\n");
 
+    // Rules hold for the statements and for the commands.
+    let csv = dir.join("rows.csv");
+    std::fs::write(&csv, "k:i64?\n7\n1\n").unwrap();
+    let csv = csv.to_str().unwrap();
+    assert_eq!(on(&["sql", "CREATE TABLE p (k BIGINT UNIQUE, n BIGINT DEFAULT 5)"]).unwrap(), "p: created with 0 rows\n");
+    assert_eq!(on(&["sql", "INSERT INTO p (k) SELECT k FROM t GROUP BY k"]).unwrap().split(':').next(), Some("p"));
+    on(&["sql", "DELETE FROM p"]).unwrap();
+    on(&["sql", "INSERT INTO p (k) VALUES (7)"]).unwrap();
+    assert!(on(&["sql", "INSERT INTO p (k) VALUES (7)"]).unwrap_err().contains("unique constraint 'p_k_key'"));
+    let e = on(&["sql", &format!("COPY p FROM '{csv}'")]).unwrap_err();
+    assert!(e.contains("p_k_key"), "{e}");
+    assert!(on(&["import", "p", csv]).unwrap_err().contains("use 'append'"));
+    on(&["sql", "CREATE TABLE q (k BIGINT REFERENCES p (k))"]).unwrap();
+    let merge = |k| on(&["sql", &format!("MERGE INTO q USING (SELECT {k} AS k) s ON q.k = s.k WHEN NOT MATCHED THEN INSERT VALUES (s.k)")]);
+    assert!(merge(8).unwrap_err().contains("foreign key 'q_k_fkey'"));
+    merge(7).unwrap();
+    assert!(on(&["sql", "DELETE FROM p USING q WHERE p.k = q.k"]).unwrap_err().contains("still refer to"));
+    assert!(on(&["append", "q", csv]).unwrap_err().contains("'p' has no row with (k) = (1)"));
+    assert!(on(&["drop", "p"]).unwrap_err().contains("foreign key"));
+    assert_eq!(on(&["sql", "SELECT count(*) AS n FROM p"]).unwrap(), "n:i64\n1\n");
+    on(&["drop", "q"]).unwrap();
+    on(&["drop", "p"]).unwrap();
+
     // SQL leaves a damaged table alone, 'drop' does not.
     let file = std::fs::read_dir(&data).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "dat")).unwrap();
     std::fs::write(&file, "x").unwrap();

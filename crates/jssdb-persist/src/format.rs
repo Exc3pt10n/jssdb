@@ -4,7 +4,7 @@
 
 use crate::{Error, Result};
 use jssdb_storage::{Column, ColumnData, Dictionary, Table};
-use jssdb_types::{DataType, Schema};
+use jssdb_types::{DataType, Schema, Value};
 use std::io::{self, Read, Write};
 
 /// Table files carry one checksum per block of this size; the last is shorter.
@@ -50,11 +50,51 @@ impl<'a> Bytes<'a> {
             Err(_) => corrupt("name is not utf8"),
         }
     }
+    /// The inverse of `put_list`.
+    pub fn list<T>(&mut self, mut one: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        (0..self.u64()?).map(|_| one(self)).collect()
+    }
+    /// The inverse of `put_value`.
+    pub fn value(&mut self) -> Result<Value> {
+        Ok(match self.u8()? {
+            0 => Value::Null,
+            1 => Value::Bool(self.u8()? != 0),
+            2 => Value::Int64(self.u64()? as i64),
+            3 => Value::Float64(f64::from_bits(self.u64()?)),
+            4 => Value::Utf8(self.string()?),
+            _ => return corrupt("unknown kind of value"),
+        })
+    }
 }
 
 pub(crate) fn put_string(out: &mut Vec<u8>, s: &str) {
     out.extend((s.len() as u64).to_le_bytes());
     out.extend(s.as_bytes());
+}
+
+/// The number of elements and then each of them.
+pub(crate) fn put_list<T>(out: &mut Vec<u8>, all: &[T], mut one: impl FnMut(&mut Vec<u8>, &T)) {
+    out.extend((all.len() as u64).to_le_bytes());
+    all.iter().for_each(|x| one(out, x));
+}
+
+pub(crate) fn put_value(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Null => out.push(0),
+        Value::Bool(b) => out.extend([1, (*b).into()]),
+        Value::Int64(n) => {
+            out.push(2);
+            out.extend(n.to_le_bytes());
+        }
+        Value::Float64(x) => {
+            out.push(3);
+            out.extend(x.to_bits().to_le_bytes());
+        }
+        Value::Utf8(s) => {
+            out.push(4);
+            put_string(out, s);
+        }
+    }
 }
 
 /// How one column is stored: what must be known, besides type and row count,

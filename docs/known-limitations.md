@@ -17,7 +17,8 @@
 
 **Durability**
 - [Transactions](server.md#transactions) have snapshot isolation, which is weaker than serializable: two of them can each
-  change what the other has read. There are no keys, unique columns or other constraints but types and NOT NULL.
+  change what the other has read. [Keys and other constraints](sql.md#defaults-and-constraints) hold in any case.
+- Keys have no index, `ON DELETE CASCADE` does not exist, and a default is one value, so nothing counts up by itself.
 - Crash recovery was tested by simulated failures and killed processes, on Windows (NTFS) and in Linux containers, and by [20 imitated
   power cuts](running-on-a-server.md#long-runs-and-power-cuts). The power of a real machine was never cut.
 - Damaged table files can be [set aside](storage-design.md#damaged-table-files) and their intact rows

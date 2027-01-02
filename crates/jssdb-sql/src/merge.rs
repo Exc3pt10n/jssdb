@@ -4,6 +4,7 @@
 use crate::change::{Change, ChangeKind, Target, check_value, select};
 use crate::insert::named_columns;
 use crate::parser::{Ast, Kind, Matched, Merge, Source, Then, When, clip};
+use crate::rules::default_value;
 use crate::{Res, semantic, unsupported};
 use jssdb_jqir::Catalog;
 use jssdb_types::Value;
@@ -33,7 +34,7 @@ pub(crate) fn compile_merge(sql: &str, merge: Merge, catalog: &dyn Catalog) -> R
             }
             Then::Insert(names, values) => {
                 values.iter().try_for_each(check_value)?;
-                let own = named_columns(w.pos, names.as_deref(), t.schema)?;
+                let own = named_columns(catalog, &t.table, w.pos, names.as_deref(), t.schema)?;
                 if own.len() != values.len() {
                     return semantic(w.pos, format!("{} columns need a value, but there are {}", own.len(), values.len()));
                 }
@@ -85,7 +86,13 @@ pub(crate) fn compile_merge(sql: &str, merge: Merge, catalog: &dyn Catalog) -> R
             let value = |w: &When| match &w.then {
                 Then::Insert(names, values) => {
                     let place = names.as_ref().map_or(Some(*c), |n| n.iter().position(|n| n.1 == t.schema.fields[*c].name));
-                    place.map_or_else(|| literal(w.pos, Value::Null), |i| values[i].clone())
+                    match place.map(|i| &values[i]) {
+                        Some(v) if !matches!(v.kind, Kind::Default) => v.clone(),
+                        _ => {
+                            let default = default_value(catalog, &t.table, &t.schema.fields[*c].name);
+                            Ast::leaf(w.pos, Kind::Value(default, t.type_of(*c)))
+                        }
+                    }
                 }
                 _ => literal(w.pos, Value::Null),
             };
