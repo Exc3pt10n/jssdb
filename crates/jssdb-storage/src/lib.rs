@@ -425,8 +425,9 @@ impl Table {
     }
 }
 
-/// The table that a SELECT without FROM reads. Every database has it, but does not list it, and no statement can name it.
-pub const ONE_ROW: &str = "";
+/// The table that a SELECT without FROM reads. Every database has it, but does not list it. Nothing else can have this name:
+/// neither a statement nor an argument of a program can contain such a character. A table can well be called "".
+pub const ONE_ROW: &str = "\0one row";
 
 fn one_row() -> &'static Table {
     static ONE: OnceLock<Table> = OnceLock::new();
@@ -509,7 +510,7 @@ impl Database {
         self.views.iter().map(|(n, v)| (n.as_str(), &**v))
     }
     pub fn table(&self, name: &str) -> Option<&Table> {
-        self.tables.get(name).map(|t| &**t).or_else(|| (name == ONE_ROW).then(one_row))
+        if name == ONE_ROW { Some(one_row()) } else { self.tables.get(name).map(|t| &**t) }
     }
     /// Makes a clone of the table first if a clone of the database shares it.
     pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {

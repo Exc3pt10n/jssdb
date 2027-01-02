@@ -29,7 +29,7 @@ pub use snapshot::{Part, Snapshot};
 pub use survey::{LogSurvey, Survey};
 
 use file::TableFile;
-use jssdb_storage::{Column, Database, LoadError, Object, Table};
+use jssdb_storage::{Column, Database, LoadError, ONE_ROW, Object, Table};
 use jssdb_types::Value;
 use change::Progress;
 use checkpoint::Folding;
@@ -630,7 +630,8 @@ impl Store {
     }
 
     fn table(&self, name: &str) -> Result<&Table> {
-        self.db.table(name).ok_or_else(|| {
+        // Not the one that every database has without storing it.
+        self.db.table(name).filter(|_| name != ONE_ROW).ok_or_else(|| {
             Error::Rejected(match self.manifest.tables.contains_key(name) {
                 true => format!("table '{name}' is damaged; it can only be recovered, replaced or dropped"),
                 false if self.manifest.views.contains_key(name) => format!("'{name}' is a view"),

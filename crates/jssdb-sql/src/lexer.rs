@@ -57,6 +57,8 @@ pub fn lex(sql: &str) -> Res<Vec<Token>> {
             pos += len;
             match c {
                 '"' if s.is_empty() => return syntax(start, "empty identifier"),
+                // Such names are for internal use.
+                '"' if s.contains('\0') => return syntax(start, "a name with the character 0"),
                 '"' => Tok::Quoted(s),
                 _ => Tok::Str(s),
             }

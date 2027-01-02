@@ -103,6 +103,16 @@ fn select_without_from() {
     assert_eq!(rows("SELECT id FROM t WHERE id = (SELECT 1 + 1)"), ["2"]);
     assert_eq!(rows("WITH k AS (SELECT 'a' AS g, 5 AS f UNION SELECT 'b', 7) SELECT t.id * k.f FROM t JOIN k ON t.g = k.g ORDER BY 1"), ["5", "14", "15", "35"]);
     assert!(error("SELECT *").message.contains("SELECT * needs FROM"));
+    // Older programs could store a table without a name.
+    let mut d = db();
+    d.insert("", jssdb_storage::load_csv("x:i64\n1\n2\n").unwrap());
+    assert_eq!(run(&d, "SELECT 3").unwrap().rows, [[Value::Int64(3)]]);
+    assert_eq!(d.table("").unwrap().rows(), 2);
+    d.insert(jssdb_storage::ONE_ROW, jssdb_storage::load_csv("x:i64\n1\n2\n").unwrap());
+    assert_eq!(run(&d, "SELECT 3").unwrap().rows, [[Value::Int64(3)]]);
+    for name in [jssdb_storage::ONE_ROW, "\0before", "a\0"] {
+        assert!(error(&format!("SELECT \"{name}\".x FROM \"{name}\"")).message.contains("a name with the character 0"));
+    }
     assert!(error("SELECT id").message.contains("unknown column 'id'"));
 }
 
