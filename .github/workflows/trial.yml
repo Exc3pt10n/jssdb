@@ -1,0 +1,30 @@
+# Only for measuring on a branch, to be removed again.
+name: Trial
+on:
+  push:
+    branches: [claude/project-thread-gm0ra3]
+    paths: [.github/trial/**, .github/workflows/trial.yml]
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: "1.101.0"
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: rustc -O .github/trial/handles.rs -o handles.exe && ./handles.exe
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked --release -p jssdb-cli --bin jssdb --example measure_duckdb
+      - run: pip install --target duck duckdb-cli==2.0.1 duckdb-extension-tpch && find duck -name "*.exe" -o -name "*extension*" | head
+      - run: |
+          duck=$(find duck -name duckdb.exe | head -1); ext=$(find duck -name "tpch*.duckdb_extension" | head -1)
+          for t in 1 2 4 16; do
+            target/release/examples/measure_duckdb.exe --jssdb "$PWD/target/release/jssdb.exe" --duckdb "$PWD/$duck" --dir "$PWD/data" --out l$t.tsv --area large --threads $t --reps 3 --tpch "$PWD/$ext" || true
+            cat l$t.tsv
+          done
