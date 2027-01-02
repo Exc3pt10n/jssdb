@@ -339,7 +339,7 @@ They are exact as well, but kept as [texts](storage-design.md#decimals-with-more
 
 - A smaller decimal, an i64 or a constant that meets one becomes one. An f64 makes both an f64. A product with more than 18 places is one, too, and one with more than 38 an error.
 - So `SUM(CAST(amount AS DECIMAL(38, 2)))` gives a sum that leaves the i64 range. More than 38 digits are an overflow.
-- **They are slower**: the sum of a column of 1,000,000 rows took about 0.12 s instead of 0.01, the sum of `2 * x` 0.43 s, and a comparison 0.03 s (in the cloud, with the start of the program). Take them only where 18 digits are not enough.
+- **They are slower**: on 4 cores in the cloud the sum of a column of 3M rows takes 16 ms, that of `2 * x` 51 ms, and as a window function 0.7 s, see [results](performance-results.md#sums-of-long-decimals). Take them only where 18 digits are not enough.
 - A quotient, `AVG` and `MEDIAN` are f64, and `ROUND` of a quotient rounds that f64.
 - `SUM` and `AVG` with `DISTINCT` are refused. Use `SELECT DISTINCT` in a subquery.
 - A database with such a column has [format version 3](storage-design.md#views-constraints-and-format-version-3).
@@ -459,7 +459,7 @@ where that leaves a choice, the values are sorted as texts, so that results do n
 sorted by themselves.
 
 **FILTER** computes nothing for the rows that it leaves out, so `SUM(a / b) FILTER (WHERE b <> 0)` is safe. `COUNT_IF` is 0 without rows, in DuckDB it is NULL.
-Each `DISTINCT`, mode, `QUANTILE_DISC` of a text, a bool or a decimal with more than 18 digits, `STRING_AGG`, `ARG_MAX` or `ARG_MIN` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function, nor can quantiles and deviations.
+Each `DISTINCT`, mode, `QUANTILE_DISC` of a text, a bool or a decimal with more than 18 digits, or `STRING_AGG` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function, nor can `ARG_MAX`, `ARG_MIN`, quantiles and deviations.
 
 **SELECT DISTINCT** groups by all output columns, so NULLs count as equal. It applies after `GROUP BY` and `HAVING` and before
 `LIMIT`. `ORDER BY` can then use only what is selected.

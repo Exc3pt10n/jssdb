@@ -107,10 +107,8 @@ impl<'a> Exec<'a> {
             return Ok((vec![], self.memory.nothing()));
         }
         let mut p = self.pipelines(input, &vec![true; self.types(input)?.len()])?;
-        let bound = Arc::new(AtomicU64::new(u64::MAX));
-        if let Some(k) = keys.first() {
-            p.iter_mut().for_each(|p| p.top = Top::new(p, k, bound.clone(), self.opts.batch));
-        }
+        let bound = Arc::new(Bound { place: AtomicU64::new(u64::MAX), last: Mutex::new(None) });
+        p.iter_mut().for_each(|p| p.top = Top::new(p, keys, bound.clone(), self.opts.batch));
         let new = || TopRows { keys, keep: keep.end, simd: self.opts.simd, rows: vec![], bound: &bound, last: None, bytes: 0, held: self.memory.nothing() };
         let (mut rows, mut held) = (vec![], self.memory.nothing());
         for part in self.fold(&p, new)? {
@@ -416,32 +414,47 @@ pub(super) fn take<'a>(chunks: &[Chunk<'a>], c: usize, ty: DataType, rows: &[Ent
     Vector { data, valid: nulls.then(|| k::pack(rows.len(), valid).into()) }
 }
 
+/// What all workers know about the last of the first rows.
+struct Bound {
+    /// Rows with a larger `place` are none of the first, as some worker has enough others.
+    place: AtomicU64,
+    /// The keys of a row behind which none of the first can come.
+    last: Mutex<Option<Vec<Value>>>,
+}
+
 /// What is known about the first rows while a table is still being read for them.
 pub(super) struct Top {
     /// The column of the table that is the first key.
     pub(super) column: usize,
     key: SortKey,
-    /// Rows with a larger `place` are none of them, as some worker has enough others.
-    bound: Arc<AtomicU64>,
+    /// The columns that are the next keys, as far as they are columns.
+    pub(super) then: Vec<(usize, SortKey)>,
+    bound: Arc<Bound>,
     /// Morsels with the smallest `place` that a row in them can have. The most promising come first.
     order: Vec<(u64, u32)>,
 }
 
 impl Top {
     /// For the rows that `p` yields. `None` if dropping rows of the table early could hide an error or does not help.
-    fn new(p: &Pipeline, key: &SortKey, bound: Arc<AtomicU64>, batch: usize) -> Option<Top> {
+    fn new(p: &Pipeline, keys: &[SortKey], bound: Arc<Bound>, batch: usize) -> Option<Top> {
         let Source::Table { cols, rows, .. } = &p.source else { return None };
-        let mut column = key.column;
-        for op in p.ops.iter().rev() {
-            match op {
-                Op::Filter(e) if infallible(e) => {}
-                Op::Project(exprs) if exprs.iter().flatten().all(|e| infallible(e)) => {
-                    let Some(Expr::Column(c)) = exprs[column] else { return None };
-                    column = *c;
+        let from = |k: &SortKey| {
+            let mut column = k.column;
+            for op in p.ops.iter().rev() {
+                match op {
+                    Op::Filter(e) if infallible(e) => {}
+                    Op::Project(exprs) if exprs.iter().flatten().all(|e| infallible(e)) => {
+                        let Some(Expr::Column(c)) = exprs[column] else { return None };
+                        column = *c;
+                    }
+                    _ => return None,
                 }
-                _ => return None,
             }
-        }
+            cols[column].map(|_| column)
+        };
+        let key = keys.first()?;
+        let column = from(key)?;
+        let then = keys[1..].iter().map_while(|k| Some((from(k)?, *k))).collect();
         let c = cols[column]?;
         let size = batch * MORSEL_BATCHES;
         let best = |start: usize| {
@@ -462,23 +475,60 @@ impl Top {
         };
         let mut order: Vec<_> = (0..*rows).step_by(size).enumerate().map(|(i, start)| (best(start), i as u32)).collect();
         order.sort_unstable();
-        Some(Top { column, key: *key, bound, order })
+        Some(Top { column, key: *key, then, bound, order })
     }
 
     /// The morsel to read as the `at`th one, if it can have any of the rows.
     pub(super) fn morsel(&self, at: usize) -> Option<usize> {
         let (best, i) = self.order[at];
-        (best <= self.bound.load(Ordering::Relaxed)).then_some(i as usize)
+        (best <= self.bound.place.load(Ordering::Relaxed)).then_some(i as usize)
     }
 
     /// Keep only live rows that can be among the first. Says whether there are any.
     pub(super) fn keep(&self, b: &mut Batch, simd: SimdLevel) -> bool {
-        let bound = self.bound.load(Ordering::Relaxed);
+        let bound = self.bound.place.load(Ordering::Relaxed);
         if bound == u64::MAX {
             return true;
         }
-        let v = b.cols[self.column].settle(b.len, Some(&b.sel), simd);
-        b.sel = k::pack(b.len, |i| get_bit(&b.sel, i) && place(&self.key, &v, i) <= bound).into();
+        let v = &b.cols[self.column];
+        let key = SortKey { column: 0, ..self.key };
+        let near = |x: Data| place(&key, &Vector { data: x, valid: None }, 0) <= bound;
+        let sel = match narrow::reach(v, b.len, !key.descending, near, simd) {
+            Some(bits) => {
+                let some = zip(&active(&b.sel, &v.valid), &bits, |x, y| x & y);
+                match &v.valid {
+                    // Here NULL comes first, and otherwise last.
+                    Some(valid) if key.nulls_first => {
+                        let nulls = zip(&b.sel, valid, |x, y| x & !y);
+                        zip(&some, &nulls, |x, y| x | y)
+                    }
+                    _ => some,
+                }
+            }
+            None => {
+                let v = v.settle(b.len, Some(&b.sel), simd);
+                k::pack(b.len, |i| get_bit(&b.sel, i) && place(&key, &v, i) <= bound)
+            }
+        };
+        b.sel = sel.into();
+        b.sel.iter().any(|w| *w != 0)
+    }
+
+    /// Whether `keep_exactly` may find more, for which the columns in `then` are needed.
+    pub(super) fn can_keep_exactly(&self) -> bool {
+        !self.then.is_empty() && self.bound.place.load(Ordering::Relaxed) < u64::MAX
+    }
+
+    /// Like `keep`, but by all keys that are columns.
+    pub(super) fn keep_exactly(&self, b: &mut Batch) -> bool {
+        let last = self.bound.last.lock().expect("no worker panicked").clone();
+        let Some(last) = last else { return true };
+        let first = (self.column, self.key);
+        let sel = {
+            let keys: Vec<_> = std::iter::once(&first).chain(&self.then).map(|(c, k)| (k, &b.cols[*c])).collect();
+            k::pack(b.len, |i| get_bit(&b.sel, i) && keys.iter().zip(&last).map(|((k, v), x)| compare_key(k, v, i, x)).find(|o| o.is_ne()) != Some(Greater))
+        };
+        b.sel = sel.into();
         b.sel.iter().any(|w| *w != 0)
     }
 }
@@ -490,8 +540,7 @@ struct TopRows<'a, 's> {
     keep: usize,
     simd: SimdLevel,
     rows: Vec<Vec<Value>>,
-    /// See `Top`.
-    bound: &'s AtomicU64,
+    bound: &'s Bound,
     /// The `place` of the last of the first `keep` rows, once there are so many.
     last: Option<u64>,
     /// The memory of `rows`, and how much of it is counted already.
@@ -515,6 +564,17 @@ fn compare_cell(v: &Vector, i: usize, x: &Value) -> std::cmp::Ordering {
     }
 }
 
+/// The order of a cell and a value by a key.
+fn compare_key(k: &SortKey, v: &Vector, i: usize, x: &Value) -> std::cmp::Ordering {
+    match (is_null(v, i), x.is_null()) {
+        (true, true) => Equal,
+        (true, false) => if k.nulls_first { Less } else { Greater },
+        (false, true) => if k.nulls_first { Greater } else { Less },
+        _ if k.descending => compare_cell(v, i, x).reverse(),
+        _ => compare_cell(v, i, x),
+    }
+}
+
 impl TopRows<'_, '_> {
     fn trim(&mut self) {
         sort_rows(&mut self.rows, self.keys);
@@ -535,7 +595,13 @@ impl TopRows<'_, '_> {
                 }
             };
             self.last = Some(place);
-            self.bound.fetch_min(place, Ordering::Relaxed);
+            self.bound.place.fetch_min(place, Ordering::Relaxed);
+            let mine: Vec<Value> = self.keys.iter().map(|k| row[k.column].clone()).collect();
+            let mut last = self.bound.last.lock().expect("no worker panicked");
+            let orders = |old: &[Value]| self.keys.iter().zip(mine.iter().zip(old)).map(|(k, (x, y))| compare_by(k, x, y)).find(|o| o.is_ne());
+            if last.as_deref().is_none_or(|old| orders(old) == Some(Less)) {
+                *last = Some(mine);
+            }
         }
     }
 
@@ -543,14 +609,7 @@ impl TopRows<'_, '_> {
     fn loses(&self, b: &Batch, i: usize) -> bool {
         let last = &self.rows[self.keep - 1];
         for k in self.keys {
-            let (v, x) = (&b.cols[k.column], &last[k.column]);
-            let o = match (is_null(v, i), x.is_null()) {
-                (true, true) => Equal,
-                (true, false) => if k.nulls_first { Less } else { Greater },
-                (false, true) => if k.nulls_first { Greater } else { Less },
-                _ if k.descending => compare_cell(v, i, x).reverse(),
-                _ => compare_cell(v, i, x),
-            };
+            let o = compare_key(k, &b.cols[k.column], i, &last[k.column]);
             if o.is_ne() {
                 return o.is_gt();
             }
@@ -566,7 +625,7 @@ impl<'a> Partial<'a> for TopRows<'a, '_> {
             let v = &b.cols[k.column];
             (k, if v.is_narrow() { Cow::Owned(v.settle(b.len, Some(&b.sel), self.simd)) } else { Cow::Borrowed(v) })
         });
-        let mut bound = self.bound.load(Ordering::Relaxed);
+        let mut bound = self.bound.place.load(Ordering::Relaxed);
         k::for_each_set(&b.sel, |i| {
             if let Some((k, v)) = &first {
                 let p = place(k, v, i);
@@ -579,7 +638,7 @@ impl<'a> Partial<'a> for TopRows<'a, '_> {
             self.rows.push(row);
             if self.rows.len() >= 2 * self.keep + 256 {
                 self.trim();
-                bound = self.bound.load(Ordering::Relaxed);
+                bound = self.bound.place.load(Ordering::Relaxed);
             }
         });
         self.held.set(self.bytes)

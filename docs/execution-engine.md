@@ -23,6 +23,12 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
 - If all grouping keys have known bounds or come from dictionaries, literals or small text columns, they
   are packed into one integer, with a code for NULL in each. `(product, month)` is then as cheap as one dense
   key. Other keys are kept as columns and found by hash.
+- If the packed keys take at most 4,096 values and there are only sums and counts, a worker first adds up in integers of 64 bits that stay in the
+  caches, four sums of a row with one instruction (`vectorized/few.rs`). Floats are split into one to three multiples of fixed powers of two for that, so nothing
+  is rounded. Numbers that are too large, and floats of too different sizes, go the usual way.
+- A comparison of a narrow column with a constant finds the first code whose value is large enough, and then compares codes of 1, 2 or 4 bytes, not values.
+- If only the first rows by some keys are wanted and columns are read in pieces, the keys are read first. The other columns are read only for batches with a row that
+  is not behind what some worker already has.
 - The build side of a join is the right one. Semi, anti and left joins build on the left side instead if the right one
   yields at least three times as many rows, judged from up to 16 batches of each side. Probing then marks the build
   rows that found a match. The rows that this decides about, all of a semi or anti join and those without a match of a left
@@ -51,6 +57,7 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
   values span too many magnitudes, or contain NaN or infinity, get larger sums of their own.
 - For quantiles each worker writes down values with their groups and sorts them by group at the end. Merging workers only links these lists, and
   each group then looks for its value without sorting the rest.
+- Decimals with more than 18 digits are texts. Sums read 16 of their signs at once without a loop, and keep 128 bits for each group and a carry.
 - Helper threads start one after another and only while work is left, so that short queries
   do not pay for threads they cannot use.
 - Columns that nothing reads are not gathered.

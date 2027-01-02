@@ -10,7 +10,7 @@ mod validate;
 
 pub use binary::{decode, encode};
 pub use text::{parse, print};
-pub use longfn::LongFn;
+pub use longfn::{LongFn, LongResult};
 pub use textfn::{Like, MAX_PAD, MAX_REGEXES, Replace, Slots, TextFn, lower, pad, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
@@ -104,6 +104,20 @@ pub struct Aggregate {
     pub func: AggFunc,
     /// `None` only for COUNT(*).
     pub arg: Option<Expr>,
+    /// Only for `ArgMin` and `ArgMax`: what is least or greatest.
+    pub by: Option<Expr>,
+}
+
+impl Aggregate {
+    /// What it computes with.
+    pub fn args(&self) -> impl Iterator<Item = &Expr> {
+        self.arg.iter().chain(&self.by)
+    }
+
+    /// The same of other expressions.
+    pub fn map(&self, mut f: impl FnMut(&Expr) -> Expr) -> Aggregate {
+        Aggregate { name: self.name.clone(), func: self.func, arg: self.arg.as_ref().map(&mut f), by: self.by.as_ref().map(f) }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,6 +323,11 @@ pub enum AggFunc {
     Squares,
     /// Of i64 or f64: a value or what lies between two at some place of the sorted values.
     Quantile(Share),
+    /// Of texts that stand for decimals with more than 18 digits, and gives such a text. Only the whole sum can overflow.
+    LongSum,
+    /// The value in the row with the least or greatest `by`, and of several ones the least value. Rows with a NULL in one of the two do not count.
+    ArgMin,
+    ArgMax,
 }
 
 impl AggFunc {
@@ -324,6 +343,9 @@ impl AggFunc {
             AggFunc::Squares => "squares",
             AggFunc::Quantile(s) if s.between => "quantile-between",
             AggFunc::Quantile(_) => "quantile",
+            AggFunc::LongSum => "long-sum",
+            AggFunc::ArgMin => "arg-min",
+            AggFunc::ArgMax => "arg-max",
         }
     }
     /// One of `ALL`.
@@ -340,6 +362,9 @@ impl AggFunc {
             AggFunc::Squares => 4,
             AggFunc::Quantile(Share { between: false, .. }) => 5,
             AggFunc::Quantile(_) => 6,
+            AggFunc::LongSum => 7,
+            AggFunc::ArgMin => 8,
+            AggFunc::ArgMax => 9,
         }
     }
 }
@@ -406,6 +431,7 @@ impl DatePart {
     }
 
     /// `of` for many days, which is faster together.
+    #[inline(always)]
     pub fn of_all(self, days: &[i64]) -> Vec<i64> {
         use jssdb_types::time::civil_all;
         match self {
@@ -470,7 +496,12 @@ pub mod build {
         Node::Scan { table: table.into(), columns: columns.to_vec() }
     }
     pub fn agg(name: &str, func: AggFunc, arg: Option<Expr>) -> Aggregate {
-        Aggregate { name: name.into(), func, arg }
+        Aggregate { name: name.into(), func, arg, by: None }
+    }
+    /// The value of `arg` where `by` is greatest, or else least.
+    pub fn arg_best(name: &str, greatest: bool, arg: Expr, by: Expr) -> Aggregate {
+        let func = if greatest { AggFunc::ArgMax } else { AggFunc::ArgMin };
+        Aggregate { name: name.into(), func, arg: Some(arg), by: Some(by) }
     }
     impl Node {
         pub fn filter(self, predicate: Expr) -> Node {

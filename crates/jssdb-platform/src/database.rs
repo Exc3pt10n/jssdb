@@ -265,6 +265,7 @@ impl<'a> Sharer<'a> {
                 let mut out: Vec<Made> = keys.iter().map(|(_, e)| self.of(e, &from)).collect();
                 for a in aggs {
                     let made = a.arg.as_ref().map_or_else(Made::default, |e| self.of(e, &from));
+                    a.by.iter().for_each(|e| drop(self.of(e, &from)));
                     out.push(if a.func == AggFunc::Count { Made::default() } else { made });
                 }
                 out
@@ -400,8 +401,10 @@ impl<'a> Tracer<'a> {
             }
             Node::Aggregate { keys, aggs, input } => {
                 let from = self.node(input);
-                let args = keys.iter().map(|(_, e)| Some(e)).chain(aggs.iter().map(|a| a.arg.as_ref()));
-                args.map(|e| e.map_or_else(Places::new, |e| self.of(e, &from))).collect()
+                let mut out: Vec<Places> = keys.iter().map(|(_, e)| self.of(e, &from)).collect();
+                // What is greatest or least besides says something about these values, too.
+                out.extend(aggs.iter().map(|a| a.args().flat_map(|e| self.of(e, &from)).collect::<Places>()));
+                out
             }
             Node::Join { kind, on, condition, left, right } => {
                 let mut from = self.node(left);

@@ -526,6 +526,33 @@ instead of copies with 8 bytes each. That touches how batches are built and ever
 | The 5 largest rows | 0.09 | 0.09 | 0.03 |
 | Sum since a date | 0.02 | 0.02 | 0.01 |
 
+### Sums of few groups, filters and first rows
+
+Later the same day, with the queries of the [comparison with DuckDB](comparison-with-duckdb.md), area `large`: 60M rows, 800 MiB for each of the two, medians of 5 in ms. "Before" is that
+comparison's first run, on another machine of the same kind, so compare the ratios.
+
+| | Before: JSSDB | DuckDB | Ratio | Now: JSSDB | DuckDB | Ratio |
+|---|--:|--:|--:|--:|--:|--:|
+| `by_region` | 201 | 118 | 1.70 | 105 | 114 | 0.92 |
+| `since_a_day` | 21.5 | 4.7 | 4.58 | 6.1 | 4.3 | 1.42 |
+| `two_regions` | 160 | 75 | 2.13 | 80 | 78 | 1.02 |
+| `month_and_group` | 301 | 298 | 1.01 | 186 | 313 | 0.59 |
+| `by_country` | 281 | 838 | 0.33 | 230 | 742 | 0.31 |
+| `star` | 155 | 122 | 1.27 | 95 | 121 | 0.79 |
+| `top_customers` | 1072 | 1352 | 0.79 | 715 | 1202 | 0.59 |
+| `customer_and_item` | 421 | 418 | 1.01 | 391 | 391 | 1.00 |
+| `largest_rows` | 76 | 32 | 2.35 | 24 | 29 | 0.85 |
+| `different_documents` | 2133 | 1774 | 1.20 | 2055 | 1747 | 1.18 |
+| **Mean** | | | **1.32** | | | **0.81** |
+
+What helped, with the three sums by region as the example (in the process, 160 ms before):
+
+- Sums of few groups are added in lanes of 64 bits, four at once, and keys are packed into 2 bytes: 95 ms.
+- Blocks that were read and checked stay as long as there is room: 76 ms.
+- Conditions compare codes instead of values: 80 to 53 ms for two regions and large quantities.
+- For the largest rows, the keys are read first, and other columns only where a row can still be among them: 56 to 14 ms.
+- Year and month of dates with AVX2: 216 to 157 ms for the sums by month and article group.
+
 ## Averages and float sums of many groups
 
 31 December 2026, a cloud machine with 4 threads. The first three group 10M made-up page views, median of 2 runs, in ms. The last is the query with 2M customers of
@@ -565,6 +592,40 @@ Before, `STDDEV` and `MEDIAN` were window functions over each group with a group
 
 With a memory limit of 64 MiB all of them run. Before, the median without groups was refused even with 128 MiB.
 DuckDB's `STDDEV` rounds at each row, that of JSSDB is exact up to the last rounding, which is why three rows per group cost more here.
+
+## Sums of long decimals
+
+2 January 2027, the same machine and sales. `big` is a `DECIMAL(38, 4)`, medians of 7 to 9 runs in ms.
+
+Before, a sum was four sums of 32 bits each, and each value became a string of its own four times.
+
+| Query | Before | Now | DuckDB 2.0.1 |
+|---|--:|--:|--:|
+| `SUM(big)` | 470 | 16 | 4 |
+| By 500 groups | 312 | 14 | 10 |
+| By 100,000 groups | 336 | 32 | 191 |
+| `AVG(big)` by 500 groups | 314 | 16 | 9 |
+| `SUM(big * 2)` by 500 groups | 850 | 51 | 10 |
+| `SUM(big + big)` | 1161 | 58 | 6 |
+| `COUNT(*)` where `big * 3` is above a limit | 153 | 44 | 3 |
+| `SUM(big)` as a window function by 500 groups | 1066 | 747 | 18 |
+
+DuckDB stays ahead, because it stores such a number in 16 bytes, while here each is read from its text and results of an expression are written as texts again.
+
+## ARG_MAX and ARG_MIN
+
+2 January 2027, the same machine and data, and 5M rows with texts. Medians of 5 runs in ms while tests ran beside them, of 1 run before.
+
+Before, both were a grouping by key and value, a sort of these groups and a filter. Now they are aggregates that keep two values.
+
+| Query | Before | Now | DuckDB 2.0.1 |
+|---|--:|--:|--:|
+| `ARG_MAX` of an integer by a double, 500 groups | 1003 | 16 | 31 |
+| `ARG_MAX` and `ARG_MIN`, no groups | 1015 | 20 | 26 |
+| By 100,000 groups | 885 | 63 | 202 |
+| By 1M groups | 531 | 246 | 4108 |
+| Of a text by a double, 5M rows, 1,000 groups | 2246 | 47 | 326 |
+| Of an integer by a text, the same rows | 2956 | 67 | 289 |
 
 ## Codes for text with many different values
 

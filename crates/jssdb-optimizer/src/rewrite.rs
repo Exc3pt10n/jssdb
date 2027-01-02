@@ -12,7 +12,7 @@ use crate::reorder::{build_work, is_table};
 use crate::stats::Statistics;
 use crate::strict::Strict;
 use jssdb_jqir::{
-    Aggregate, Catalog, CmpOp, Expr, JoinKind, Node, Plan, ValidatedPlan, expr_field, node_schema, node_width, validate,
+    Catalog, CmpOp, Expr, JoinKind, Node, Plan, ValidatedPlan, expr_field, node_schema, node_width, validate,
 };
 use jssdb_types::{DataType, Field, Result, Schema, Value};
 
@@ -136,11 +136,7 @@ impl Rewriter<'_> {
             }
             Node::Aggregate { keys, aggs, input } => {
                 let s = self.schema(input)?;
-                let agg = |a: &Aggregate| {
-                    let arg = a.arg.as_ref().map(|e| fold_field(e, &s));
-                    Aggregate { name: a.name.clone(), func: a.func, arg }
-                };
-                let aggs = aggs.iter().map(agg).collect();
+                let aggs = aggs.iter().map(|a| a.map(|e| fold_field(e, &s))).collect();
                 Node::Aggregate { keys: fold_named(keys, &s), aggs, input: self.node(input, false)?.into() }
             }
             Node::Join { kind, on, condition, left, right } => {
@@ -319,7 +315,7 @@ fn merge_projections(n: Node) -> Node {
         Node::Aggregate { keys, mut aggs, input } => {
             let (with, input) = below(input);
             if let Some(w) = &with {
-                aggs.iter_mut().for_each(|a| a.arg = a.arg.as_ref().map(|e| substitute(e, w)));
+                aggs.iter_mut().for_each(|a| *a = a.map(|e| substitute(e, w)));
             }
             Node::Aggregate { keys: through(keys, &with), aggs, input }
         }

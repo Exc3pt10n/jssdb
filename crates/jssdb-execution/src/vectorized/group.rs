@@ -4,6 +4,7 @@
 //! Workers group locally, or scatter rows by key if there are many groups. Then
 //! partitions of the keys are finished independently of each other.
 
+use super::few::Few;
 use super::join::{gather, same_cell};
 use super::pack::{Packing, Seen};
 use super::states::GroupState;
@@ -22,9 +23,8 @@ impl<'a> Exec<'a> {
         let (shape, p) = self.shape(node, keys, aggs, input)?;
         let Shape { types, key_types, arg_types, packing, .. } = &shape;
         if keys.is_empty() {
-            let floats: Vec<bool> = arg_types.iter().map(|t| *t == Some(DataType::Float64)).collect();
             let simd = self.opts.simd;
-            let mut parts = self.fold(&p, || Totals::new(aggs, &floats, simd, self.cancel, self.memory))?.into_iter();
+            let mut parts = self.fold(&p, || Totals::new(&shape, simd, self.cancel, self.memory))?.into_iter();
             let mut total = parts.next().expect("at least one worker");
             parts.for_each(|p| total.merge(p));
             let one = |(v, t): (Value, &DataType)| from_values(*t, std::iter::once(v));
@@ -51,6 +51,7 @@ impl<'a> Exec<'a> {
         let too_many = matches!(router, Router::Hash { .. }) && input_rows.saturating_mul(width) > self.memory.limit() / 2;
         let mut parts = self.fold(&p, || Spread {
             groups: new(local),
+            few: packing.as_ref().filter(|_| local.is_some()).and_then(|p| Few::new(p.size, aggs, arg_types)),
             seen: 0,
             adaptive: threads > 1 && !small,
             scattering: matches!(router, Router::Range { .. }),
@@ -68,6 +69,12 @@ impl<'a> Exec<'a> {
             most_groups: self.memory.limit() / (shape.width() * threads * 3 / 2),
             range,
         })?;
+        for p in &mut parts {
+            if let Some(mut few) = p.few.take() {
+                few.drain(&mut p.groups, 0);
+                p.groups.count()?;
+            }
+        }
         if parts.len() == 1 && parts[0].parts.is_empty() {
             return Ok(vec![parts.remove(0).groups.finish(types)?]);
         }
@@ -132,15 +139,25 @@ impl<'a> Exec<'a> {
     }
 }
 
+/// How many columns an aggregate has among the arguments. COUNT(*) has an empty one.
+fn places(a: &Aggregate) -> usize {
+    1 + usize::from(a.by.is_some())
+}
+
+/// The arguments of all aggregates one after the other, `None` for COUNT(*).
+fn args(aggs: &[Aggregate]) -> impl Iterator<Item = Option<&Expr>> {
+    aggs.iter().flat_map(|a| std::iter::once(a.arg.as_ref()).chain(a.by.iter().map(Some)))
+}
+
 /// What an aggregate groups and computes.
 pub(super) struct Shape<'a> {
     keys: &'a [(String, Expr)],
-    aggs: &'a [Aggregate],
+    pub(super) aggs: &'a [Aggregate],
     /// Of the output.
     pub(super) types: Vec<DataType>,
     /// Packed keys are one integer key.
     pub(super) key_types: Vec<Option<DataType>>,
-    /// `None` for COUNT(*).
+    /// Of all aggregates one after the other, `None` for COUNT(*).
     pub(super) arg_types: Vec<Option<DataType>>,
     packing: Option<Arc<Packing<'a>>>,
     simd: SimdLevel,
@@ -151,6 +168,16 @@ pub(super) struct Shape<'a> {
 impl<'a> Shape<'a> {
     pub(super) fn integers(&self) -> bool {
         self.key_types == [Some(DataType::Int64)]
+    }
+
+    /// Each aggregate with the types of its arguments.
+    pub(super) fn states(&self) -> impl Iterator<Item = (&'a Aggregate, &[Option<DataType>])> {
+        let mut left = &self.arg_types[..];
+        self.aggs.iter().map(move |a| {
+            let (own, rest) = left.split_at(places(a));
+            left = rest;
+            (a, own)
+        })
     }
 
     /// Whether the work left at the end grows with the rows and not only with the groups.
@@ -165,7 +192,7 @@ impl<'a> Shape<'a> {
             None if self.integers() => Store::Ints { index: Slots::new(), keys: Ints::default() },
             None => Store::Cells { index: Slots::new(), keys: self.key_types.iter().map(|t| Gathered::new(*t)).collect() },
         };
-        let states = self.aggs.iter().zip(&self.arg_types).map(|(a, t)| GroupState::new(a, *t, self.simd)).collect();
+        let states = self.states().map(|(a, t)| GroupState::new(a, t, self.simd)).collect();
         Groups {
             key_exprs: self.keys, aggs: self.aggs, packing: self.packing.clone(), simd: self.simd, cancel: self.cancel, store,
             held: self.memory.nothing(), states, ids: vec![], seen: vec![],
@@ -175,7 +202,7 @@ impl<'a> Shape<'a> {
     /// About what a group takes, without texts.
     pub(super) fn width(&self) -> usize {
         let keys: usize = self.key_types.iter().map(|t| Gathered::width(*t)).sum();
-        let states = self.aggs.iter().zip(&self.arg_types).map(|(a, t)| GroupState::width(a, *t));
+        let states = self.states().map(|(a, t)| GroupState::width(a, t));
         // The index is between a third and two thirds full.
         keys + 16 + states.sum::<usize>()
     }
@@ -187,11 +214,11 @@ impl<'a> Exec<'a> {
         let schema = self.schema(input)?;
         let mut used = vec![false; schema.fields.len()];
         keys.iter().for_each(|(_, e)| mark(e, &mut used));
-        aggs.iter().filter_map(|a| a.arg.as_ref()).for_each(|e| mark(e, &mut used));
+        aggs.iter().flat_map(|a| a.args()).for_each(|e| mark(e, &mut used));
         let p = self.pipelines(input, &used)?;
         let types = self.types(node)?;
         let packing = if keys.is_empty() { None } else { Packing::new(keys, &types, input, self) };
-        let arg_types = aggs.iter().map(|a| a.arg.as_ref().map(|e| expr_field(e, &schema)).transpose());
+        let arg_types = args(aggs).map(|e| e.map(|e| expr_field(e, &schema)).transpose());
         let arg_types = arg_types.map(|t| Ok(t?.map(|t| t.0))).collect::<Result<_>>()?;
         let key_types = types[..keys.len()].iter().map(|t| Some(*t)).collect();
         let key_types = if packing.is_some() { vec![Some(DataType::Int64)] } else { key_types };
@@ -398,11 +425,11 @@ pub(super) struct Groups<'a> {
     aggs: &'a [Aggregate],
     /// How the one key in `store` was made of `key_exprs`.
     packing: Option<Arc<Packing<'a>>>,
-    simd: SimdLevel,
+    pub(super) simd: SimdLevel,
     cancel: &'a Cancel,
     store: Store<'a>,
     pub(super) held: Held<'a>,
-    states: Vec<GroupState>,
+    pub(super) states: Vec<GroupState>,
     ids: Vec<u32>,
     seen: Vec<Seen<'a>>,
 }
@@ -523,6 +550,23 @@ impl<'a> Groups<'a> {
         self.add_states(before);
     }
 
+    /// The group of a packed key.
+    pub(super) fn few_id(&mut self, key: usize) -> usize {
+        let before = self.len();
+        let id = self.locate_int(Some(key as i64));
+        self.add_states(before);
+        id as usize
+    }
+
+    /// Add rows with packed `keys` to one aggregate. `place` says where in `v` each is, if it has a value.
+    pub(super) fn add_few(&mut self, a: usize, v: &Vector<'a>, place: &dyn Fn(usize) -> Option<usize>, keys: &[u16]) {
+        let places: Vec<_> = keys.iter().enumerate().filter_map(|(at, key)| Some((place(at)?, *key))).collect();
+        let rows: Vec<u32> = places.iter().map(|(i, _)| *i as u32).collect();
+        let ids: Vec<u32> = places.iter().map(|(_, key)| self.few_id(usize::from(*key)) as u32).collect();
+        let ty = if matches!(self.states[a], GroupState::SumFloat(_)) { DataType::Float64 } else { DataType::Int64 };
+        self.states[a].update(&[Some(gather(v, Some(ty), &rows))], &ones(ids.len()), &ids).expect("only sums of long decimals can fail");
+    }
+
     fn add_states(&mut self, before: usize) {
         for _ in before..self.len() {
             self.states.iter_mut().for_each(GroupState::push);
@@ -628,8 +672,21 @@ impl<'a> Groups<'a> {
         if let Some(p) = &self.packing {
             keys = vec![p.pack(&keys, &b.sel, b.len, &mut self.seen)];
         }
-        let args = self.aggs.iter().map(|a| a.arg.as_ref().map(|e| ev.eval(e)).transpose());
+        let args = args(self.aggs).map(|e| e.map(|e| ev.eval(e)).transpose());
         Ok((keys, args.collect::<Result<_>>()?))
+    }
+
+    /// The same for `Few`, where columns may stay narrow and the packed keys go to `out`.
+    fn few_inputs(&mut self, b: &Batch<'a>, out: &mut Vec<u16>) -> Result<Vec<Option<Vector<'a>>>> {
+        let ev = Eval { batch: b, sel: &b.sel, simd: self.simd };
+        let one = |e: &'a Expr| match e {
+            Expr::Column(c) if b.cols[*c].is_narrow() => Ok(b.cols[*c].clone()),
+            e => ev.eval(e),
+        };
+        let keys = self.key_exprs.iter().map(|(_, e)| one(e)).collect::<Result<Vec<_>>>()?;
+        out.clear();
+        self.packing.as_ref().expect("`Few` needs it").pack_into(&keys, &b.sel, b.len, &mut self.seen, out);
+        self.aggs.iter().map(|a| a.arg.as_ref().map(one).transpose()).collect()
     }
 
     pub(super) fn update(&mut self, len: usize, sel: &[u64], (kv, args): &Inputs<'a>) -> Result<()> {
@@ -640,11 +697,15 @@ impl<'a> Groups<'a> {
         self.reserve(rows)?;
         self.states.iter_mut().try_for_each(|s| s.reserve_rows(rows, &mut self.held))?;
         self.locate(kv, sel, &mut ids);
-        for (state, arg) in self.states.iter_mut().zip(args) {
-            match arg {
-                None => state.update(None, sel, &ids),
-                Some(v) => state.update(Some(v), &active(sel, &v.valid), &ids),
+        let mut left = &args[..];
+        for (state, a) in self.states.iter_mut().zip(self.aggs) {
+            let (own, rest) = left.split_at(places(a));
+            left = rest;
+            let mut live = Cow::Borrowed(sel);
+            for v in own.iter().flatten().filter(|v| v.valid.is_some()) {
+                live = active(&live, &v.valid).into_owned().into();
             }
+            state.update(own, &live, &ids)?;
         }
         self.ids = ids;
         self.count()
@@ -740,6 +801,8 @@ impl Router {
 /// scattered by key partition, and each partition is aggregated once.
 struct Spread<'a> {
     groups: Groups<'a>,
+    /// Adds up in front of `groups`.
+    few: Option<Few>,
     seen: usize,
     adaptive: bool,
     scattering: bool,
@@ -783,7 +846,7 @@ impl Spread<'_> {
     /// How many different keys there are per row that was scattered, by looking at one partition.
     fn share_of_new(&self) -> f64 {
         let part = &self.parts[0];
-        let (keys, rows) = (&part[..part.len() - self.groups.aggs.len()], part[0].len);
+        let (keys, rows) = (&part[..part.len() - self.groups.aggs.iter().map(places).sum::<usize>()], part[0].len);
         let mut seen = std::collections::HashSet::with_capacity(rows);
         let mut hash = |i: usize| {
             use std::hash::Hasher;
@@ -807,6 +870,17 @@ impl Spread<'_> {
 
 impl<'a> Partial<'a> for Spread<'a> {
     fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
+        if let Some(few) = &mut self.few {
+            let mut keys = std::mem::take(&mut few.keys);
+            let args = self.groups.few_inputs(b, &mut keys)?;
+            few.add(&mut self.groups, &b.sel, &keys, &args);
+            few.keys = keys;
+            if few.is_unsuited() {
+                few.drain(&mut self.groups, 0);
+                self.few = None;
+            }
+            return self.groups.count();
+        }
         let inputs = self.groups.inputs(b)?;
         let n = k::count(&b.sel) as usize;
         self.seen += n;
@@ -890,7 +964,7 @@ mod tests {
         assert_eq!(long_column(DataType::Int64, ints(), &fired).err(), Some(Error::Cancelled));
 
         let keys = [("k".to_string(), Expr::Column(0))];
-        let aggs = [Aggregate { name: "s".into(), func: AggFunc::Sum, arg: Some(Expr::Column(0)) }];
+        let aggs = [Aggregate { name: "s".into(), func: AggFunc::Sum, arg: Some(Expr::Column(0)), by: None }];
         let types = [DataType::Int64; 2];
         let (key, arg) = ([Some(types[0])], [Some(types[1])]);
         let column = || {
@@ -901,7 +975,7 @@ mod tests {
         let memory = Memory::new(crate::Limits::default());
         let groups = |cancel| {
             let simd = SimdLevel::Portable;
-            let (store, states) = (Store::Ints { index: Slots::new(), keys: Ints::default() }, vec![GroupState::new(&aggs[0], arg[0], simd)]);
+            let (store, states) = (Store::Ints { index: Slots::new(), keys: Ints::default() }, vec![GroupState::new(&aggs[0], &arg[..1], simd)]);
             Groups { key_exprs: &keys, aggs: &aggs, packing: None, simd, cancel, store, held: memory.nothing(), states, ids: vec![], seen: vec![] }
         };
         for (cancel, want) in [(&live, None), (&fired, Some(Error::Cancelled))] {
@@ -942,11 +1016,11 @@ mod tests {
         let float = |i: i64| Value::Float64([0.0, -0.0, f64::NAN][(i % 3) as usize]);
         let kv = vec![from_values(DataType::Utf8, (0..600).map(text)).unwrap(), from_values(DataType::Float64, (0..600).map(float)).unwrap()];
         let keys = [("t".to_string(), Expr::Column(0)), ("f".to_string(), Expr::Column(1))];
-        let aggs = [Aggregate { name: "n".into(), func: AggFunc::Count, arg: None }];
+        let aggs = [Aggregate { name: "n".into(), func: AggFunc::Count, arg: None, by: None }];
         let new = || Groups {
             key_exprs: &keys, aggs: &aggs, packing: None, simd: SimdLevel::Portable, cancel: &cancel,
             store: Store::Cells { index: Slots::new(), keys: vec![Gathered::new(Some(DataType::Utf8)), Gathered::new(Some(DataType::Float64))] },
-            held: memory.nothing(), states: vec![GroupState::new(&aggs[0], None, SimdLevel::Portable)], ids: vec![], seen: vec![],
+            held: memory.nothing(), states: vec![GroupState::new(&aggs[0], &[None], SimdLevel::Portable)], ids: vec![], seen: vec![],
         };
         // The floats repeat with the texts, except that 3 rows with NULL become 2 groups.
         let groups = 297 + 2;
