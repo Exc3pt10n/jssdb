@@ -5,6 +5,7 @@
 //! nothing. Expressions run over whole batches. Data-dependent errors count only
 //! on rows that are selected and non-null, which matches row-at-a-time semantics.
 
+mod compact;
 mod group;
 mod join;
 mod keyset;
@@ -1123,6 +1124,8 @@ enum Op<'a> {
     Probe(Arc<JoinTable<'a>>),
     /// Keep the rows whose key in a column is in the set (`true`) or not in it: a semi or anti join.
     Among(Arc<KeySet<'a>>, usize, bool),
+    /// Drop rows that a later join would drop because of their key in a column. Some of them may stay.
+    Sift(Arc<KeySet<'a>>, usize),
 }
 
 /// Might any value within `[lo, hi]` satisfy `value op c`?
@@ -1245,12 +1248,16 @@ impl<'a> Pipeline<'a> {
     /// how many operators at the beginning do that.
     fn early(&self) -> Option<(Vec<bool>, usize)> {
         let Source::Table { cols, .. } = &self.source else { return None };
-        let filters = self.ops.iter().take_while(|o| matches!(o, Op::Filter(_))).count();
+        let filters = self.ops.iter().take_while(|o| matches!(o, Op::Filter(_) | Op::Sift(..))).count();
         if filters == 0 && self.top.is_none() || cols.iter().flatten().all(|c| !c.streamed) {
             return None;
         }
         let mut used = vec![false; cols.len()];
-        self.ops[..filters].iter().for_each(|o| if let Op::Filter(e) = o { mark(e, &mut used) });
+        self.ops[..filters].iter().for_each(|o| match o {
+            Op::Filter(e) => mark(e, &mut used),
+            Op::Sift(_, c) => used[*c] = true,
+            _ => {}
+        });
         self.top.iter().for_each(|t| used[t.column] = true);
         Some((used, filters))
     }
@@ -1280,8 +1287,12 @@ impl<'a> Pipeline<'a> {
                 let first = cols.iter().enumerate().map(|(at, c)| if early[at] { read((at, c)) } else { Ok(unused()) });
                 let mut b = Batch { len, cols: first.collect::<Result<_>>()?, sel: ones(len).into() };
                 for op in &self.ops[..*filters] {
-                    let Op::Filter(p) = op else { unreachable!("counted as filters") };
-                    if !b.keep(p, o.simd)? {
+                    let any = match op {
+                        Op::Filter(p) => b.keep(p, o.simd)?,
+                        Op::Sift(set, column) => set.thin(&mut b, *column, o.simd),
+                        _ => unreachable!("counted as filters"),
+                    };
+                    if !any {
                         return Ok(None);
                     }
                 }
@@ -1328,10 +1339,20 @@ impl<'a> Pipeline<'a> {
             }
             for i in begin..(begin + MORSEL_BATCHES).min(total) {
                 if let Some(b) = self.read(i, o, &mut window, early.as_ref())? {
-                    self.apply(done, b, o, cancel, sink)?;
+                    if done > 0 {
+                        self.apply_to_few(done, b, o, cancel, sink)?;
+                    } else {
+                        self.apply(done, b, o, cancel, sink)?;
+                    }
                 }
             }
         }
+    }
+
+    /// `apply` after rows were dropped.
+    fn apply_to_few(&self, at: usize, mut b: Batch<'a>, o: VectorOptions, cancel: &Cancel, sink: Sink<'_, 'a>) -> Result<()> {
+        b.compact();
+        self.apply(at, b, o, cancel, sink)
     }
 
     fn apply(
@@ -1345,7 +1366,7 @@ impl<'a> Pipeline<'a> {
         let Some(op) = self.ops.get(at) else { return sink(b) };
         let ev = Eval { batch: &b, sel: &b.sel, simd: o.simd };
         match op {
-            Op::Filter(p) => if b.keep(p, o.simd)? { self.apply(at + 1, b, o, cancel, sink) } else { Ok(()) },
+            Op::Filter(p) => if b.keep(p, o.simd)? { self.apply_to_few(at + 1, b, o, cancel, sink) } else { Ok(()) },
             Op::Project(exprs) => {
                 let one = |e: &Option<&'a Expr>| match e {
                     None => Ok(Vector { data: Data::Unused, valid: None }),
@@ -1357,11 +1378,9 @@ impl<'a> Pipeline<'a> {
                 self.apply(at + 1, b, o, cancel, sink)
             }
             // One batch can match any number of rows, so check per batch of output.
-            Op::Among(set, column, found) => if set.keep(&mut b, *column, *found) { self.apply(at + 1, b, o, cancel, sink) } else { Ok(()) },
+            Op::Among(set, column, found) => if set.keep(&mut b, *column, *found, o.simd) { self.apply_to_few(at + 1, b, o, cancel, sink) } else { Ok(()) },
+            Op::Sift(set, column) => if set.thin(&mut b, *column, o.simd) { self.apply_to_few(at + 1, b, o, cancel, sink) } else { Ok(()) },
             Op::Probe(t) => {
-                if !t.thin(&mut b) {
-                    return Ok(());
-                }
                 t.settle_keys(&mut b, o.simd);
                 t.probe(&b, o, &mut |b| {
                     cancel.check()?;
@@ -1653,7 +1672,9 @@ impl<'a> Exec<'a> {
                 on.iter().for_each(|(a, b)| (l[*a], r[*b]) = (true, true));
                 let mut all = self.pipelines(left, &l)?;
                 let build = self.pipelines(right, &r)?;
-                if let (JoinKind::Semi | JoinKind::Anti, None, [(a, b)]) = (kind, condition, &on[..])
+                // Few rows on the left sort out most of the right ones while those are read.
+                let flips = !self.spill && *kind != JoinKind::Inner && self.flip_pays(&all, &build)?;
+                if let (false, JoinKind::Semi | JoinKind::Anti, None, [(a, b)]) = (flips, kind, condition, &on[..])
                     && let Some(set) = self.keys_of(right, *b, &build, self.input_rows(&all))?
                 {
                     let set = Arc::new(set);
@@ -1664,7 +1685,7 @@ impl<'a> Exec<'a> {
                     let sides = (keep(&lt, &l), keep(&rt, &r));
                     return self.rejoin((*kind, condition.as_ref()), on, (all, build), sides, (probe_types, build_types));
                 }
-                if *kind != JoinKind::Inner && self.flip_pays(&all, &build)? {
+                if flips {
                     let swapped: Vec<_> = on.iter().map(|(a, b)| (*b, *a)).collect();
                     let rows = self.input_rows(&build);
                     let mut table = self.build(&swapped, left, all, &l, rows, build_types, probe_types, true)?;
@@ -1675,7 +1696,7 @@ impl<'a> Exec<'a> {
                 let mut table = self.build(on, right, build, &r, rows, probe_types, build_types, false)?;
                 (table.kind, table.condition) = (*kind, condition.as_ref());
                 let table = Arc::new(table);
-                all.iter_mut().for_each(|p| p.ops.push(Op::Probe(table.clone())));
+                all.iter_mut().for_each(|p| p.probe(table.clone()));
                 Ok(all)
             }
             Node::Union { inputs } => {
