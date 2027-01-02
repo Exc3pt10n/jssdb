@@ -486,6 +486,7 @@ fn lower_aggregate<'a>(
         AggFunc::Count => None,
         AggFunc::Sum => Some(e.expr(arg)?),
         AggFunc::Min | AggFunc::Max => Some(e.ordered(arg)?),
+        AggFunc::Squares | AggFunc::Quantile(_) => return no("squares and quantiles"),
     };
     let valid = match &operand {
         None => e.validity(arg)?,

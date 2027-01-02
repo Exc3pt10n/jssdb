@@ -432,6 +432,9 @@ impl<'a> Lower<'a> {
         arg: Option<&'a Expr>,
         row: &[Low<'a>],
     ) -> Lowering<(usize, Decode<'a>)> {
+        if matches!(func, AggFunc::Squares | AggFunc::Quantile(_)) {
+            return Err("squares and quantiles".into());
+        }
         let arg = arg.map(|e| self.expr(e, row)).transpose()?;
         let int = Decode::Plain(DataType::Int64);
         let (acc, decode) = match (func, arg) {

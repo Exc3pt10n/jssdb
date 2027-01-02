@@ -250,10 +250,24 @@ fn aggregate(s: &Sexp) -> Result<Aggregate> {
     let (name, func, arg) = match s.list()? {
         [n, f] => (n, f, None),
         [n, f, a] => (n, f, Some(expr(a)?)),
-        _ => return err("expected (\"name\" FUNC [EXPR])"),
+        [n, f, a, part, whole] => {
+            let between = match f.atom()? {
+                "quantile" => false,
+                "quantile-between" => true,
+                f => return err(format!("aggregate '{f}' has no share")),
+            };
+            let share = Share { part: part.number()?, whole: whole.number()?, between };
+            return Ok(Aggregate { name: n.string()?, func: AggFunc::Quantile(share), arg: Some(expr(a)?) });
+        }
+        _ => return err("expected (\"name\" FUNC [EXPR [PART WHOLE]])"),
     };
-    let f = func.atom()?;
-    let Some(func) = AggFunc::parse(f) else { return err(format!("unknown aggregate '{f}'")) };
+    let func = match func.atom()? {
+        "squares" => AggFunc::Squares,
+        f => match AggFunc::parse(f) {
+            Some(f) => f,
+            None => return err(format!("unknown aggregate '{f}'")),
+        },
+    };
     Ok(Aggregate { name: name.string()?, func, arg })
 }
 
@@ -552,7 +566,8 @@ fn show_node(n: &Node, indent: usize, o: &mut String) {
             let _ = write!(o, "(aggregate (keys{sep}{}) (aggs", named(keys));
             for a in aggs {
                 let arg = a.arg.as_ref().map_or(String::new(), |e| format!(" {}", show(e)));
-                let _ = write!(o, " ({} {}{arg})", quote(&a.name), a.func.name());
+                let share = if let AggFunc::Quantile(s) = a.func { format!(" {} {}", s.part, s.whole) } else { String::new() };
+                let _ = write!(o, " ({} {}{arg}{share})", quote(&a.name), a.func.name());
             }
             o.push(')');
             &[input]

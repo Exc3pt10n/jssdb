@@ -45,7 +45,10 @@ fn sample() -> Plan {
             ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::Substring { skip: 1, take: 300 }, col(2)))),
             ("r", text_fn(TextFn::ByteLength, text_fn(TextFn::replace("(a+)b", "\\1\n").unwrap(), col(2)))),
         ])
-        .aggregate(vec![("c", col(1))], vec![agg("s", AggFunc::Sum, Some(col(0))), agg("n", AggFunc::Count, None)])
+        .aggregate(vec![("c", col(1))], vec![agg("s", AggFunc::Sum, Some(col(0))), agg("n", AggFunc::Count, None),
+            agg("q", AggFunc::Squares, Some(col(0))), agg("m", AggFunc::Quantile(Share { part: 1, whole: 300, between: false }), Some(col(0))),
+            agg("h", AggFunc::Quantile(Share { part: 1, whole: 2, between: true }), Some(col(0)))])
+        .project(vec![("c", col(0)), ("s", col(1)), ("n", col(2))])
         .join(scan("t", &[2, 0]).project(vec![("d", col(0)), ("e", null(Int64))]), &[(0, 0)])
         .union(scan("t", &[2, 0]).project(vec![("c", col(0)), ("s", to_f64(col(1))), ("n", int(1)), ("d", col(0)), ("e", col(1))]))
         .window(&[2, 0], vec![SortKey { column: 1, ..key }], vec![

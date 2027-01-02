@@ -52,6 +52,7 @@ Noch in Arbeit.
 - **Falsche Daten behoben:** Aus Tabellen mit mehr als etwa 1.000 Zeilen kamen Ja/Nein-Spalten (`BIT(1)`) über den ODBC-Treiber von MariaDB teilweise leer an, ohne Meldung. Wer solche Spalten geladen hat, liest sie mit `jssdb app ausfuehren PROJEKT --neu` noch einmal.
 - **Falsche Ergebnisse behoben:** Programme, die über das Protokoll von PostgreSQL verbunden sind, bekamen für eine Spalte namens `version` die Versionsnummer des Servers statt ihrer Werte, auch in Bedingungen. `DELETE ... WHERE version = ...` löschte deshalb nichts. Dasselbe galt für Spalten wie `current_database` oder `pg_backend_pid`. Die Plattform und `jssdb sql` waren nicht betroffen.
 - Spalten mit Binärdaten aus Datenbanken kommen mit jedem ODBC-Treiber als Text wie `00FF10` an. Mit dem von MariaDB brach das Laden ab oder der Text war falsch.
+- `STDDEV`, `VARIANCE`, `MEDIAN` und Quantile in SQL sind meist 10- bis 40-mal so schnell und brauchen weniger Speicher. `STDDEV` und `VARIANCE` rechnen jetzt genau und runden erst am Ende, die letzte Stelle kann deshalb von früheren Ergebnissen abweichen.
 - Ist eine Tabelle in MySQL oder MariaDB gesperrt, endet ein Lauf nach einer Minute mit einer Meldung, statt zu warten.
 
 ## 0.2.0

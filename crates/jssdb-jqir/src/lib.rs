@@ -298,7 +298,84 @@ named_enum!(DatePart {
     QuarterStart = "quarter-start",
     YearStart = "year-start",
 });
-named_enum!(AggFunc { Count = "count", Sum = "sum", Min = "min", Max = "max" });
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AggFunc {
+    Count,
+    Sum,
+    Min,
+    Max,
+    /// Of i64 or f64: how far the values are from their mean, squared and added up. Computed exactly and rounded once to an f64.
+    Squares,
+    /// Of i64 or f64: a value or what lies between two at some place of the sorted values.
+    Quantile(Share),
+}
+
+impl AggFunc {
+    /// Those that are window functions, too. Their place here is their tag in the binary form.
+    pub const ALL: &[AggFunc] = &[AggFunc::Count, AggFunc::Sum, AggFunc::Min, AggFunc::Max];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AggFunc::Count => "count",
+            AggFunc::Sum => "sum",
+            AggFunc::Min => "min",
+            AggFunc::Max => "max",
+            AggFunc::Squares => "squares",
+            AggFunc::Quantile(s) if s.between => "quantile-between",
+            AggFunc::Quantile(_) => "quantile",
+        }
+    }
+    /// One of `ALL`.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|f| f.name() == s)
+    }
+    /// Stands for it in the binary form. Quantiles have a share besides.
+    pub fn tag(self) -> u8 {
+        match self {
+            AggFunc::Count => 0,
+            AggFunc::Sum => 1,
+            AggFunc::Min => 2,
+            AggFunc::Max => 3,
+            AggFunc::Squares => 4,
+            AggFunc::Quantile(Share { between: false, .. }) => 5,
+            AggFunc::Quantile(_) => 6,
+        }
+    }
+}
+
+/// The place `part / whole` of the way from the first to the last of some sorted values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Share {
+    pub part: i64,
+    pub whole: i64,
+    /// Whether to interpolate between two values. Otherwise it is the first value with at least this share of them up to it.
+    pub between: bool,
+}
+
+impl Share {
+    /// From 0 to 1, in parts that are not too small to compute with.
+    pub fn is_valid(self) -> bool {
+        (1..=1_000_000_000).contains(&self.whole) && (0..=self.whole).contains(&self.part)
+    }
+
+    /// Which of `count` sorted values it is, counted from 0, and how many of `whole` parts of the way to the next one remain.
+    pub fn place(self, count: usize) -> (usize, i64) {
+        let (part, whole) = (self.part as u128, self.whole as u128);
+        if self.between {
+            let steps = (count.max(1) - 1) as u128 * part;
+            return ((steps / whole) as usize, (steps % whole) as i64);
+        }
+        (((count as u128 * part).div_ceil(whole) as usize).max(1) - 1, 0)
+    }
+
+    /// The value behind `low`, where so many parts of the way to `high` remain.
+    pub fn between(self, low: f64, high: f64, rest: i64) -> f64 {
+        // Two infinities have no difference.
+        if rest == 0 || low == high { low } else { low + (high - low) * (rest as f64 / self.whole as f64) }
+    }
+}
+
 
 /// A time zone and the direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

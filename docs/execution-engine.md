@@ -47,6 +47,10 @@ and subtract what leaves, which is exact also for f64, and minima and maxima kee
   span too many magnitudes, or contain NaN or infinity, go to the exact accumulator instead.
 - With more than 64 groups, each float sum is a pair of numbers whose sum is exact, 17 bytes in all. Only sums with more digits than
   a pair holds, and those of NaN or infinity, get an exact accumulator of their own, which takes about 600 bytes.
+- Sums of squared distances from the mean keep the sums of x and x² of each group as integers in a common unit, 80 bytes in all, and need one pass over the rows. Only groups whose
+  values span too many magnitudes, or contain NaN or infinity, get larger sums of their own.
+- For quantiles each worker writes down values with their groups and sorts them by group at the end. Merging workers only links these lists, and
+  each group then looks for its value without sorting the rest.
 - Helper threads start one after another and only while work is left, so that short queries
   do not pay for threads they cannot use.
 - Columns that nothing reads are not gathered.
