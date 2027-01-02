@@ -44,6 +44,7 @@ Noch in Arbeit.
 - Kacheln zeigen auch bei großen Zahlen Nachkommastellen, wenn das Modell `nachkommastellen` nennt.
 - Gibt es Zeilen, aber nichts zu zählen, steht dort 0 statt einer leeren Zelle, auch bei Quoten daraus.
 - Programme, die über PostgreSQL verbunden sind, können Dezimalzahlen auch als `6E-8` übergeben, wie es Python bei sehr kleinen tut. Bisher kam eine Fehlermeldung.
+- **Falsche Daten behoben:** Aus Tabellen mit mehr als etwa 1.000 Zeilen kamen Ja/Nein-Spalten (`BIT(1)`) über den ODBC-Treiber von MariaDB teilweise leer an, ohne Meldung. Wer solche Spalten geladen hat, liest sie mit `jssdb app ausfuehren PROJEKT --neu` noch einmal.
 - Spalten mit Binärdaten aus Datenbanken kommen mit jedem ODBC-Treiber als Text wie `00FF10` an. Mit dem von MariaDB brach das Laden ab oder der Text war falsch.
 - Ist eine Tabelle in MySQL oder MariaDB gesperrt, endet ein Lauf nach einer Minute mit einer Meldung, statt zu warten.
 

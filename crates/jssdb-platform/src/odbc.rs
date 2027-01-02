@@ -413,6 +413,13 @@ impl Connection for Odbc {
             let mut rows = self.connection.columns(c.as_deref(), s.as_deref(), &n).map_err(message)?;
             // `_` in a name stands for any character there.
             rows.retain(|r| r.get(2).cloned().flatten().is_some_and(|t| t.eq_ignore_ascii_case(name)));
+            // With `Kunde` and `kunde` the one that was asked for, and otherwise all, which is an error below.
+            let exact = |r: &Vec<Option<String>>| {
+                [(0, catalog), (1, schema), (2, Some(name))].iter().all(|(i, want)| want.is_none_or(|w| r.get(*i).cloned().flatten().as_deref() == Some(w)))
+            };
+            if rows.iter().any(exact) {
+                rows.retain(exact);
+            }
             if !rows.is_empty() {
                 found = rows;
                 break;

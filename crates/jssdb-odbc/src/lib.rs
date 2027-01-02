@@ -460,6 +460,9 @@ impl Statement<'_> {
             }
             let mut left = most;
             while left > 0 {
+                // Not every driver writes the length of a value that always has the same. What was NULL before must not stay so.
+                // SAFETY: each has room for `count` lengths.
+                length_starts.iter().for_each(|l| unsafe { l.write_bytes(0, count) });
                 // SAFETY: the box is alive. A driver that does not count fetches a single row.
                 unsafe { (&raw mut *fetched).write_volatile(usize::MAX) };
                 // SAFETY: everything bound is alive.

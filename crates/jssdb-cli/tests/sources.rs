@@ -652,5 +652,28 @@ fn mysql_is_a_source() {
     sql("INSERT INTO jssdb_test.`Auf trag` (`Auftrags-Nr`, pos, geaendert) VALUES (2, 1, '2027-01-01 10:00:00.0002'), (2, 2, '2027-01-02')");
     assert!(app(&["ausfuehren", "PROJEKT"]).contains("auf_trag_roh: 3 Zeilen (vorher 2)"));
     assert!(app(&["ausfuehren", "PROJEKT"]).contains("nichts Neues in der Quelle"));
+
+    // Names that differ only in capitals.
+    sql("CREATE TABLE jssdb_test.Kunde (gross INT PRIMARY KEY)");
+    sql("CREATE TABLE jssdb_test.kunde (klein INT PRIMARY KEY)");
+    app(&["vorschlag", "PROJEKT", "jssdb_test.Kunde", "--quelle", "erp", "--name", "kunde_a"]);
+    app(&["vorschlag", "PROJEKT", "jssdb_test.kunde", "--quelle", "erp", "--name", "kunde_b"]);
+    assert!(p.read("abfragen/kunde_a_roh.sql").contains("`gross`") && p.read("abfragen/kunde_b_roh.sql").contains("`klein`"));
+
+    // Several blocks of rows, where a value follows at the place of a NULL in the block before.
+    let p = Project::new("mysql-blocks");
+    let app = |args: &[&str]| p.run(password, &[&["app"], args].concat()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+    sql("CREATE TABLE jssdb_test.viele (nr INT PRIMARY KEY, b BIT(1), t TINYINT, f DOUBLE, d DATE, z DATETIME, v VARBINARY(4))");
+    for block in 0..3 {
+        let rows = (0..1000).map(|i| {
+            let nr = block * 1000 + i;
+            if (i + block) % 3 == 0 { format!("({nr}, NULL, NULL, NULL, NULL, NULL, NULL)") } else { format!("({nr}, b'1', 1, 1, '2027-01-01', '2027-01-01', x'01')") }
+        });
+        sql(&format!("INSERT INTO jssdb_test.viele VALUES {}", rows.collect::<Vec<_>>().join(", ")));
+    }
+    app(&["quelle", "PROJEKT", "erp", &format!("odbc:{address}")]);
+    app(&["vorschlag", "PROJEKT", "jssdb_test.viele", "--quelle", "erp"]);
+    app(&["ausfuehren", "PROJEKT"]);
+    assert_eq!(p.query("SELECT COUNT(*), COUNT(b), COUNT(t), COUNT(f), COUNT(d), COUNT(z), COUNT(v) FROM viele_roh"), ["3000|2000|2000|2000|2000|2000|2000"]);
     sql("DROP DATABASE jssdb_test");
 }
