@@ -127,7 +127,10 @@ pub fn rounded(v: &Value, from: &Field, measure: &Field) -> Option<i64> {
             i64::try_from((v + v.signum() * unit / 2) / unit).ok()
         }
         Value::Float64(v) => {
-            let v = (v * 10f64.powi(to.cast_signed())).round();
+            let v = v * 10f64.powi(to.cast_signed());
+            // What is a half in decimals lies a little below it in binary: 33.33 % of 50 is 16.665.
+            // With more digits the nudge would change others, and nobody can tell a half any more.
+            let v = if v.abs() < 1e12 { v + v * 4.0 * f64::EPSILON } else { v }.round();
             // The first number above all i64.
             const END: f64 = 9_223_372_036_854_775_808.0;
             #[allow(clippy::cast_possible_truncation, reason = "checked")]
@@ -248,6 +251,9 @@ mod tests {
         assert_eq!([int(125, Some(2), Some(1)), int(-125, Some(2), Some(1)), int(124, Some(2), Some(1))], [Some(13), Some(-13), Some(12)]);
         assert_eq!([int(7, None, Some(2)), int(149, Some(2), None), int(i64::MAX, None, Some(1))], [Some(700), Some(1), None]);
         let float = |v, to| rounded(&Value::Float64(v), &field(None), &field(to));
+        for (v, want) in [(50.0 * 0.3333, 1667), (1.005, 101), (-1.005, -101), (2.675, 268), (1.004_999_999, 100), (0.0, 0), (1_234_567_890.125, 123_456_789_013), (1_234_567_890.124, 123_456_789_012)] {
+            assert_eq!(float(v, Some(2)), Some(want), "{v}");
+        }
         assert_eq!([float(2.5, None), float(-2.5, None), float(1.234, Some(2))], [Some(3), Some(-3), Some(123)]);
         assert_eq!([float(f64::NAN, None), float(1e19, None), float(f64::INFINITY, None)], [None; 3]);
     }

@@ -191,7 +191,7 @@ art: rohdaten
 datei: daten/absatz.csv
 trennzeichen: ";"            # default ","
 dezimalzeichen: ","          # default "."
-datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT, which also reads 20270131; also TT/MM/JJJJ, MM/TT/JJJJ; months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
+datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT, which also reads 20270131; also TT/MM/JJJJ, MM/TT/JJJJ, TT-MM-JJJJ; with years of two digits: TT.MM.JJ, TT/MM/JJ, MM/TT/JJ (70 to 99 are 1970 to 1999); months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
 zeichensatz: windows-1252    # default utf-8
 falsche_zeilen: aussortieren # default abbrechen
 hoechstens_alt: 26 Stunden    # tell people if it stays unchanged for longer, see below
@@ -558,7 +558,7 @@ sortierung: umsatz           # optional: the largest first, instead of the order
 sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 ```
 
-- `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts. With a structure there it means nothing, so say which column counts: `{nach: umsatz, spalte: vorjahr}`. That can be a computed one too, for example to see the largest changes first.
+- `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet` (compared before they are rounded), but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts. With a structure there it means nothing, so say which column counts: `{nach: umsatz, spalte: vorjahr}`. That can be a computed one too, for example to see the largest changes first.
 - `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. Charts leave that line out, because it would dwarf the others, and say so. In an Excel file the first column is then text.
 - Readers can choose the order and the number, too. A hierarchy in the rows keeps its own order.
 - Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
@@ -740,7 +740,7 @@ The last `merkmal` must be a month (`erlaubt: monate`, or `zeit` with `teil: mon
 
 The last two also follow the time of the year, if the series does and has at least two years.
 
-**The test.** From four places in the last twelve months, each method foresees the rest of them, knowing only what came before. The one with the least error is taken, and only if it is better than the value of last year. Otherwise that value stays. The page shows both errors, as the share of the sum of the known values. With less than a year and a half there is no test: the forecast is the value of last year, or the present level in the first year, and is marked `ungeprüft`. Since the best of four is chosen by the same test, its error in the future tends to be a little larger than the one shown.
+**The test.** From four places in the last twelve months, each method foresees the rest of them, knowing only what came before. The one with the least error is taken, and only if it is better than the value of last year. Otherwise that value stays. The page shows both errors, as the share of the sum of the known values. With less than a year and a half there is no test: the forecast is the value of last year, or the present level in the first year, and is marked `ungeprüft`. With two years or less the test may reach only as many months ahead as are known beyond the first year, and the page says so, because errors grow with the distance. Since the best of four is chosen by the same test, its error in the future tends to be a little larger than the one shown.
 
 **The range** holds 80 of 100 values. It comes from the errors in the test and grows with the distance. Without a test there is none. Taking the lower end for every row gives a plan that is much more pessimistic than 80 of 100, because not everything goes wrong at once.
 
@@ -817,7 +817,7 @@ felder:
 
 **With `neu_ab` each run adds what is new** by a column that only grows: a number, a date or a time. Use it for large tables, and know what it cannot see:
 
-- **Deleted rows stay,** and so do changes that leave the column as it was. `ausfuehren --neu` reads the source anew and puts both right. With PostgreSQL and SQL Server, [the log](database-log.md) tells both.
+- **Deleted rows stay,** and so do changes that leave the column as it was. `ausfuehren --neu` reads the source anew and puts both right. It is refused if the oldest rows are gone in the source, because they may exist only here by now. If they may go, `ausfuehren --tabelle NAME --verwerfen` reads the table without them. With PostgreSQL and SQL Server, [the log](database-log.md) tells both.
 - **Changed rows come again** if the column is the time of the change. A `bestand` with `ueberschreiben` then has the new value; with `addieren` both would count.
 - **Rows that were committed late** can have a smaller value than one that is loaded already. `ueberlappung` goes back a little in every run: minutes for a `zeitpunkt`, days for a `datum`, otherwise numbers. Choose it longer than transactions in the source take. Rows that are here already are not added twice.
 - **A new column or another query** reads the source anew. This is refused if the source does not go back as far as the table, because the older rows would be lost.

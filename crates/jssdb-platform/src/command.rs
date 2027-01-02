@@ -93,6 +93,7 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
                                                   bei beiden: --neu rechnet alles aus allen Lieferungen,
                                                   --tabelle NAME nur diese und was auf ihr aufbaut,
+                                                  mit --verwerfen auch, wenn der Quelle alte Zeilen fehlen,
                                                   --bereich NAME lädt nur dessen Quellen
   jssdb app laeufe     PROJEKT [TABELLE]          zeigen, was die letzten Läufe geladen haben, wie lange
                                                   es dauerte und wie frisch die Daten sind; mit TABELLE
@@ -239,7 +240,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let (mut release, mut save, mut releasers, mut only, mut emergency, mut reason_given, mut own) = (None, None, None, None, None, None, false);
     let (mut verify, mut visits, mut forward_to, mut stay): (_, _, Option<String>, Option<String>) = (false, false, None, None);
     let mut planning = false;
-    let mut logged = false;
+    let (mut logged, mut less) = (false, false);
     let (mut sign, mut sends) = (None, false);
     let (mut keep_sums, mut empty): (bool, Vec<String>) = (false, Vec::new());
     let mut it = args.iter();
@@ -320,6 +321,10 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 open_line = true;
                 continue;
             }
+            "--verwerfen" => {
+                less = true;
+                continue;
+            }
             "--aus-log" => {
                 logged = true;
                 continue;
@@ -393,7 +398,9 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let load = match &table {
         _ if area.is_some() && (anew || table.is_some()) => return Err("--bereich geht nicht zusammen mit --neu und --tabelle".into()),
         Some(_) if anew => return Err("--neu rechnet schon alles, --tabelle nur eine. Nimm eines von beiden".into()),
+        Some(t) if less => Load::Less(t),
         Some(t) => Load::Table(t),
+        None if less => return Err("--verwerfen gehört nur zu --tabelle NAME".into()),
         None if anew && !matches!(positional[..], ["ueberwachung" | "transport", _]) => Load::Anew,
         None => area.as_deref().filter(|_| !matches!(positional.first(), Some(&"vorschlag" | &"ausliefern" | &"freigabe"))).map_or(Load::All, Load::Area),
     };

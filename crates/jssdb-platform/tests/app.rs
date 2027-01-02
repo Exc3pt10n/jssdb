@@ -2032,6 +2032,16 @@ fn with_roles() -> Folder {
 }
 
 #[test]
+fn computed_figures_are_sorted_before_they_are_rounded() {
+    let f = with_roles();
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [produkt]\nkennzahlen: [menge]\nberechnet:\n  anteil: {formel: menge / 1000000, nachkommastellen: 0}\n  mehr: {formel: anteil + 1, nachkommastellen: 0}\nsortierung: {nach: anteil, hoechstens: 2}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let report = f.ok(&["bericht", "@p", "summe"]);
+    let at = |t: &str| report.find(t).unwrap_or_else(|| panic!("{t}: {report}"));
+    assert!(at("10.000") < at("1.100") && at("1.100") < at("Übrige (1)"), "{report}");
+}
+
+#[test]
 fn roles_limit_the_rows_behind_every_sum() {
     let f = with_roles();
     f.ok(&["ausfuehren", "@p"]);
@@ -5493,4 +5503,35 @@ fn a_lost_table_does_not_come_back_smaller_in_silence() {
     lose();
     f.ok(&["ausfuehren", "@p"]);
     assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["1"]);
+}
+
+#[test]
+fn untidy_files_are_understood_or_asked_about() {
+    let propose = |name: &str, text: &str| {
+        let f = Folder::new(name);
+        f.write("p/daten/posten.csv", text);
+        let out = f.ok(&["vorschlag", "@p", "@p/daten/posten.csv"]);
+        (f, out)
+    };
+    let (f, _) = propose("untidy-sap", "Konto;Datum;Betrag\n0001;01.02.26;100,00-\n0002;15.02.98;1 250,50\n0003;16.02.26;+1,5\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT SUM(betrag), MIN(datum) FROM posten"), ["1152.00|1998-02-15"]);
+
+    let (f, out) = propose("untidy-codes", "Kunde;Telefon;Artikel;Code\nA;+49 170 123 456;123 456;100-\nB;+49 171 222 333;123 457;200-\n");
+    assert_eq!(out.matches("Ich nehme sie als Text").count(), 3, "{out}");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT telefon, artikel, code FROM posten_roh ORDER BY telefon LIMIT 1"), ["+49 170 123 456|123 456|100-"]);
+
+    let (f, out) = propose("untidy-sum", "Artikel;Menge;Betrag\nA;1;1,50\nB;2;2,50\nSumme;3;4,00\n");
+    assert!(out.contains("Zeile 4 ist wohl die Summe der anderen"), "{out}");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT COUNT(*), SUM(betrag) FROM posten"), ["2|4.00"]);
+
+    for (name, column) in [("euro", "1.250,50 €\n2,00 €"), ("percent", "12,5 %\n7 %"), ("none", "1,50\nn/a\n2,50"), ("days", "01.02.2026\n2026-02-15")] {
+        let lines: String = column.lines().enumerate().map(|(i, v)| format!("K{i};{v};{i}\n")).collect();
+        let (_, out) = propose(name, &format!("Kunde;Wert;Menge\n{lines}"));
+        assert!(out.contains("In \"Wert\" stehen vor allem Zahlen oder Daten"), "{name}: {out}");
+    }
+    let (_, out) = propose("codes", "Kunde;Ort;Menge\n00012;01067;1\n00013;80331;2\n");
+    assert!(!out.contains("vor allem Zahlen"), "{out}");
 }

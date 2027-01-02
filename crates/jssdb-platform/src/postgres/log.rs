@@ -25,6 +25,9 @@ pub const SLOT: &str = "merker";
 const PLACE: &str = "stelle";
 const STAMP: &str = "stempel";
 const STILL: &str = "abbild";
+const SINCE: &str = "seit";
+const MARK: &str = "zuletzt";
+const START: &str = "start";
 
 /// About so many changes are taken at once. A transaction always comes as a whole.
 const MOST: i64 = 500_000;
@@ -102,12 +105,21 @@ impl Snapshot {
     }
 }
 
+type Mark = (u64, i64, u32);
+
 /// How far a table has read.
 #[derive(Clone, Debug, PartialEq)]
 struct Position {
     slot: String,
     /// All commits before this are in the table.
     at: u64,
+    /// Where it was when all rows were read.
+    since: u64,
+    /// The last commit before `at` with its time and number, if there was one since. In a server that was set back to an
+    /// earlier state and went on from there, another one is at this place.
+    mark: Option<Mark>,
+    /// Since when the server was running. Nobody can set it back without a new start.
+    start: String,
     /// What tells that the table and its publication are still the same.
     stamp: String,
     /// The table began with this snapshot, and up to there in the log are changes that it has seen.
@@ -123,11 +135,21 @@ impl Position {
                 Some((Snapshot::parse(snapshot)?, place(until)?))
             }
         };
-        Some(Position { slot: p.get(SLOT)?.clone(), at: place(p.get(PLACE)?)?, stamp: p.get(STAMP)?.clone(), still })
+        let mark = match p.get(MARK) {
+            None => None,
+            Some(m) => {
+                let mut parts = m.split(' ');
+                Some((place(parts.next()?)?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+            }
+        };
+        Some(Position { slot: p.get(SLOT)?.clone(), at: place(p.get(PLACE)?)?, since: place(p.get(SINCE)?)?, mark, start: p.get(START)?.clone(), stamp: p.get(STAMP)?.clone(), still })
     }
 
     fn write(&self) -> Positions {
-        let mut out: Positions = [(SLOT, self.slot.clone()), (PLACE, show_place(self.at)), (STAMP, self.stamp.clone())].map(|(k, v)| (k.to_string(), v)).into();
+        let mut out: Positions = [(SLOT, self.slot.clone()), (PLACE, show_place(self.at)), (SINCE, show_place(self.since)), (START, self.start.clone()), (STAMP, self.stamp.clone())].map(|(k, v)| (k.to_string(), v)).into();
+        if let Some((commit, time, id)) = self.mark {
+            out.insert(MARK.into(), format!("{} {time} {id}", show_place(commit)));
+        }
         if let Some((s, until)) = self.still.as_ref().filter(|s| s.1 > self.at) {
             out.insert(STILL.into(), format!("{} {}", s.show(), show_place(*until)));
         }
@@ -300,6 +322,8 @@ struct Found {
     /// All commits before this were looked at.
     reached: u64,
     more: bool,
+    /// The last commit.
+    mark: Option<Mark>,
     /// Whether there was anything for one of our tables.
     any: bool,
     /// Tables that were emptied, and when.
@@ -325,6 +349,8 @@ pub struct PostgresLog {
     /// Positions of other tables can be used only if the slot still has what came after them.
     found: Option<Found>,
     still: Option<Still>,
+    /// Since when the server is running.
+    start: String,
     warnings: Vec<String>,
     /// Types by number, because those of domains must be asked for.
     types: HashMap<u32, Native>,
@@ -442,6 +468,9 @@ impl Postgres {
                 return Err(format!("die Veröffentlichung '{PUBLICATION}' gibt die Spalte \"{c}\" von {name} nicht weiter"));
             }
         }
+        // What the log says of old rows is read as the table is now, so it must have been the same then.
+        let names: Vec<&str> = key.iter().map(|k| k.0.as_str()).collect();
+        let shape = format!("{shape} {identity} {}", crate::build::checksum(format!("{names:?}").as_bytes()));
         let columns = there.into_iter().filter(|(c, computed)| !computed && (published.is_empty() || published.contains(c))).map(|t| t.0).collect();
         Ok(Known { columns, oid, name, key: if identity == "f" { Vec::new() } else { key }, stamp: format!("{} {shape}", row.get::<_, String>(0)) })
     }
@@ -493,12 +522,13 @@ impl PostgresLog {
     pub fn open(a: &Access, slot: &str, readers: Vec<Reader>, look: bool) -> Result<PostgresLog, String> {
         let mut now = open(a)?;
         now.can_decode()?;
+        let start = now.one("pg_postmaster_start_time()")?;
         let readers = readers.into_iter().map(|r| {
             let known = now.known(&r.relation, Some(&r.columns));
             let position = r.from.as_ref().and_then(Position::read);
             (r, known, position)
         }).collect();
-        let mut log = PostgresLog { access: a.clone(), now, slot: slot.into(), look, readers, found: None, still: None, warnings: Vec::new(), types: HashMap::new() };
+        let mut log = PostgresLog { access: a.clone(), now, slot: slot.into(), look, readers, start, found: None, still: None, warnings: Vec::new(), types: HashMap::new() };
         log.listen()?;
         Ok(log)
     }
@@ -519,6 +549,9 @@ impl PostgresLog {
         }
         for (_, _, position) in &mut self.readers {
             *position = position.take().filter(|p| p.slot == self.slot && p.at <= last && begin.is_some_and(|b| b <= p.at));
+        }
+        if let Some(begin) = begin {
+            self.same_past(begin)?;
         }
         if let Some(begin) = begin {
             let places = || self.readers.iter().filter_map(|r| r.2.as_ref()).map(|p| p.at);
@@ -559,6 +592,38 @@ impl PostgresLog {
         Ok(())
     }
 
+    /// After a new start, forget the positions that come from a past which the server has lost, because it was set back.
+    fn same_past(&mut self, begin: u64) -> Result<(), String> {
+        for (_, _, position) in &mut self.readers {
+            *position = position.take().filter(|p| p.start == self.start || begin >= p.since);
+        }
+        // What came before the slot was there when the slot was moved.
+        let doubtful = |p: &Position| p.start != self.start && p.at > begin;
+        let Some(until) = self.readers.iter().filter_map(|r| r.2.as_ref()).filter(|p| doubtful(p)).map(|p| p.at).max() else { return Ok(()) };
+        let sql = format!("COPY (SELECT data FROM pg_logical_slot_peek_binary_changes({}, {}, NULL, 'proto_version', '1', 'publication_names', {})) TO STDOUT (FORMAT binary)",
+            text(&self.slot), text(&show_place(until)), text(&ident(PUBLICATION)));
+        let found = patiently(|| {
+            let mut commits: Vec<Mark> = Vec::new();
+            let mut rows = BinaryCopyOutIter::new(self.now.0.copy_out(&sql).map_err(told)?, &[Native::BYTEA]);
+            while let Some(row) = rows.next().map_err(told)? {
+                let mut m = Bytes(row.try_get(0).map_err(told)?);
+                if m.byte().map_err(|e| (None, e))? == b'B' {
+                    commits.push(mark(&mut m).map_err(|e| (None, e))?);
+                }
+            }
+            Ok(commits)
+        });
+        let commits = match found {
+            Ok(c) => c,
+            Err((Some(SqlState::UNDEFINED_OBJECT), _)) => Vec::new(),
+            Err((_, e)) => return Err(e),
+        };
+        for (_, _, position) in &mut self.readers {
+            *position = position.take().filter(|p| !doubtful(p) || commits.iter().rfind(|c| c.0 < p.at) == p.mark.as_ref().filter(|m| m.0 >= begin));
+        }
+        Ok(())
+    }
+
     /// Everything since the slot, or about `MOST` changes, but more if that does not lead beyond `newest`.
     fn look_at_log(&mut self, newest: u64) -> Result<Found, (Option<SqlState>, String)> {
         let plain = |e: String| (None, e);
@@ -577,9 +642,8 @@ impl PostgresLog {
                 let mut m = Bytes(whole);
                 match m.byte().map_err(plain)? {
                     b'B' => {
-                        commit = m.long().map_err(plain)?;
-                        time = m.long().map_err(plain)? as i64 + EPOCH;
-                        id = m.int().map_err(plain)?;
+                        (commit, time, id) = mark(&mut m).map_err(plain)?;
+                        out.mark = Some((commit, time, id));
                     }
                     b'C' => {
                         m.take(9).map_err(plain)?;
@@ -729,6 +793,11 @@ impl PostgresLog {
     }
 }
 
+/// What the beginning of a transaction says about its commit.
+fn mark(m: &mut Bytes) -> Result<Mark, String> {
+    Ok((m.long()?, m.long()? as i64 + EPOCH, m.int()?))
+}
+
 fn read_shape(m: &mut Bytes, reader: &Reader, known: &Known, type_of: &mut dyn FnMut(u32) -> Result<Native, String>) -> Result<Shape, String> {
     m.text()?;
     m.text()?;
@@ -790,7 +859,9 @@ impl Log for PostgresLog {
             (Some(p), Some(_)) if emptied(p) => heard.why = "die Tabelle wurde in der Datenbank geleert (TRUNCATE), deshalb wurde alles neu gelesen".into(),
             (Some(p), Some(found)) => {
                 let (reached, more, any) = (found.reached, found.more, found.any);
-                let next = Position { at: p.at.max(reached), ..p.clone() };
+                // A table that is further than this look keeps its own.
+                let mark = if reached > p.at { found.mark.or(p.mark) } else { p.mark };
+                let next = Position { at: p.at.max(reached), mark, start: self.start.clone(), ..p.clone() };
                 // What is stored without need would fill our own log.
                 let next = if any || next.at - p.at >= IDLE { next } else { p.clone() };
                 heard.positions = next.write();
@@ -803,7 +874,7 @@ impl Log for PostgresLog {
         }
 
         let columns = reader.columns.clone();
-        let slot = self.slot.clone();
+        let (slot, start) = (self.slot.clone(), self.start.clone());
         let still = self.stand_still()?;
         let time = crate::runs::now();
         let mut failed = None;
@@ -816,7 +887,7 @@ impl Log for PostgresLog {
             return Err(e);
         }
         heard.whole = true;
-        heard.positions = Position { slot, at: still.from, stamp, still: Some((still.snapshot.clone(), still.until)) }.write();
+        heard.positions = Position { slot, at: still.from, since: still.from, mark: None, start, stamp, still: Some((still.snapshot.clone(), still.until)) }.write();
         Ok(heard)
     }
 }
@@ -839,7 +910,7 @@ mod tests {
     #[test]
     fn positions_are_read_as_written() {
         let still = Some((Snapshot::parse("7:9:7").unwrap(), 0x2_0000_0010));
-        let p = Position { slot: "jssdb_x".into(), at: 0x1_0000_00ff, stamp: "1 2".into(), still };
+        let p = Position { slot: "jssdb_x".into(), at: 0x1_0000_00ff, since: 0xff, mark: Some((0xfe, -3, 7)), start: "2027-01-02 10:00:00+00".into(), stamp: "1 2".into(), still };
         assert_eq!(p.write()["stelle"], "1/FF");
         assert_eq!(Position::read(&p.write()), Some(p.clone()));
         assert!(p.has(0xff, 7) && p.has(0x1_0000_00ff, 8) && !p.has(0x1_0000_00ff, 7) && !p.has(0x2_0000_0010, 8));

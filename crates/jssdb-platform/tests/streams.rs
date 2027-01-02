@@ -286,3 +286,13 @@ fn computing_anew_changes_nothing() {
     let e = f.app(&["pruefen"]).unwrap_err();
     assert!(e.contains("geht dort nur ein Feld mit 'aus_nachricht: nummer'"), "{e}");
 }
+
+#[test]
+fn a_lost_place_in_the_stream_does_not_double_it() {
+    let b = Broker::start();
+    let f = orders("place", &b);
+    b.send("auftraege", &[(0, "a", Some(r#"{"menge": 1}"#))]);
+    f.run();
+    jssdb_persist::Store::open(f.0.join("datenbank")).unwrap().drop_table("plattform_positionen").unwrap();
+    assert!(f.app(&["ausfuehren"]).unwrap_err().contains("bis wohin der Strom gelesen ist"));
+}

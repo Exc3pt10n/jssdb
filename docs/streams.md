@@ -27,7 +27,7 @@ felder:
   wert: dezimal(12,3)
 ```
 
-**Messages are JSON.** `spalte` is the path to a value, with dots between the names and with places in lists counted from 0, such as `kopf.zeit` or `werte.0.wert`. Without `spalte` it is the name of the field. A message that is a list has a row for each entry. A path that leads nowhere gives an empty value; if none of the fields is there, the message counts as wrong. Lists and objects can be stored as `text`. A `zeitpunkt` may be written as in ISO 8601, which is converted to UTC, or as seconds, milliseconds or microseconds since 1970.
+**Messages are JSON.** `spalte` is the path to a value, with dots between the names and with places in lists counted from 0, such as `kopf.zeit` or `werte.0.wert`. Without `spalte` it is the name of the field. A message that is a list has a row for each entry. A path that leads nowhere gives an empty value; if none of the fields is there, the message counts as wrong. Lists and objects can be stored as `text`. A `zeitpunkt` may be written as in ISO 8601, which is converted to UTC, as `20260102103000`, or as seconds, milliseconds or microseconds since 1970.
 
 **`aus_nachricht`** takes something about the message instead:
 

@@ -146,7 +146,38 @@ impl Service {
                 ok(json!(part(at)))
             }
             "same" => ok(json!(part(0))),
+            // Measurements without a name: 1, 2, then twelve times 0, then 3. Behind the end is nothing, an error, or
+            // the last page again.
+            "still" | "strict" | "stuck" => {
+                let all: Vec<Json> = [1, 2].into_iter().chain([0; 12]).chain([3]).map(|v| json!({"sensor": "a", "wert": v})).collect();
+                let from = number("offset").unwrap_or_else(|| (number("page").unwrap_or(1) - 1) * PAGE);
+                match path {
+                    "strict" if from >= all.len() => (404, none(), none()),
+                    "stuck" => ok(Json::from(all[from.min(all.len() - 1)..].iter().take(PAGE).cloned().collect::<Vec<_>>())),
+                    _ => ok(Json::from(all.into_iter().skip(from).take(PAGE).collect::<Vec<_>>())),
+                }
+            }
+            // The last page looks like some before it. With an offset the service goes back to fill it.
+            "full" => {
+                let all: Vec<Json> = [1, 2, 0, 0, 0, 0, 3, 0, 0, 0].into_iter().map(|v| json!({"sensor": "a", "wert": v})).collect();
+                let from = number("offset").unwrap_or_else(|| (number("page").unwrap_or(1) - 1) * PAGE);
+                ok(Json::from(all.into_iter().skip(from.min(8)).take(PAGE).collect::<Vec<_>>()))
+            }
+            "refilled" => {
+                let all: Vec<Json> = [1, 2, 0, 0, 3].into_iter().map(|v| json!({"sensor": "a", "wert": v})).collect();
+                let from = number("offset").unwrap_or(0);
+                ok(Json::from(all.into_iter().skip(if from < 5 { from } else { 3 }).take(PAGE).collect::<Vec<_>>()))
+            }
+            "blank" => {
+                let from = (number("page").unwrap_or(1) - 1) * PAGE;
+                if from < all.len() { ok(json!(part(from))) } else { (200, none(), none()) }
+            }
             "all" => ok(Json::from(all.clone())),
+            "nothing" => (s.orders.len() as u16 * 100, none(), none()),
+            "null" if s.orders.is_empty() => ok(Json::Null),
+            "null" => ok(Json::from(all.clone())),
+            // It knows in which hour something was, but writes only what the clocks show.
+            "clocks" => ok(json!(all.iter().map(|o| json!({"id": o["id"], "stand": o["updated_at"].as_str().unwrap().trim_end_matches('Z')})).collect::<Vec<_>>())),
             "graphql" if method == "POST" => {
                 let from = sent["variables"]["after"].as_str().map_or(0, |a| a.parse().unwrap());
                 if !sent["query"].as_str().unwrap().contains("orders") {
@@ -237,7 +268,7 @@ fn every_way_to_the_next_page_brings_all() {
         ("last", "eintraege: data\nseiten: {letzte: id, parameter: starting_after}"),
         ("numbers", "eintraege: items\nseiten: {nummer: \"page[number]\"}"),
         ("offset", "seiten: {versatz: offset}"),
-        ("clamped", "seiten: {nummer: page}"),
+        ("clamped", "seiten: {nummer: page}"), ("blank", "seiten: {nummer: page}"),
         ("all", ""),
     ] {
         // Those that count begin with the first page by themselves.
@@ -254,6 +285,55 @@ fn every_way_to_the_next_page_brings_all() {
         f.loads("vollständig gelesen, 4 Zeilen");
         g.state().orders.push(gone);
     }
+}
+
+#[test]
+fn an_empty_answer_is_no_empty_table() {
+    let g = Service::start();
+    let f = Folder::new("nothing", &g);
+    f.table(&format!("abruf: \"null\"\n{FIELDS}"));
+    f.loads("vollständig gelesen, 5 Zeilen");
+    g.state().orders.truncate(2);
+    f.table(&format!("abruf: nothing\n{FIELDS}"));
+    f.fails("die Antwort ist leer (Status 200)");
+    f.holds("SELECT COUNT(*) AS n FROM bestellung_roh", &["5"]);
+    // Some write an empty list so.
+    g.state().orders.clear();
+    f.table(&format!("abruf: \"null\"\n{FIELDS}"));
+    f.loads("liefert keine Zeilen mehr, deshalb ist bestellung_roh jetzt leer");
+}
+
+#[test]
+fn the_hour_that_comes_twice_is_read_twice() {
+    let g = Service::start();
+    let f = Folder::new("clocks", &g);
+    let at = |n: i64, time: &str| (n, String::new(), 1.0, format!("2026-10-25T{time}:00Z"));
+    g.state().orders = vec![at(1, "01:50"), at(2, "02:55")];
+    f.table("abruf: clocks\nneu_ab: {feld: stand, parameter: since}\nfelder:\n  id: ganzzahl\n  stand: zeitpunkt\n");
+    f.loads("2 Zeilen");
+    g.state().orders.extend([at(3, "02:05"), at(4, "02:40"), at(5, "03:10")]);
+    f.loads("3 Änderungen");
+    f.loads("keine neuen Änderungen");
+    f.holds("SELECT COUNT(*) AS n FROM bestellung_roh", &["5"]);
+}
+
+#[test]
+fn pages_that_look_the_same_do_not_end_the_reading() {
+    let g = Service::start();
+    let f = Folder::new("alike", &g);
+    for (path, pages) in [("still", "nummer: page"), ("still", "versatz: offset"), ("stuck", "nummer: page")] {
+        f.table(&format!("abruf: {path}\nseiten: {{{pages}}}\nfelder:\n  sensor: text\n  wert: ganzzahl\n"));
+        f.app(&["ausfuehren"]).unwrap();
+        f.holds("SELECT COUNT(*) AS n, SUM(wert) AS s FROM bestellung_roh", &["15|6"]);
+    }
+    for (path, pages, rows) in [("full", "nummer: page", "10|6"), ("full", "versatz: offset", "10|6"), ("refilled", "versatz: offset", "5|6")] {
+        f.table(&format!("abruf: {path}\nseiten: {{{pages}}}\nfelder:\n  sensor: text\n  wert: ganzzahl\n"));
+        f.loads("wie alle dahinter, die ich angesehen habe. Ich nehme das als Ende");
+        f.holds("SELECT COUNT(*) AS n, SUM(wert) AS s FROM bestellung_roh", &[rows]);
+    }
+    // An error behind the end stays one, and nothing is stored that is not complete.
+    f.table("abruf: strict\nseiten: {nummer: page}\nfelder:\n  sensor: text\n  wert: ganzzahl\n");
+    f.fails("das gibt es dort nicht");
 }
 
 #[test]

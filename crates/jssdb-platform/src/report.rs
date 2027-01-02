@@ -373,8 +373,10 @@ fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>, columns: 
         c.turn(&mut groups.lines)?;
         c.compute(&mut groups.lines, &fields, &mut units, &looks)?;
     }
-    let mut layout = formula::Layout { across: columns.is_some(), rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields, filled: None, looks: &looks, units: &units, formulas: Vec::new() };
-    r.computed.iter().try_for_each(|c| layout.add(c))?;
+    let mut layout = formula::Layout { across: columns.is_some(), rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields, filled: None, looks: &looks, units: &units, formulas: Vec::new(), exact: Some(&sort.by) };
+    // Others may be made of the one that counts, and need it as it is shown. They don't matter here.
+    let needed = r.computed.iter().position(|c| c.name == sort.by).map_or(r.computed.len(), |i| i + 1);
+    r.computed[..needed].iter().try_for_each(|c| layout.add(c))?;
     let at = fields.iter().position(|f| f.name == sort.by).ok_or_else(|| format!("'{}' fehlt", sort.by))?;
     let at = at + columns.zip(sort.across.as_ref()).and_then(|((c, _), name)| c.position(name)).unwrap_or(0) * fields.len();
     // One map for each length, because keys compare only what both have.
@@ -648,7 +650,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     if let Some(c) = &columns {
         c.compute(&mut lines, &measures, &mut units, &looks)?;
     }
-    let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures, filled: filled.as_ref(), looks: &looks, units: &units, formulas: Vec::new() };
+    let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures, filled: filled.as_ref(), looks: &looks, units: &units, formulas: Vec::new(), exact: None };
     for c in &r.computed {
         layout.add(c)?;
         if let (How::Running(_), Some(f)) = (&c.how, &filled) {

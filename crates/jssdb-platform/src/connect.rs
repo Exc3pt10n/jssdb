@@ -13,6 +13,7 @@ use crate::protocol::note;
 use crate::stream::{self, Stream};
 use crate::users::{guarded, write_private};
 use crate::yaml::{self, quote};
+use aws_lc_rs::digest::{SHA256, digest};
 use jssdb_types::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -336,6 +337,12 @@ pub fn cell(f: &Field, text: Option<&str>, line: usize, format: &Format) -> Resu
     }
 }
 
+/// A hash that can be added up. With a simple one the sum stays the same if two rows swap their values.
+fn mixed(bytes: &[u8]) -> u128 {
+    let all = digest(&SHA256, bytes);
+    all.as_ref().first_chunk().map_or(0, |b| u128::from_le_bytes(*b))
+}
+
 /// Read the columns of a table and pass on each row that fits. The error names the file with the query.
 pub fn rows(
     c: &mut dyn Connection, (file, sql): &(String, String), fields: &[Field], from: Option<(&str, &str)>, hash: impl Fn(&[u8]) -> u128,
@@ -362,10 +369,10 @@ pub fn rows(
         if failed.is_some() {
             return;
         }
-        let one = hash(format!("{texts:?}").as_bytes());
-        (out.rows, out.sum) = (out.rows + 1, out.sum.wrapping_add(one));
+        let text = format!("{texts:?}");
+        (out.rows, out.sum) = (out.rows + 1, out.sum.wrapping_add(mixed(text.as_bytes())));
         match out.rows {
-            0..=HASHES => out.hashes.push(one),
+            0..=HASHES => out.hashes.push(hash(text.as_bytes())),
             _ => out.hashes = Vec::new(),
         }
         match fields.iter().zip(&texts).map(|(f, t)| cell(f, t.as_deref(), out.rows, &format)).collect() {
@@ -377,5 +384,20 @@ pub fn rows(
     match failed {
         Some(e) => Err(format!("{file}: {e}")),
         None => Ok(out),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sum_of_rows_notices_swapped_values() {
+        let sum = |rows: [(u32, u32); 2], of: fn(&[u8]) -> u128| rows.iter().fold(0u128, |sum, (id, v)| sum.wrapping_add(of(format!("{:?}", [Some(id.to_string()), Some(v.to_string())]).as_bytes())));
+        let (one, other) = ([(237796, 6), (3269954, 9)], [(237796, 9), (3269954, 6)]);
+        // FNV-1a did not.
+        let simple = |b: &[u8]| crate::build::hash_on(crate::build::FIRST, b);
+        assert_eq!(sum(one, simple), sum(other, simple));
+        assert_ne!(sum(one, mixed), sum(other, mixed));
     }
 }

@@ -354,12 +354,18 @@ fn all(values: &[&str], ty: Type, format: &Format) -> bool {
     values.iter().all(|v| value(v, ty, format).is_some())
 }
 
+/// Whole numbers written like 123 456, 100- or +49170 may be amounts, but also articles, codes and telephones.
+fn may_be_codes(values: &[&str], format: &Format) -> bool {
+    let odd = |v: &&str| v.trim().starts_with('+') || v.trim().ends_with('-') || v.trim().contains([' ', '\u{a0}', '\u{202f}', '\'', '\u{2019}']);
+    values.iter().any(odd) && values.iter().all(|v| plain_number(v.trim(), format.decimal).is_some_and(|n| !n.contains('.')))
+}
+
 fn number_type(values: &[&str], format: &Format) -> Option<Type> {
     let leading_zero = |v: &&str| {
         let v = v.trim().trim_start_matches('-');
         v.len() > 1 && v.starts_with('0') && v.as_bytes()[1].is_ascii_digit()
     };
-    if values.iter().any(leading_zero) {
+    if values.iter().any(leading_zero) || may_be_codes(values, format) {
         return None;
     }
     if all(values, Type::INTEGER, format) {
@@ -418,6 +424,11 @@ pub(crate) fn detect(file: &str, sheet: Option<String>, look: &Look, questions: 
     let most = records.iter().take(20).map(filled).max().unwrap_or(0);
     let head = records.iter().position(|r| filled(r) == most).unwrap_or(0);
     if head > 0 {
+        let is_value = |v: &String| !v.trim().is_empty() && (plain_number(v.trim(), format.decimal).is_some() || date_type(&[v], &format).is_some());
+        if filled(&records[head - 1]) > 1 && records[head].values.iter().any(is_value) {
+            questions.push(format!("Die Überschriften stehen vielleicht in mehreren Zeilen, denn in Zeile {} stehen schon Werte, und die Zeile darüber hat mehrere Einträge. \
+                                    JSSDB braucht genau eine Zeile mit Überschriften, sonst fehlt eine mit Daten. Schreib sie in der Datei in eine Zeile", records[head].line));
+        }
         part.header = records[head].line;
         questions.push(format!("Die Überschriften stehen vermutlich in Zeile {}, darüber ein Titel. Stimmt das?", part.header));
         records.drain(..head);
@@ -487,7 +498,15 @@ fn detect_csv(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Vec<
     let dates = |date| columns.iter().filter(|c| date_type(c, &Format { date, ..format }).is_some()).count();
     // The first one with the most.
     format.date = DateFormat::ALL.into_iter().rev().max_by_key(|d| dates(*d)).unwrap_or(format.date);
-    if format.date == DateFormat::DayFirst && dates(DateFormat::MonthFirst) == dates(DateFormat::DayFirst) {
+    if format.date.is_short() && dates(format.date) > 0 {
+        questions.push("Die Jahre der Daten haben zwei Ziffern. Ich lese 00 bis 69 als 2000 bis 2069 und 70 bis 99 als 1970 bis 1999. Stimmt das?".into());
+    }
+    let other = match format.date {
+        DateFormat::DayFirst => Some(DateFormat::MonthFirst),
+        DateFormat::DayFirstShort => Some(DateFormat::MonthFirstShort),
+        _ => None,
+    };
+    if dates(format.date) > 0 && other.is_some_and(|o| dates(o) == dates(format.date)) {
         questions.push("Bei den Daten mit / ist unklar, ob zuerst der Tag oder der Monat steht. Ich nehme den Tag an. Stimmt das?".into());
     }
     Ok((format, records))
@@ -562,7 +581,7 @@ pub fn suggest_from(p: &Project, (name, own): (&str, bool), file: &str, sheet: O
     propose(p, name, &title(name, look.stem()), |questions| {
         let (format, mut part, mut records) = detect(file, sheet, look, questions)?;
         questions.extend(only_some(look, records.len()));
-        let (mut only, mut own_field) = (None, String::new());
+        let (mut only, mut own_field, mut sums) = (None, String::new(), None);
         if let Some(b) = &book {
             b.warn(file, questions);
             if !b.more.is_empty() {
@@ -583,6 +602,9 @@ pub fn suggest_from(p: &Project, (name, own): (&str, bool), file: &str, sheet: O
                     records = all.0;
                 }
             }
+        }
+        if let Some(no_sum) = sum_row(&mut records, &format, questions) {
+            sums = Some(no_sum).filter(|s| !s.is_empty());
         }
         if cloud.is_none() && let Some((known, t)) = same_columns(p, &records, &format) {
             let then = if fits(&t.file, file).is_some() {
@@ -652,7 +674,7 @@ pub fn suggest_from(p: &Project, (name, own): (&str, bool), file: &str, sheet: O
         }
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
         let star = star.or(cloud.and_then(|c| c.star));
-        Ok(Found { raw, format, records, folders, types, key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star, own_field, only: only.map(|o| o.sql), since: None, log: None })
+        Ok(Found { raw, format, records, folders, types, key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star, own_field, only: [only.map(|o| o.sql), sums].into_iter().flatten().reduce(|a, b| format!("({a}) AND ({b})")), since: None, log: None })
     })
 }
 
@@ -1757,6 +1779,14 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
             None if is_bool => Type::BOOL,
             None => date_type(&values, format).or_else(|| number_type(&values, format)).unwrap_or(Type::TEXT),
         };
+        if ty == Type::TEXT && found.types.get(i).copied().flatten().is_none() {
+            let told = questions.iter().any(|q| q.contains(&format!("In der Spalte \"{}\" ist das Dezimalzeichen", heading.trim())));
+            questions.extend(nearly_numbers(heading.trim(), &values, format).filter(|_| !told));
+        }
+        if i == 0 && ty == Type::TEXT && values.len() < records.len() - 1 && found.raw.starts_with("datei:") && !records[1].values[0].trim().is_empty() {
+            questions.push(format!("In der ersten Spalte \"{}\" sind {} Zeilen leer. Gilt dort der Wert darüber, etwa weil Zellen verbunden sind? JSSDB lässt sie leer, \
+                                    dann fehlen diese Zeilen beim Wert darüber. Fülle sie in der Datei aus", heading.trim(), records.len() - 1 - values.len()));
+        }
         // Numbers of things look like amounts, unless the project knows these very ones.
         let listed = ty == Type::INTEGER && p.traits.get(&raw).is_some_and(|t| t.ty == Type::TEXT) && are_values_of(p, &raw, &values);
         let ty = if listed { Type::TEXT } else { ty };
@@ -1811,6 +1841,56 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
         columns.push(Column { heading: heading.clone(), label, raw, name, ty, month, is_trait, nulls, distinct, codes, days, through: None });
     }
     columns
+}
+
+/// Takes out a last row with the sum of all others. Returns the condition that keeps it out of the table, which is
+/// empty if the run refuses the row anyway.
+fn sum_row(records: &mut Vec<Record>, format: &Format, questions: &mut Vec<String>) -> Option<String> {
+    const WORDS: [&str; 10] = ["summe", "gesamt", "gesamtsumme", "gesamtergebnis", "ergebnis", "endsumme", "total", "grand total", "sum", "summe gesamt"];
+    if records.len() < 3 {
+        return None;
+    }
+    let last = records.last()?;
+    let at = last.values.iter().position(|v| WORDS.contains(&v.trim().trim_end_matches(':').to_lowercase().as_str()))?;
+    let (word, line, heading) = (last.values[at].clone(), last.line, records[0].values[at].trim().to_string());
+    // A name that occurs more often is something else.
+    if records[1..records.len() - 1].iter().any(|r| r.values[at] == word) {
+        return None;
+    }
+    records.pop();
+    let values = filled(records, at);
+    let is_text = values.is_empty() || date_type(&values, format).is_none() && number_type(&values, format).is_none();
+    let known = sap::fields(&records[0].values);
+    let raw = known[at].map_or_else(|| name_of(&records[0].values[at]), |k| k.0.into());
+    questions.push(format!("Zeile {line} ist wohl die Summe der anderen, denn in \"{heading}\" steht dort \"{}\". {}", word.trim(), if is_text {
+        "Ich lasse solche Zeilen in der Umrechnung weg, sonst zählte alles doppelt. Stimmt das?"
+    } else {
+        "So lässt sich die Datei nicht laden. Lösche die Zeile dort"
+    }));
+    Some(if is_text { format!("{0} IS NULL OR {0} <> '{1}'", ident(&raw), word.replace('\'', "''")) } else { String::new() })
+}
+
+/// What to say about a column that becomes text although most of it looks like numbers or days.
+fn nearly_numbers(heading: &str, values: &[&str], format: &Format) -> Option<String> {
+    let is = |v: &str| [',', '.'].iter().any(|d| plain_number(v, *d).is_some()) || DateFormat::ALL.iter().any(|d| d.parse(v).is_some());
+    let strip = |v: &str| {
+        let v = v.trim();
+        let v = v.strip_prefix('(').and_then(|v| v.strip_suffix(')')).unwrap_or(v);
+        let units = ["€", "$", "£", "%", "EUR", "USD", "CHF", "GBP"];
+        let v = units.iter().find_map(|u| v.strip_suffix(u)).unwrap_or(v);
+        units.iter().find_map(|u| v.strip_prefix(u)).unwrap_or(v).trim().to_string()
+    };
+    if may_be_codes(values, format) {
+        return Some(format!("\"{heading}\" enthält ganze Zahlen mit Leerzeichen, Apostroph, Plus oder einem Minus am Ende, zum Beispiel \"{}\". Das können Beträge sein, aber auch Nummern. Ich nehme sie als Text. \
+                             Sind es Beträge? Dann setz den Typ auf ganzzahl", values.iter().find(|v| !v.trim().bytes().all(|b| b.is_ascii_digit())).unwrap_or(&"").trim()));
+    }
+    // Codes such as 00012 are numbers too, and remain texts.
+    let odd = values.iter().find(|v| plain_number(v.trim(), format.decimal).is_none())?;
+    if values.iter().filter(|v| is(&strip(v))).count() * 2 <= values.len() {
+        return None;
+    }
+    Some(format!("In \"{heading}\" stehen vor allem Zahlen oder Daten, aber nicht in einer Schreibweise, zum Beispiel \"{}\". Deshalb nehme ich die ganze Spalte als Text, und im Bericht fehlt sie als Kennzahl oder Zeit. \
+                  Kann die Datei dort nur Zahlen oder nur Daten in einer Schreibweise enthalten?", odd.trim()))
 }
 
 /// Asks whether names mean those that they resemble. Nobody but the user can say it: a company and its
@@ -1995,6 +2075,8 @@ mod tests {
             let f = detect_csv(s.as_bytes(), &mut q).unwrap().0;
             (f.separator, f.decimal, f.date, q.len())
         };
+        assert_eq!(find("a;b\n1,5;01.02.27\n"), (';', ',', DateFormat::GermanShort, 1));
+        assert_eq!(find("a;b\n100,00-;01-02-2027\n1.250,50;02-02-2027\n"), (';', ',', DateFormat::Dashes, 0));
         assert_eq!(find("a;b;c\n1,5;x,y;01.02.2027\n"), (';', ',', DateFormat::German, 0));
         assert_eq!(find("a,b\n1.5,2027-01-02\n"), (',', '.', DateFormat::Iso, 0));
         assert_eq!(find("a,b\n\"1,234.5\",12/31/2027\n"), (',', '.', DateFormat::MonthFirst, 0));

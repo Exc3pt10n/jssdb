@@ -61,6 +61,11 @@ pub(super) fn load_stream(p: &Project, (name, t): (&str, &Table), o: &Origin, to
     if is != not {
         return Err(format!("tabellen/{name}.yaml: die Quelle '{}' braucht '{is}' statt '{not}'", o.source));
     }
+    if !again && old.is_some_and(|t| t.rows() > 0) && !known.positions.contains_key(name) {
+        return Err(format!(
+            "{name}: in der Datenbank steht nicht mehr, bis wohin der Strom gelesen ist ({POSITIONS}). Von vorn gelesen käme alles noch einmal dazu. \
+             Nichts wurde gespeichert. Hol den letzten Stand aus der Sicherung, oder gib der Tabelle einen neuen Namen, dann liest sie den Strom von Anfang an"));
+    }
     link.prepare(name, o, &t.fields);
     let mut from = before_all.clone();
     from.remove(NUMBER);
@@ -117,6 +122,9 @@ pub(super) fn load_stream(p: &Project, (name, t): (&str, &Table), o: &Origin, to
     if whole {
         if old.is_some() {
             version += 1;
+        }
+        if added.rows() == 0 && before.is_some_and(|n| n > 0) {
+            notes.warnings.push(failed(format!("die Quelle liefert keine Zeilen mehr, deshalb ist {name} jetzt leer")));
         }
         return done(format!("Lieferung {next}: vollständig gelesen, {count} Zeilen"), version, next, What::All(added));
     }

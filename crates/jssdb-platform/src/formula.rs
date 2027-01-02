@@ -161,6 +161,8 @@ pub struct Layout<'a> {
     pub units: &'a Units,
     /// Columns that are computed by formulas, not from the rows.
     pub formulas: Vec<String>,
+    /// The formula whose values are to be compared, so they are not rounded to its decimal places.
+    pub exact: Option<&'a str>,
 }
 
 /// A number with its decimal places.
@@ -184,7 +186,8 @@ impl Layout<'_> {
         let (field, new): (Field, Vec<Vec<Value>>) = match &c.how {
             How::Formula(e) => {
                 let places: Vec<_> = e.names().into_iter().map(|n| Ok((n, at(n)?))).collect::<Result<_, String>>()?;
-                let ty = Type::decimal(c.places);
+                let exact = self.exact == Some(c.name.as_str());
+                let ty = if exact { Type::FLOAT } else { Type::decimal(c.places) };
                 let one = |cells: &[Value], own: Option<u8>| {
                     let of = |name: &str| {
                         let i = places.iter().find(|p| p.0 == name)?.1;
@@ -193,6 +196,10 @@ impl Layout<'_> {
                         number(&cells[i], own.map_or(self.fields[i].meaning, Meaning::Decimal))
                     };
                     let Some(v) = e.value(&of) else { return Ok(Value::Null) };
+                    if exact {
+                        // The last digits are noise, and equal values must stay equal.
+                        return Ok(Value::Float64(format!("{v:.12e}").parse().unwrap_or(v)));
+                    }
                     let field = Field::new("", jssdb_types::DataType::Float64, true);
                     let v = crate::functions::rounded(&Value::Float64(v), &field, &ty.field("", true));
                     v.map(Value::Int64).ok_or_else(|| format!("ein Wert von '{}' ist zu groß", c.name))

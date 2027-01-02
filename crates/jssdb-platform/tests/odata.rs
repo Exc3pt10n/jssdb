@@ -59,6 +59,8 @@ impl Gateway {
         } else {
             (401, String::new())
         };
+        // Some services repeat what they were sent.
+        let body = body.replace("Kurzdump", "Kurzdump für geheim und bGVzZXI6Z2VoZWlt");
         let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     }
 
@@ -188,7 +190,7 @@ fn a_page_that_fails_leaves_everything_as_it_was() {
     let g = Gateway::start();
     let f = customers("page", &g);
     g.state().breaks = true;
-    assert!(f.app(&["ausfuehren"]).unwrap_err().contains("Fehler 500: Kurzdump"));
+    assert!(f.app(&["ausfuehren"]).unwrap_err().contains("Fehler 500: Kurzdump für ... und ..."));
     f.loads("5 Zeilen");
     g.state().log.extend([("0001", "A", "1.00", "U", 1), ("0002", "B", "2.00", "U", 1), ("0003", "C", "3.00", "U", 1)]);
     g.state().breaks = true;
